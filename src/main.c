@@ -8,18 +8,16 @@
 #define RAYGUI_IMPLEMENTATION
 #include "externals/raygui.h"
 
-int main()
-{
-    InitWindow(800, 600, "Launcher");
-    SetTargetFPS(60);
+int main() {
+  InitWindow(800, 600, "Launcher");
+  SetTargetFPS(60);
 
-    while(!WindowShouldClose())
-    {
-        BeginDrawing();
+  while (!WindowShouldClose()) {
+    BeginDrawing();
 
-        ClearBackground(BLUE);
+    ClearBackground(BLUE);
 
-        EndDrawing();
-    }
-    CloseWindow();
+    EndDrawing();
+  }
+  CloseWindow();
 }
