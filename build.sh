@@ -10,9 +10,10 @@ mkdir -p build
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -g \
     -isystem "$raylib/include" -isystem src/externals \
-    src/platforms/Linux/launcher.c "$raylib/lib/libraylib.a" \
+    src/main.c src/platforms/Linux/linuxos.c "$raylib/lib/libraylib.a" \
     -lX11 -lGL -lopenal -lm -pthread -ldl -o build/goldensquad
 
-cp assets/fonts/Iosevka-Regular.ttf assets/fonts/Iosevka-LICENSE.md build/
+cp assets/fonts/Iosevka-Regular.ttf assets/fonts/Iosevka-LICENSE.md \
+    assets/images/canyon.png build/
 
 printf 'Built %s/build/goldensquad\n' "$PWD"
