@@ -1,5 +1,18 @@
+#!/bin/sh
+
 # clang++ -I src\externals\win32\raylib-6.2_win64_mingw-w64\include -lgdi32 -lwinmm src\externals\win32\raylib-6.2_win64_mingw-w64\lib\libraylib.a src\main.cpp
 
+set -eu
+cd "$(dirname "$0")"
 
+raylib=src/externals/linux/raylib-6.2_linux_amd64
+mkdir -p build
 
-clang++ -Wall -Wextra -Werror -pedantic -ggdb3 -O0 -Wno-missing-field-initializers -Wno-unused-parameter -I ./src/externals/linux/raylib-6.2_linux_amd64/include ./src/main.cpp ./src/externals/linux/raylib-6.2_linux_amd64/lib/libraylib.a -lX11 -lGL -lopenal -lm -pthread -ldl
+"${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -Werror -g \
+    -isystem "$raylib/include" -isystem src/externals \
+    src/platforms/Linux/launcher.c "$raylib/lib/libraylib.a" \
+    -lX11 -lGL -lopenal -lm -pthread -ldl -o build/goldensquad
+
+cp assets/fonts/Iosevka-Regular.ttf assets/fonts/Iosevka-LICENSE.md build/
+
+printf 'Built %s/build/goldensquad\n' "$PWD"
