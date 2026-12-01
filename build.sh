@@ -2,4 +2,4 @@
 
 
 
-clang++  -Wall -Wextra -Werror -pedantic -ggdb3 -O0 -lglfw3 -lGL -lopenal -lm -pthread -ldl src/externals/linux/lib/libraylib.a src/main.cpp
+clang++ -Wall -Wextra -Werror -pedantic -ggdb3 -O0 ./src/main.cpp ./src/externals/linux/lib/libraylib.a -lglfw3 -lGL -lopenal -lm -pthread -ldl
