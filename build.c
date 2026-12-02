@@ -3,10 +3,11 @@
 #define FDS_REBUILD_CFLAGS "-g -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
 #define FDS_REBUILD_CC "clang"
 
-
 #define NO_FAKEMAIN
 #define FDS_IMPL
 #include "src/fds.h"
+
+#define EXE_NAME "goldensquad"
 
 static bool run_build_step(const char *cmd)
 {
@@ -31,6 +32,13 @@ int main(int argc, char **argv)
 {
     FDS_REBUILD_YOURSELF(argc, argv);
 
+    bool run_program_after_build = false;
+
+    FlagSet *f = flagset_new();
+
+    flagset_bool(f, &run_program_after_build, "run", false, "When provided automaticly start program after build.");
+
+    flagset_parse(f, argc, argv);
     FdsCmd cmd zeroe;
 
     #ifdef _WIN32
@@ -47,7 +55,7 @@ int main(int argc, char **argv)
     // Sources
     sa_pushm(&cmd, "src/main.c", "src/update.c", "src/assets.c", "src/theme.c", "src/ui/widgets.c", "src/ui/views.c");
 
-    sa_pushm(&cmd, "-o", "build/goldensquad");
+    sa_pushm(&cmd, "-o", "build/" EXE_NAME);
     #else
         sa_pushm(&cmd, "sh", "build.sh", "release");
     #endif
@@ -62,6 +70,14 @@ int main(int argc, char **argv)
     if(!run_build_step(build_command))
     {
         fds_log(FFATAL, "some probles fix!!!");
+    } 
+    else if(run_program_after_build)
+    {
+        #ifdef __linux__
+            fds_cmd_run_detached("./build/" EXE_NAME);
+        #else
+            fds_cmd_run_detached("build/" EXE_NAME);
+        #endif
     }
 
     return 0;
