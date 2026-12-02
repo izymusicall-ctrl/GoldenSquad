@@ -1,4 +1,4 @@
-#include "linuxos.h"
+#include "linux.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
