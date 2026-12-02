@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         sa_pushm(&cmd, "-I","./src/externals/linux/raylib-6.2_linux_amd64/include");
         sa_pushm(&cmd, "-I","./src/externals");
         // Sources
-        sa_push(&cmd, "./src/platforms/Linux/launcher.c");
+        sa_push(&cmd, "./src/platforms/linux/linux.c");
         sa_push(&cmd, "./src/main.c");
 
         sa_push(&cmd, "./src/externals/linux/raylib-6.2_linux_amd64/lib/libraylib.a");
