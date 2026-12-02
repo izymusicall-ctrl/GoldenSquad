@@ -45,27 +45,11 @@ int main(int argc, char **argv)
     sa_pushm(&cmd, "-lgdi32", "-lwinmm");
     sa_push(&cmd, "src/externals/win32/raylib-6.2_win64_mingw-w64/lib/libraylib.a");
     // Sources
-    sa_push(&cmd, "src/main.c");
+    sa_pushm(&cmd, "src/main.c", "src/update.c", "src/assets.c", "src/theme.c", "src/ui/widgets.c", "src/ui/views.c");
 
     sa_pushm(&cmd, "-o", "build/goldensquad");
     #else
-        sa_push(&cmd, "clang");
-        // Debug
-        sa_pushm(&cmd, "-Wall", "-Wextra", "-pedantic", "-Wno-unused-parameter");
-        sa_pushm(&cmd, "-ggdb3", "-pipe", "-O0" ,"-Wno-language-extension-token");
-        sa_push(&cmd, "-Wno-missing-field-initializers");
-        // Includes
-        sa_pushm(&cmd, "-I","./src/externals/linux/raylib-6.2_linux_amd64/include");
-        sa_pushm(&cmd, "-I","./src/externals");
-        // Sources
-        sa_push(&cmd, "./src/platforms/linux/linux.c");
-        sa_push(&cmd, "./src/main.c");
-
-        sa_push(&cmd, "./src/externals/linux/raylib-6.2_linux_amd64/lib/libraylib.a");
-        sa_pushm(&cmd, "-lX11", "-lGL", "-lopenal", "-lm", "-pthread", "-ldl");
-        
-        // Libs
-        sa_pushm(&cmd, "-o", "./build/goldensquad");
+        sa_pushm(&cmd, "sh", "build.sh", "release");
     #endif
     char* build_command = fds_cmd_render(&cmd);
 

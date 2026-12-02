@@ -1,19 +1,19 @@
 # GoldenSquad
 
-A launcher for the GoldenSquad Minecraft server and its modpacks. The Linux preview offers a Vanilla 1.21.1 build selection and shows launch progress at 0% with Play disabled.
+GoldenSquad is a C11 and raylib launcher interface. Select a build, enter a nickname and use Play to preview launch preparation locally. Settings adjusts the memory allocation for this session. Escape cancels settings or leaves the nickname field.
 
 ## Linux build
 
-The bundled raylib build targets x86-64 Linux. You need a C compiler and the X11, OpenGL, and OpenAL development libraries.
+The bundled raylib targets x86-64 Linux. Install a C compiler and the development libraries for X11, OpenGL and OpenAL. Debug builds also require the address and undefined-behavior sanitizer runtimes.
 
 ```sh
-./build.sh
+./build.sh release
 ./build/goldensquad
 ```
 
-The build copies the canyon artwork and bundled Iosevka Regular font beside the executable. [Iosevka 34.9.1](https://github.com/be5invis/Iosevka/releases/tag/v34.9.1) · [SIL Open Font License](assets/fonts/Iosevka-LICENSE.md)
+Use `./build.sh debug` for a sanitizer build. Both targets write the executable to `build/goldensquad`. Keep the accompanying `assets` directory with it when moving the launcher.
 
-`src/main.c` contains the shared UI and launcher loop. `src/platforms/Linux/linuxos.c` reads the Linux X11 work area so the initial window can fit inside desktop panels.
+The layout and palette live in `src/theme.c`. Input and preparation state are updated in `src/update.c`, and rendering lives in `src/ui/`. The bundled Inter Regular and Bold fonts are from [Inter 3.19](https://github.com/rsms/inter/releases/tag/v3.19) and include their [license](assets/fonts/Inter-LICENSE.txt).
 
 ## Artwork
 
