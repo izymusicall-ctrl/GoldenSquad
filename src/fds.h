@@ -7,7 +7,7 @@
 //      This is my library with different useful featurs made only for my
 project.
 //
-//	Version: 0.1.0
+//	Version: 0.1.1
 //
 //
 //
@@ -62,6 +62,9 @@ extern "C" {
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 typedef int64_t s64;
 typedef int32_t s32;
@@ -89,6 +92,13 @@ typedef intptr_t iptr;
 
 #ifndef TEMP_ARENA_SIZE
 #define TEMP_ARENA_SIZE (16 * MB)
+#endif
+
+// Temp arena size for threads started with fds_thread_create (the main thread
+// keeps TEMP_ARENA_SIZE). Overflowing a temp arena is fatal, size it for the
+// biggest temporary you need.
+#ifndef FDS_THREAD_TEMP_ARENA_SIZE
+#define FDS_THREAD_TEMP_ARENA_SIZE (1 * MB)
 #endif
 
 #ifndef SV_NPOS
@@ -266,6 +276,12 @@ struct fds_allocator {
 
   usize live_blocks_count;
 
+  // Cross-thread plumbing (see fds_alloc_transfer / fds_free_impl):
+  // `inbox` is a lock-free LIFO stack (linked through block_header.inbox_next)
+  // that OTHER threads push blocks onto; only the owner thread consumes it.
+  void *inbox;
+  u64 owner_tid; // thread that may touch the lists; see fds_allocator_adopt
+
 #ifdef DEBUG_MEM
   usize stats_alloc_count;
   usize stats_realloc_count;
@@ -284,10 +300,12 @@ typedef struct block_header {
   u32 magic;
   u32 is_tmp : 1;
   u32 is_permanent : 1;
+  u32 is_remote_free : 1; // pushed to owner's inbox to be freed by the owner
   fds_allocator *owner;
   usize size;
-  struct block_header *next;
+  struct block_header *next;  // owner's list links (owner thread only)
   struct block_header *prev;
+  struct block_header *inbox_next; // inbox link (lock-free, any thread)
 #ifdef DEBUG_MEM
   const char *file;
   s32 line;
@@ -671,6 +689,33 @@ fds_allocator *fds_allocator_current(void);
 
 // Явне очищення тимчасової пам'яті
 void fds_allocator_clear_tmp(fds_allocator *a);
+
+// Ownership rules
+//  * Every allocator has an OWNER THREAD (its creator, or whoever called
+//    fds_allocator_adopt). Only the owner may alloc / realloc-in-place /
+//    clear_tmp on it; anything else logs FERROR and returns NULL.
+//  * fds_free() and fds_realloc() of a block whose allocator belongs to
+//    another thread are SAFE: free is forwarded to the owner through a
+//    lock-free inbox (executed on the owner's next allocator call or at
+//    destroy), realloc allocates a replacement here and forwards the old one.
+//  * The owning allocator must outlive every forwarded free (join first).
+//
+// Moves one allocation to `dst` (NULL = current allocator) without copying;
+// the pointer stays valid and unchanged. Must be called by the thread that
+// owns the block's current allocator. `dst` may belong to another thread: the
+// block then waits in dst's inbox until its owner next uses it.
+// Temporary (alloc_tmp) blocks cannot be transferred. Returns ptr or NULL.
+void *fds_alloc_transfer(void *ptr, fds_allocator *dst);
+// Moves ALL non-temporary blocks of `src` into `dst` in one go. Returns the
+// number of blocks moved. Typical use: a worker hands its results to the parent.
+usize fds_allocator_transfer_all(fds_allocator *src, fds_allocator *dst);
+// Makes the calling thread the owner of `a` (e.g. a worker taking an
+// allocator created by the main thread). The previous owner must not use it
+// afterwards.
+void fds_allocator_adopt(fds_allocator *a);
+// Moves everything the calling thread's default allocator holds into `dst`
+// and destroys the (now empty) default allocator.
+void fds_allocator_thread_handoff(fds_allocator *dst);
 
 // Статистика та логування
 usize fds_allocator_live_blocks_count(fds_allocator *a);
@@ -1312,6 +1357,153 @@ void temp_arena_reset(void);
 FixedArena *temp_arena_get(void);
 void _temp_arena_thread_cleanup(s32 *dummy);
 
+//=======================================================
+//                       Threads
+//=======================================================
+// Native threads on top of pthreads (POSIX) / Win32 (_beginthreadex, SRWLOCK,
+// CONDITION_VARIABLE). No heap allocation inside primitives, so they are safe
+// to create in one thread and use / destroy in another.
+//
+// IMPORTANT (allocator): the default fds_allocator is THREAD-LOCAL. Memory
+// from FDS_MALLOC / fds_alloc must be freed by the thread that allocated it.
+// Pass data to a worker through the `arg` struct that the creator owns, and
+// let the creator free it after fds_thread_join().
+
+typedef s32 (*FdsThreadFn)(void *arg);
+
+#ifdef _WIN32
+typedef struct {
+  uptr handle;
+  bool is_valid;
+} FdsThread;
+typedef struct {
+  void *srw; /* SRWLOCK */
+} FdsMutex;
+typedef struct {
+  void *cv; /* CONDITION_VARIABLE */
+} FdsCond;
+#define FDS_MUTEX_INIT {0}
+#define FDS_COND_INIT {0}
+#else
+typedef struct {
+  pthread_t handle;
+  bool is_valid;
+} FdsThread;
+typedef struct {
+  pthread_mutex_t m;
+} FdsMutex;
+typedef struct {
+  pthread_cond_t c;
+} FdsCond;
+#define FDS_MUTEX_INIT {PTHREAD_MUTEX_INITIALIZER}
+#define FDS_COND_INIT {PTHREAD_COND_INITIALIZER}
+#endif
+
+typedef struct {
+  usize stack_size;     // 0 = system default
+  bool keep_allocator;  // true: do NOT destroy the thread's default allocator
+                        // on exit (it then lives until process exit).
+  fds_allocator *handoff_allocator; // if set: on exit, move everything the
+                        // thread still holds into this allocator instead of
+                        // freeing it (see fds_allocator_transfer_all)
+  usize temp_arena_size; // 0 = FDS_THREAD_TEMP_ARENA_SIZE
+} FdsThreadOpts;
+
+typedef struct {
+  s32 state; // 0 = not started, 1 = running, 2 = done
+} FdsOnce;
+#define FDS_ONCE_INIT {0}
+
+// ---- Thread lifecycle ----
+// Starts fn(arg) in a new thread. Returns false on failure.
+// The thread's temp arena and default allocator are cleaned up automatically
+// when fn returns, so TEMP_THREAD_SCOPE() is not needed inside workers.
+bool fds_thread_create(FdsThread *t, FdsThreadFn fn, void *arg);
+bool fds_thread_create_ex(FdsThread *t, FdsThreadFn fn, void *arg,
+                          const FdsThreadOpts *opts);
+// Waits for the thread; out_exit_code may be NULL.
+bool fds_thread_join(FdsThread *t, s32 *out_exit_code);
+// Lets the thread run on its own; it can no longer be joined.
+bool fds_thread_detach(FdsThread *t);
+u64 fds_thread_self_id(void);
+void fds_thread_yield(void);
+s32 fds_cpu_count(void);
+
+// ---- Mutex ----
+// Non-recursive. Static init: FdsMutex m = FDS_MUTEX_INIT;
+void fds_mutex_init(FdsMutex *m);
+void fds_mutex_destroy(FdsMutex *m);
+void fds_mutex_lock(FdsMutex *m);
+bool fds_mutex_trylock(FdsMutex *m);
+void fds_mutex_unlock(FdsMutex *m);
+
+// ---- Condition variable ----
+// Spurious wakeups are possible: always wait in a `while (!condition)` loop.
+// Static init: FdsCond c = FDS_COND_INIT;
+void fds_cond_init(FdsCond *c);
+void fds_cond_destroy(FdsCond *c);
+void fds_cond_wait(FdsCond *c, FdsMutex *m);
+// Returns true if signaled, false on timeout.
+bool fds_cond_timedwait(FdsCond *c, FdsMutex *m, u32 timeout_ms);
+void fds_cond_signal(FdsCond *c);
+void fds_cond_broadcast(FdsCond *c);
+
+// ---- Once ----
+// Runs fn exactly once even if called from many threads; the others wait
+// until it has finished.
+void fds_once(FdsOnce *once, void (*fn)(void));
+
+// ---- Scoped lock (like TEMP_SCOPE) ----
+// { FDS_LOCK_SCOPE(&m); ... }  // unlocked automatically at end of the scope
+static inline FdsMutex *_fds_lock_guard_acquire(FdsMutex *m) {
+  fds_mutex_lock(m);
+  return m;
+}
+static inline void _fds_lock_guard_release(FdsMutex **m) {
+  if (m && *m)
+    fds_mutex_unlock(*m);
+}
+#define FDS_CAT_(a, b) a##b
+#define FDS_CAT(a, b) FDS_CAT_(a, b)
+#define FDS_LOCK_SCOPE(mtx)                                                    \
+  FdsMutex *FDS_CAT(_fds_lock_guard_, __LINE__)                                \
+      __attribute__((cleanup(_fds_lock_guard_release))) =                      \
+          _fds_lock_guard_acquire(mtx)
+
+// ---- Atomics (sequentially consistent; GCC/Clang __atomic builtins) ----
+static inline s32 fds_atomic_load_s32(const s32 *p) {
+  return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+}
+static inline void fds_atomic_store_s32(s32 *p, s32 v) {
+  __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+}
+// Returns the value BEFORE the addition.
+static inline s32 fds_atomic_add_s32(s32 *p, s32 v) {
+  return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+}
+// If *p == expected, sets *p = desired and returns true.
+static inline bool fds_atomic_cas_s32(s32 *p, s32 expected, s32 desired) {
+  return __atomic_compare_exchange_n(p, &expected, desired, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+static inline s64 fds_atomic_load_s64(const s64 *p) {
+  return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+}
+static inline void fds_atomic_store_s64(s64 *p, s64 v) {
+  __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+}
+static inline s64 fds_atomic_add_s64(s64 *p, s64 v) {
+  return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+}
+static inline bool fds_atomic_cas_s64(s64 *p, s64 expected, s64 desired) {
+  return __atomic_compare_exchange_n(p, &expected, desired, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+// Frees the calling thread's default allocator and resets it. Called
+// automatically at the end of every thread started by fds_thread_create.
+void fds_allocator_thread_cleanup(void);
+
 s32 fds_user_main(StringArray args);
 
 // Start of implementation!!!
@@ -1367,6 +1559,7 @@ static const char EMPTY_STR[] = "";
 
 FDS_THREAD_LOCAL FixedArena temp_arena_instance = zero;
 FDS_THREAD_LOCAL s32 temp_arena_initialized = 0;
+FDS_THREAD_LOCAL usize temp_arena_capacity = 0; /* 0 = TEMP_ARENA_SIZE */
 
 FDS_THREAD_LOCAL __attribute__((unused)) static FdsConsole console = {
     .log = impl_log,
@@ -4677,7 +4870,8 @@ char *growing_arena_strdup(GrowingArena *arena, const char *str) {
 
 FixedArena *temp_arena_get(void) {
   if (!temp_arena_initialized) {
-    temp_arena_instance = fixed_arena_create(TEMP_ARENA_SIZE);
+    temp_arena_instance = fixed_arena_create(
+        temp_arena_capacity ? temp_arena_capacity : TEMP_ARENA_SIZE);
     temp_arena_initialized = 1;
   }
   return &temp_arena_instance;
@@ -5599,8 +5793,10 @@ static block_header *raw_alloc_block(fds_allocator *owner, usize size) {
   h->size = size;
   h->next = NULL;
   h->prev = NULL;
+  h->inbox_next = NULL;
   h->is_tmp = 0;
   h->is_permanent = 0;
+  h->is_remote_free = 0;
 #ifdef DEBUG_MEM
   h->file = NULL;
   h->line = 0;
@@ -5637,10 +5833,96 @@ static void list_push(block_header **head, block_header *h) {
   *head = h;
 }
 
+// ---------------------------------------------------------------------------
+// Ownership / cross-thread plumbing
+// ---------------------------------------------------------------------------
+static inline bool alloc_owned(const fds_allocator *a) {
+  return a->owner_tid == fds_thread_self_id();
+}
+
+// Block bookkeeping that only the owner thread may do.
+static void acct_add(fds_allocator *a, const block_header *h) {
+  a->live_blocks_count++;
+#ifdef DEBUG_MEM
+  a->stats_current_allocated += h->size;
+  if (a->stats_current_allocated > a->stats_peak_allocated)
+    a->stats_peak_allocated = a->stats_current_allocated;
+#else
+  (void)h;
+#endif
+}
+
+static void acct_remove(fds_allocator *a, const block_header *h) {
+  if (a->live_blocks_count > 0)
+    a->live_blocks_count--;
+#ifdef DEBUG_MEM
+  a->stats_current_allocated = a->stats_current_allocated >= h->size
+                                   ? a->stats_current_allocated - h->size
+                                   : 0;
+#else
+  (void)h;
+#endif
+}
+
+// Unlinks and releases a block that is in `owner`'s own lists. Owner thread
+// only (or the destroying thread once no one else uses the allocator).
+static void free_block_local(fds_allocator *owner, block_header *h) {
+  if (h->is_tmp) {
+    list_remove((block_header **)&owner->tmp_active, h);
+  } else {
+    list_remove((block_header **)&owner->all_blocks, h);
+    if (owner->live_blocks_count > 0)
+      owner->live_blocks_count--;
+#ifdef DEBUG_MEM
+    owner->stats_free_count++;
+    if (owner->stats_current_allocated >= h->size) {
+      owner->stats_current_allocated -= h->size;
+    } else {
+      owner->stats_current_allocated = 0;
+    }
+    owner->stats_total_freed += h->size;
+#endif
+  }
+  raw_free_block(h);
+}
+
+// Lock-free push of the chain first..last (linked via inbox_next) onto
+// dst->inbox. Safe from any thread. The owner only ever takes the WHOLE stack
+// with one exchange, so there is no ABA problem.
+static void inbox_push(fds_allocator *dst, block_header *first,
+                       block_header *last) {
+  void *old = __atomic_load_n(&dst->inbox, __ATOMIC_RELAXED);
+  do {
+    last->inbox_next = (block_header *)old;
+  } while (!__atomic_compare_exchange_n(&dst->inbox, &old, (void *)first, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+// Applies everything other threads left in the inbox: adopts transferred
+// blocks, executes forwarded frees.
+static void alloc_drain_inbox(fds_allocator *a) {
+  if (!a || __atomic_load_n(&a->inbox, __ATOMIC_RELAXED) == NULL)
+    return;
+  block_header *h =
+      (block_header *)__atomic_exchange_n(&a->inbox, NULL, __ATOMIC_ACQUIRE);
+  while (h) {
+    block_header *next = h->inbox_next;
+    h->inbox_next = NULL;
+    if (h->is_remote_free) {
+      h->is_remote_free = 0;
+      free_block_local(a, h);
+    } else {
+      list_push((block_header **)&a->all_blocks, h);
+      acct_add(a, h);
+    }
+    h = next;
+  }
+}
+
 void fds_allocator_clear_tmp(fds_allocator *a) {
   if (!a)
     a = fds_allocator_current();
-  if (!a || !a->tmp_active)
+  if (!a || !alloc_owned(a) || !a->tmp_active)
     return;
 
   block_header *active = (block_header *)a->tmp_active;
@@ -5672,6 +5954,15 @@ static void *alloc_internal(fds_allocator *a, usize size, const char *file,
     a = fds_allocator_current();
   if (!a)
     return NULL;
+
+  if (!alloc_owned(a)) {
+    fds_log(FERROR,
+            "allocator %p used by a thread that does not own it "
+            "(use fds_allocator_adopt)",
+            (void *)a);
+    return NULL;
+  }
+  alloc_drain_inbox(a);
 
   block_header *h = raw_alloc_block(a, size);
   if (!h)
@@ -5705,6 +5996,8 @@ void *fds_alloc_impl(fds_allocator *a, usize size) {
 void *fds_calloc_impl(fds_allocator *a, usize num, usize size) {
   if (!a)
     a = fds_allocator_current();
+  if (size != 0 && num > SIZE_MAX / size)
+    return NULL;
   usize total = num * size;
   void *ptr = alloc_internal(a, total, NULL, 0, 0);
   if (ptr)
@@ -5712,24 +6005,47 @@ void *fds_calloc_impl(fds_allocator *a, usize num, usize size) {
   return ptr;
 }
 
-void *fds_realloc_impl(fds_allocator *a, void *ptr, usize new_size) {
+static void *realloc_core(fds_allocator *a, void *ptr, usize new_size,
+                          const char *file, s32 line) {
   if (ptr == NULL)
-    return alloc_internal(a, new_size, NULL, 0, 0);
+    return alloc_internal(a, new_size, file, line, 0);
   if (new_size == 0) {
     fds_free_impl(a, ptr);
     return NULL;
   }
+  if (new_size > SIZE_MAX - HEADER_SIZE)
+    return NULL;
 
   block_header *h = header_from_ptr(ptr);
   if (!h)
     return NULL;
 
-  // Використовуємо ДІЙСНОГО власника, який створював блок
+  // Use the REAL owner, the one that created the block.
   fds_allocator *owner =
       h->owner ? h->owner : (a ? a : fds_allocator_current());
   if (!owner)
     return NULL;
 
+  if (!alloc_owned(owner)) {
+    // The block lives in another thread's lists, which we must not touch.
+    // Allocate the replacement here, copy, and forward the old block to its
+    // owner to be freed.
+    if (h->is_tmp) {
+      fds_log(FERROR, "cannot realloc a temporary block from another thread");
+      return NULL;
+    }
+    void *np = alloc_internal(a, new_size, file, line, 0);
+    if (!np)
+      return NULL;
+    memcpy(np, ptr, h->size < new_size ? h->size : new_size);
+    fds_free_impl(a, ptr);
+    return np;
+  }
+  alloc_drain_inbox(owner);
+
+#ifdef DEBUG_MEM
+  usize old_size = h->size;
+#endif
   if (h->is_tmp) {
     list_remove((block_header **)&owner->tmp_active, h);
   } else {
@@ -5748,13 +6064,41 @@ void *fds_realloc_impl(fds_allocator *a, void *ptr, usize new_size) {
 
   new_h->size = new_size;
   new_h->owner = owner;
+#ifdef DEBUG_MEM
+  if (file) {
+    new_h->file = file;
+    new_h->line = line;
+  }
+#else
+  (void)file;
+  (void)line;
+#endif
 
   if (new_h->is_tmp) {
     list_push((block_header **)&owner->tmp_active, new_h);
   } else {
     list_push((block_header **)&owner->all_blocks, new_h);
+#ifdef DEBUG_MEM
+    owner->stats_realloc_count++;
+    if (new_size > old_size) {
+      owner->stats_current_allocated += (new_size - old_size);
+      owner->stats_total_allocated += (new_size - old_size);
+    } else {
+      if (owner->stats_current_allocated >= (old_size - new_size)) {
+        owner->stats_current_allocated -= (old_size - new_size);
+      } else {
+        owner->stats_current_allocated = 0;
+      }
+      owner->stats_total_freed += (old_size - new_size);
+    }
+    update_peak(owner);
+#endif
   }
   return ptr_from_header(new_h);
+}
+
+void *fds_realloc_impl(fds_allocator *a, void *ptr, usize new_size) {
+  return realloc_core(a, ptr, new_size, NULL, 0);
 }
 
 void fds_free_impl(fds_allocator *a, void *ptr) {
@@ -5765,35 +6109,32 @@ void fds_free_impl(fds_allocator *a, void *ptr) {
   if (!h)
     return;
 
-  // Автоматичний захист: шукаємо власника через заголовок
+  // The block's own allocator decides, not the one passed in.
   fds_allocator *owner =
       h->owner ? h->owner : (a ? a : fds_allocator_current());
   if (!owner)
     return;
 
-  if (h->is_tmp) {
-    list_remove((block_header **)&owner->tmp_active, h);
-  } else {
-    list_remove((block_header **)&owner->all_blocks, h);
-    if (owner->live_blocks_count > 0)
-      owner->live_blocks_count--;
-#ifdef DEBUG_MEM
-    owner->stats_free_count++;
-    if (owner->stats_current_allocated >= h->size) {
-      owner->stats_current_allocated -= h->size;
-    } else {
-      owner->stats_current_allocated = 0;
+  if (!alloc_owned(owner)) {
+    // Another thread's allocator: do not touch its lists. Hand the block back
+    // through the inbox, the owner frees it on its next allocator call.
+    if (h->is_tmp) {
+      fds_log(FERROR, "cannot free a temporary block from another thread");
+      return;
     }
-    owner->stats_total_freed += h->size;
-#endif
+    h->is_remote_free = 1;
+    inbox_push(owner, h, h);
+    return;
   }
-  raw_free_block(h);
+
+  alloc_drain_inbox(owner);
+  free_block_local(owner, h);
 }
 
 void *fds_alloc_tmp_impl(fds_allocator *a, usize size) {
   if (!a)
     a = fds_allocator_current();
-  if (!a)
+  if (!a || !alloc_owned(a))
     return NULL;
 
   block_header *h = NULL;
@@ -5836,6 +6177,8 @@ void *fds_calloc_impl_tracked(fds_allocator *a, usize num, usize size,
                               const char *file, s32 line) {
   if (!a)
     a = fds_allocator_current();
+  if (size != 0 && num > SIZE_MAX / size)
+    return NULL;
   usize total = num * size;
   void *ptr = alloc_internal(a, total, file, line, 0);
   if (ptr)
@@ -5845,71 +6188,14 @@ void *fds_calloc_impl_tracked(fds_allocator *a, usize num, usize size,
 
 void *fds_realloc_impl_tracked(fds_allocator *a, void *ptr, usize new_size,
                                const char *file, s32 line) {
-  if (ptr == NULL)
-    return alloc_internal(a, new_size, file, line, 0);
-  if (new_size == 0) {
-    fds_free_impl(a, ptr);
-    return NULL;
-  }
-
-  block_header *h = header_from_ptr(ptr);
-  if (!h)
-    return NULL;
-
-  fds_allocator *owner =
-      h->owner ? h->owner : (a ? a : fds_allocator_current());
-  if (!owner)
-    return NULL;
-
-  usize old_size = h->size;
-  if (h->is_tmp) {
-    list_remove((block_header **)&owner->tmp_active, h);
-  } else {
-    list_remove((block_header **)&owner->all_blocks, h);
-  }
-
-  block_header *new_h = (block_header *)realloc(h, HEADER_SIZE + new_size);
-  if (!new_h) {
-    if (h->is_tmp) {
-      list_push((block_header **)&owner->tmp_active, h);
-    } else {
-      list_push((block_header **)&owner->all_blocks, h);
-    }
-    return NULL;
-  }
-
-  new_h->size = new_size;
-  new_h->owner = owner;
-  new_h->file = file;
-  new_h->line = line;
-
-  if (new_h->is_tmp) {
-    list_push((block_header **)&owner->tmp_active, new_h);
-  } else {
-    list_push((block_header **)&owner->all_blocks, new_h);
-    owner->stats_realloc_count++;
-    if (new_size > old_size) {
-      owner->stats_current_allocated += (new_size - old_size);
-      owner->stats_total_allocated += (new_size - old_size);
-    } else {
-      if (owner->stats_current_allocated >= (old_size - new_size)) {
-        owner->stats_current_allocated -= (old_size - new_size);
-      } else {
-        owner->stats_current_allocated = 0;
-      }
-      owner->stats_total_freed += (old_size - new_size);
-    }
-    update_peak(owner);
-  }
-
-  return ptr_from_header(new_h);
+  return realloc_core(a, ptr, new_size, file, line);
 }
 
 void *fds_alloc_tmp_impl_tracked(fds_allocator *a, usize size, const char *file,
                                  s32 line) {
   if (!a)
     a = fds_allocator_current();
-  if (!a)
+  if (!a || !alloc_owned(a))
     return NULL;
 
   block_header *h = NULL;
@@ -5971,6 +6257,7 @@ fds_allocator *fds_allocator_create(void) {
   a->free_fn = fds_free_impl;
   a->alloc_tmp_fn = fds_alloc_tmp_impl;
   a->alloc_permanent_fn = fds_alloc_permanent_impl;
+  a->owner_tid = fds_thread_self_id();
 
   return a;
 }
@@ -5978,6 +6265,11 @@ fds_allocator *fds_allocator_create(void) {
 void fds_allocator_destroy(fds_allocator *a) {
   if (!a)
     return;
+
+  // Apply pending transfers / forwarded frees first so they are accounted
+  // (and freed) like everything else. Destroying from a thread other than the
+  // owner is fine as long as nobody uses the allocator any more.
+  alloc_drain_inbox(a);
 
 #ifdef DEBUG_MEM
   block_header *h_leak = (block_header *)a->all_blocks;
@@ -6019,15 +6311,119 @@ static FDS_THREAD_LOCAL fds_allocator *tls_current_allocator = NULL;
 static FDS_THREAD_LOCAL fds_allocator *tls_alloc_stack[FDS_MAX_ALLOC_STACK];
 static FDS_THREAD_LOCAL s32 tls_alloc_stack_depth = 0;
 
+static FDS_THREAD_LOCAL fds_allocator *tls_default_allocator = NULL;
+
 fds_allocator *fds_allocator_current(void) {
   if (tls_current_allocator == NULL) {
-    static FDS_THREAD_LOCAL fds_allocator *default_allocator = NULL;
-    if (default_allocator == NULL) {
-      default_allocator = fds_allocator_create();
+    if (tls_default_allocator == NULL) {
+      tls_default_allocator = fds_allocator_create();
     }
-    return default_allocator;
+    return tls_default_allocator;
   }
   return tls_current_allocator;
+}
+
+void fds_allocator_thread_cleanup(void) {
+  if (tls_default_allocator) {
+    fds_allocator_destroy(tls_default_allocator);
+    tls_default_allocator = NULL;
+  }
+}
+
+void fds_allocator_adopt(fds_allocator *a) {
+  if (!a)
+    return;
+  a->owner_tid = fds_thread_self_id();
+  alloc_drain_inbox(a);
+}
+
+void *fds_alloc_transfer(void *ptr, fds_allocator *dst) {
+  if (!ptr)
+    return NULL;
+  if (!dst)
+    dst = fds_allocator_current();
+  block_header *h = header_from_ptr(ptr);
+  if (!h || !h->owner || !dst)
+    return NULL;
+
+  fds_allocator *src = h->owner;
+  if (src == dst)
+    return ptr;
+  if (h->is_tmp) {
+    fds_log(FERROR, "temporary blocks cannot be transferred");
+    return NULL;
+  }
+  if (!alloc_owned(src)) {
+    fds_log(FERROR, "block can only be transferred by the thread that owns "
+                    "its allocator");
+    return NULL;
+  }
+
+  // Make sure `h` is really in src's list (it may still sit in src's inbox if
+  // it was transferred to src a moment ago).
+  alloc_drain_inbox(src);
+
+  list_remove((block_header **)&src->all_blocks, h);
+  acct_remove(src, h);
+  h->owner = dst;
+
+  inbox_push(dst, h, h);
+  if (alloc_owned(dst))
+    alloc_drain_inbox(dst);
+  return ptr;
+}
+
+usize fds_allocator_transfer_all(fds_allocator *src, fds_allocator *dst) {
+  if (!src)
+    src = fds_allocator_current();
+  if (!dst)
+    dst = fds_allocator_current();
+  if (!src || !dst || src == dst)
+    return 0;
+  if (!alloc_owned(src)) {
+    fds_log(FERROR, "only the owner thread can transfer from an allocator");
+    return 0;
+  }
+
+  alloc_drain_inbox(src);
+
+  // Detach the whole list, re-label each block, and publish it to dst as ONE
+  // chain with a single CAS.
+  block_header *first = NULL, *last = NULL;
+  usize moved = 0;
+  block_header *h = (block_header *)src->all_blocks;
+  while (h) {
+    block_header *next = h->next;
+    acct_remove(src, h);
+    h->owner = dst;
+    h->prev = NULL;
+    h->next = NULL;
+    h->inbox_next = NULL;
+    if (last)
+      last->inbox_next = h;
+    else
+      first = h;
+    last = h;
+    moved++;
+    h = next;
+  }
+  src->all_blocks = NULL;
+  src->live_blocks_count = 0;
+
+  if (first) {
+    inbox_push(dst, first, last);
+    if (alloc_owned(dst))
+      alloc_drain_inbox(dst);
+  }
+  return moved;
+}
+
+void fds_allocator_thread_handoff(fds_allocator *dst) {
+  if (!tls_default_allocator)
+    return;
+  if (dst)
+    fds_allocator_transfer_all(tls_default_allocator, dst);
+  fds_allocator_thread_cleanup();
 }
 
 void fds_allocator_push(fds_allocator *a) {
@@ -6048,6 +6444,8 @@ void fds_allocator_pop(void) {
 usize fds_allocator_live_blocks_count(fds_allocator *a) {
   if (!a)
     a = fds_allocator_current();
+  if (alloc_owned(a))
+    alloc_drain_inbox(a);
   return a->live_blocks_count;
 }
 
@@ -6398,6 +6796,306 @@ void fds_go_rebuild_urself(s32 argc, char **argv, const char *source_path) {
 }
 // FDS files and folders fuctions End
 // ================================================================================================================
+// Threads functions Start
+// ================================================================================================================
+
+#ifdef _WIN32
+#include <process.h>
+#endif
+
+// Context handed to the new thread. Allocated with the RAW libc malloc on
+// purpose: it is allocated by the creator and freed by the worker, which would
+// break the (thread-local) fds_allocator bookkeeping.
+typedef struct {
+  FdsThreadFn fn;
+  void *arg;
+  bool keep_allocator;
+  fds_allocator *handoff;
+  usize temp_arena_size;
+} fds_thread_ctx;
+
+static s32 fds_thread_run(fds_thread_ctx *ctx) {
+  FdsThreadFn fn = ctx->fn;
+  void *arg = ctx->arg;
+  bool keep_allocator = ctx->keep_allocator;
+  fds_allocator *handoff = ctx->handoff;
+  temp_arena_capacity =
+      ctx->temp_arena_size ? ctx->temp_arena_size : FDS_THREAD_TEMP_ARENA_SIZE;
+  free(ctx);
+
+  s32 code = fn(arg);
+
+  // Per-thread cleanup. Order matters: the temp arena's buffer belongs to the
+  // thread's default allocator, so it must go first.
+  temp_arena_destroy();
+  if (g_state.log_file) {
+    fclose(g_state.log_file);
+    g_state.log_file = NULL;
+  }
+  if (handoff)
+    fds_allocator_thread_handoff(handoff);
+  else if (!keep_allocator)
+    fds_allocator_thread_cleanup();
+  return code;
+}
+
+#ifdef _WIN32
+static unsigned __stdcall fds_thread_entry(void *p) {
+  return (unsigned)fds_thread_run((fds_thread_ctx *)p);
+}
+#else
+static void *fds_thread_entry(void *p) {
+  s32 code = fds_thread_run((fds_thread_ctx *)p);
+  return (void *)(iptr)code;
+}
+#endif
+
+bool fds_thread_create(FdsThread *t, FdsThreadFn fn, void *arg) {
+  return fds_thread_create_ex(t, fn, arg, NULL);
+}
+
+bool fds_thread_create_ex(FdsThread *t, FdsThreadFn fn, void *arg,
+                          const FdsThreadOpts *opts) {
+  if (!t || !fn)
+    return false;
+  t->is_valid = false;
+
+  fds_thread_ctx *ctx = (fds_thread_ctx *)malloc(sizeof(*ctx));
+  if (!ctx)
+    return false;
+  ctx->fn = fn;
+  ctx->arg = arg;
+  ctx->keep_allocator = opts ? opts->keep_allocator : false;
+  ctx->handoff = opts ? opts->handoff_allocator : NULL;
+  ctx->temp_arena_size = opts ? opts->temp_arena_size : 0;
+  usize stack_size = opts ? opts->stack_size : 0;
+
+#ifdef _WIN32
+  uptr h = (uptr)_beginthreadex(NULL, (unsigned)stack_size, fds_thread_entry,
+                                ctx, 0, NULL);
+  if (h == 0) {
+    free(ctx);
+    return false;
+  }
+  t->handle = h;
+#else
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  if (stack_size > 0)
+    pthread_attr_setstacksize(&attr, stack_size);
+  s32 rc = pthread_create(&t->handle, &attr, fds_thread_entry, ctx);
+  pthread_attr_destroy(&attr);
+  if (rc != 0) {
+    free(ctx);
+    return false;
+  }
+#endif
+  t->is_valid = true;
+  return true;
+}
+
+bool fds_thread_join(FdsThread *t, s32 *out_exit_code) {
+  if (!t || !t->is_valid)
+    return false;
+#ifdef _WIN32
+  HANDLE h = (HANDLE)t->handle;
+  if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0)
+    return false;
+  DWORD code = 0;
+  GetExitCodeThread(h, &code);
+  CloseHandle(h);
+  if (out_exit_code)
+    *out_exit_code = (s32)code;
+#else
+  void *ret = NULL;
+  if (pthread_join(t->handle, &ret) != 0)
+    return false;
+  if (out_exit_code)
+    *out_exit_code = (s32)(iptr)ret;
+#endif
+  t->is_valid = false;
+  return true;
+}
+
+bool fds_thread_detach(FdsThread *t) {
+  if (!t || !t->is_valid)
+    return false;
+#ifdef _WIN32
+  CloseHandle((HANDLE)t->handle);
+#else
+  if (pthread_detach(t->handle) != 0)
+    return false;
+#endif
+  t->is_valid = false;
+  return true;
+}
+
+u64 fds_thread_self_id(void) {
+#ifdef _WIN32
+  return (u64)GetCurrentThreadId();
+#else
+  return (u64)(uptr)pthread_self();
+#endif
+}
+
+void fds_thread_yield(void) {
+#ifdef _WIN32
+  SwitchToThread();
+#else
+  sched_yield();
+#endif
+}
+
+s32 fds_cpu_count(void) {
+#ifdef _WIN32
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  return si.dwNumberOfProcessors > 0 ? (s32)si.dwNumberOfProcessors : 1;
+#else
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? (s32)n : 1;
+#endif
+}
+
+// ---- Mutex ----
+#ifdef _WIN32
+#define FDS_SRW(m) ((PSRWLOCK) & (m)->srw)
+#define FDS_CV(c) ((PCONDITION_VARIABLE) & (c)->cv)
+#endif
+
+void fds_mutex_init(FdsMutex *m) {
+  FDS_ASSERT(m != NULL, "FdsMutex pointer is NULL");
+#ifdef _WIN32
+  InitializeSRWLock(FDS_SRW(m));
+#else
+  s32 rc = pthread_mutex_init(&m->m, NULL);
+  FDS_ASSERT(rc == 0, "pthread_mutex_init failed");
+  fds_unused(rc);
+#endif
+}
+
+void fds_mutex_destroy(FdsMutex *m) {
+  FDS_ASSERT(m != NULL, "FdsMutex pointer is NULL");
+#ifdef _WIN32
+  fds_unused(m); /* SRWLOCK needs no cleanup */
+#else
+  pthread_mutex_destroy(&m->m);
+#endif
+}
+
+void fds_mutex_lock(FdsMutex *m) {
+  FDS_ASSERT(m != NULL, "FdsMutex pointer is NULL");
+#ifdef _WIN32
+  AcquireSRWLockExclusive(FDS_SRW(m));
+#else
+  s32 rc = pthread_mutex_lock(&m->m);
+  FDS_ASSERT(rc == 0, "pthread_mutex_lock failed");
+  fds_unused(rc);
+#endif
+}
+
+bool fds_mutex_trylock(FdsMutex *m) {
+  FDS_ASSERT(m != NULL, "FdsMutex pointer is NULL");
+#ifdef _WIN32
+  return TryAcquireSRWLockExclusive(FDS_SRW(m)) != 0;
+#else
+  return pthread_mutex_trylock(&m->m) == 0;
+#endif
+}
+
+void fds_mutex_unlock(FdsMutex *m) {
+  FDS_ASSERT(m != NULL, "FdsMutex pointer is NULL");
+#ifdef _WIN32
+  ReleaseSRWLockExclusive(FDS_SRW(m));
+#else
+  s32 rc = pthread_mutex_unlock(&m->m);
+  FDS_ASSERT(rc == 0, "pthread_mutex_unlock failed");
+  fds_unused(rc);
+#endif
+}
+
+// ---- Condition variable ----
+void fds_cond_init(FdsCond *c) {
+  FDS_ASSERT(c != NULL, "FdsCond pointer is NULL");
+#ifdef _WIN32
+  InitializeConditionVariable(FDS_CV(c));
+#else
+  s32 rc = pthread_cond_init(&c->c, NULL);
+  FDS_ASSERT(rc == 0, "pthread_cond_init failed");
+  fds_unused(rc);
+#endif
+}
+
+void fds_cond_destroy(FdsCond *c) {
+  FDS_ASSERT(c != NULL, "FdsCond pointer is NULL");
+#ifdef _WIN32
+  fds_unused(c);
+#else
+  pthread_cond_destroy(&c->c);
+#endif
+}
+
+void fds_cond_wait(FdsCond *c, FdsMutex *m) {
+  FDS_ASSERT(c != NULL && m != NULL, "FdsCond / FdsMutex pointer is NULL");
+#ifdef _WIN32
+  SleepConditionVariableSRW(FDS_CV(c), FDS_SRW(m), INFINITE, 0);
+#else
+  pthread_cond_wait(&c->c, &m->m);
+#endif
+}
+
+bool fds_cond_timedwait(FdsCond *c, FdsMutex *m, u32 timeout_ms) {
+  FDS_ASSERT(c != NULL && m != NULL, "FdsCond / FdsMutex pointer is NULL");
+#ifdef _WIN32
+  return SleepConditionVariableSRW(FDS_CV(c), FDS_SRW(m), timeout_ms, 0) != 0;
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += (time_t)(timeout_ms / 1000);
+  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec += 1;
+    ts.tv_nsec -= 1000000000L;
+  }
+  return pthread_cond_timedwait(&c->c, &m->m, &ts) == 0;
+#endif
+}
+
+void fds_cond_signal(FdsCond *c) {
+  FDS_ASSERT(c != NULL, "FdsCond pointer is NULL");
+#ifdef _WIN32
+  WakeConditionVariable(FDS_CV(c));
+#else
+  pthread_cond_signal(&c->c);
+#endif
+}
+
+void fds_cond_broadcast(FdsCond *c) {
+  FDS_ASSERT(c != NULL, "FdsCond pointer is NULL");
+#ifdef _WIN32
+  WakeAllConditionVariable(FDS_CV(c));
+#else
+  pthread_cond_broadcast(&c->c);
+#endif
+}
+
+// ---- Once ----
+void fds_once(FdsOnce *once, void (*fn)(void)) {
+  FDS_ASSERT(once != NULL && fn != NULL, "FdsOnce / fn is NULL");
+  if (fds_atomic_load_s32(&once->state) == 2)
+    return;
+  if (fds_atomic_cas_s32(&once->state, 0, 1)) {
+    fn();
+    fds_atomic_store_s32(&once->state, 2);
+  } else {
+    while (fds_atomic_load_s32(&once->state) != 2)
+      fds_thread_yield();
+  }
+}
+
+// Threads functions End
+// ================================================================================================================
+
 #endif // FDS_IMPL
 
 #ifdef __cplusplus
