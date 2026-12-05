@@ -47,6 +47,9 @@ int main(int argc, char **argv)
     sa_push(&cmd, "-std=c11");
     sa_pushm(&cmd, "-Wall", "-Wextra", "-pedantic", "-Wno-unused-parameter");
     sa_pushm(&cmd, "-ggdb3", "-pipe", "-O0" ,"-Wno-language-extension-token");
+    
+    sa_pushm(&cmd, "-fsanitize=address", "-fsanitize=undefined");
+    
     // Includes
     sa_pushm(&cmd, "-I","src/externals/win32/raylib-6.2_win64_mingw-w64/include");
     // Libs
@@ -57,6 +60,8 @@ int main(int argc, char **argv)
 
     sa_pushm(&cmd, "-o", "build/" EXE_NAME);
     #else
+
+        // "-fsanitize=leak", "-fsanitize=thread"
         sa_pushm(&cmd, "sh", "build.sh", "release");
     #endif
     char* build_command = fds_cmd_render(&cmd);
