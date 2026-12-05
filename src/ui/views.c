@@ -7,12 +7,14 @@ const Build builds[BUILD_COUNT] = {{"Vanilla", "1.21.1", "vanilla-1.21.1"},
                                    {"Tech Pack", "1.20.1", "tech-1.20.1"}};
 const NewsCard news[NEWS_COUNT] = {{"New Canyon Biome", "Update 1.4.1"},
                                    {"Golden Boss Battle", "Weekend event"}};
-static void draw_titlebar(const App *a, const Layout *l) {
+static void draw_titlebar(const App *a, const Layout *l)
+{
   label(a->assets.bold, "GoldenSquad", l->title, theme.body, theme.gold, false);
   DrawLineV((Vector2){0, l->title.height},
             (Vector2){l->window.width, l->title.height}, theme.edge);
 }
-static void draw_sidebar(const App *a, const Layout *l, double now) {
+static void draw_sidebar(const App *a, const Layout *l, double now)
+{
   panel(l->side, theme.panel, theme.edge, theme.radius);
   Rectangle row = l->nick;
   row.y -= theme.heading;
@@ -27,11 +29,13 @@ static void draw_sidebar(const App *a, const Layout *l, double now) {
   button(a->assets.bold, l->settings, "Settings", a->anim.hover[SETTINGS], 0,
          false);
 }
-static void draw_hero(const App *a, const Layout *l) {
+static void draw_hero(const App *a, const Layout *l)
+{
   Rectangle r = l->hero;
   Texture2D t = a->assets.canyon;
   DrawRectangleRec(r, theme.panel);
-  if (IsTextureValid(t)) {
+  if (IsTextureValid(t))
+  {
     float scale = fmaxf(r.width / (float)t.width, r.height / (float)t.height);
     float w = r.width / scale, h = r.height / scale;
     DrawTexturePro(
@@ -52,7 +56,8 @@ static void draw_hero(const App *a, const Layout *l) {
   for (size_t i = 0; i < NEWS_COUNT; i++)
     news_card(&a->assets, l->news[i], &news[i], a->anim.hover[NEWS_FIRST + i]);
 }
-static void draw_footer(const App *a, const Layout *l) {
+static void draw_footer(const App *a, const Layout *l)
+{
   panel(l->footer, theme.panel, theme.edge, theme.radius);
   char ram[32], pct[16];
   int n = snprintf(ram, sizeof ram, "%d MB RAM", a->ram);
@@ -86,7 +91,8 @@ static void draw_footer(const App *a, const Layout *l) {
   button(a->assets.bold, l->play, a->state == PREPARING ? "Preparing" : "Play",
          a->anim.hover[PLAY], a->anim.press, true);
 }
-static void draw_settings_modal(const App *a, const Layout *l) {
+static void draw_settings_modal(const App *a, const Layout *l)
+{
   DrawRectangleRec(l->window, Fade(theme.shadow, 0.68f));
   panel(l->modal, theme.panel, theme.edge, theme.radius);
   Rectangle row = {l->modal.x + theme.pad, l->modal.y + theme.pad,
@@ -101,7 +107,8 @@ static void draw_settings_modal(const App *a, const Layout *l) {
   slider(l->slider, a->anim.ram, a->anim.hover[SLIDER]);
   button(a->assets.bold, l->save, "Save & close", a->anim.hover[SAVE], 0, true);
 }
-void render(const App *a, const Layout *l, double now) {
+void render(const App *a, const Layout *l, double now)
+{
   ClearBackground(theme.bg);
   draw_titlebar(a, l);
   draw_sidebar(a, l, now);
