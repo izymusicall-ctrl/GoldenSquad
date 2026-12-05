@@ -1,18 +1,22 @@
 #include "widgets.h"
 #include <math.h>
 #include <rlgl.h>
-static float rounding(Rectangle r, float radius) {
+static float rounding(Rectangle r, float radius)
+{
   return fminf(1, 2 * radius / fminf(r.width, r.height));
 }
-void panel(Rectangle r, Color fill, Color border, float radius) {
+void panel(Rectangle r, Color fill, Color border, float radius)
+{
   float curve = rounding(r, radius);
   DrawRectangleRounded(r, curve, CURVE_SEGMENTS, fill);
   DrawRectangleRoundedLinesEx(r, curve, CURVE_SEGMENTS, theme.line, border);
 }
 void label(Font f, const char *text, Rectangle r, float size, Color color,
-           bool center) {
+           bool center)
+{
   float width = MeasureTextEx(f, text, size, 0).x;
-  if (width > r.width && width > 0) {
+  if (width > r.width && width > 0)
+  {
     size *= r.width / width;
     width = r.width;
   }
@@ -21,13 +25,16 @@ void label(Font f, const char *text, Rectangle r, float size, Color color,
                        r.y + (r.height - size) / 2},
              size, 0, color);
 }
-static Rectangle inset(Rectangle r, float d) {
+static Rectangle inset(Rectangle r, float d)
+{
   return (Rectangle){r.x + d, r.y + d, r.width - 2 * d, r.height - 2 * d};
 }
-static Color blend(Color a, Color b, float amount) {
+static Color blend(Color a, Color b, float amount)
+{
   return ColorLerp(a, b, amount);
 }
-static Vector2 edge_point(Rectangle r, float rad, int index) {
+static Vector2 edge_point(Rectangle r, float rad, int index)
+{
   const int per = CURVE_SEGMENTS + 1;
   int corner = (index / per) % 4;
   float angle =
@@ -36,16 +43,19 @@ static Vector2 edge_point(Rectangle r, float rad, int index) {
   float cy = corner < 2 ? r.y + r.height - rad : r.y + rad;
   return (Vector2){cx + rad * cosf(angle), cy + rad * sinf(angle)};
 }
-static void vertex(Vector2 p, Rectangle r, Color top, Color bottom) {
+static void vertex(Vector2 p, Rectangle r, Color top, Color bottom)
+{
   Color c = blend(top, bottom, (p.y - r.y) / r.height);
   rlColor4ub(c.r, c.g, c.b, c.a);
   rlVertex2f(p.x, p.y);
 }
-static void gradient(Rectangle r, float rad, Color top, Color bottom) {
+static void gradient(Rectangle r, float rad, Color top, Color bottom)
+{
   const int points = 4 * (CURVE_SEGMENTS + 1);
   Vector2 center = {r.x + r.width / 2, r.y + r.height / 2};
   rlBegin(RL_TRIANGLES);
-  for (int i = 0; i < points; i++) {
+  for (int i = 0; i < points; i++)
+  {
     vertex(center, r, top, bottom);
     vertex(edge_point(r, rad, (i + 1) % points), r, top, bottom);
     vertex(edge_point(r, rad, i), r, top, bottom);
@@ -53,10 +63,13 @@ static void gradient(Rectangle r, float rad, Color top, Color bottom) {
   rlEnd();
 }
 void button(Font font, Rectangle r, const char *text, float hover, float press,
-            bool primary) {
+            bool primary)
+{
   r.y += press * theme.accent;
-  if (primary) {
-    for (int layer = 3; layer > 0; layer--) {
+  if (primary)
+  {
+    for (int layer = 3; layer > 0; layer--)
+    {
       float spread = (float)layer * theme.line * 2;
       Rectangle glow = inset(r, -spread);
       DrawRectangleRounded(glow, rounding(glow, theme.radius + spread),
@@ -65,17 +78,20 @@ void button(Font font, Rectangle r, const char *text, float hover, float press,
     }
     gradient(r, theme.radius, blend(theme.gold, WHITE, hover * 0.32f),
              blend(theme.amber, theme.gold, hover * 0.4f));
-  } else
+  }
+  else
     panel(r, blend(theme.panel, theme.edge, hover * 0.55f),
           blend(theme.edge, theme.gold, hover), theme.radius);
   label(font, text, inset(r, theme.small), theme.body,
         primary ? theme.bg : theme.ink, true);
 }
-static void accent(Rectangle r) {
+static void accent(Rectangle r)
+{
   DrawRectangleRounded(r, 1, CURVE_SEGMENTS, theme.gold);
 }
 void build_card(const Assets *a, Rectangle r, const Build *b, Texture2D icon,
-                bool active, float hover) {
+                bool active, float hover)
+{
   Color base = blend(theme.glass, theme.amber, active ? 0.14f : hover * 0.07f);
   panel(r, base,
         blend(theme.edge, theme.gold, active ? 0.62f + 0.38f * hover : hover),
@@ -89,7 +105,8 @@ void build_card(const Assets *a, Rectangle r, const Build *b, Texture2D icon,
     DrawTexturePro(icon,
                    (Rectangle){0, 0, (float)icon.width, (float)icon.height},
                    box, (Vector2){0}, 0, WHITE);
-  else {
+  else
+  {
     Vector2 c = {box.x + side / 2, box.y + side / 2};
     DrawPoly(c, 6, side / 2, 30, active ? theme.gold : theme.muted);
     DrawLineV(c, (Vector2){c.x, c.y + side / 2}, theme.panel);
@@ -104,7 +121,8 @@ void build_card(const Assets *a, Rectangle r, const Build *b, Texture2D icon,
   label(a->regular, b->version, row, theme.caption, theme.muted, false);
 }
 void news_card(const Assets *a, Rectangle r, const NewsCard *card,
-               float hover) {
+               float hover)
+{
   Rectangle shadow = r;
   shadow.y += theme.accent;
   DrawRectangleRounded(shadow, rounding(r, theme.radius), CURVE_SEGMENTS,
@@ -122,12 +140,14 @@ void news_card(const Assets *a, Rectangle r, const NewsCard *card,
   row.y += row.height;
   label(a->regular, card->category, row, theme.caption, theme.gold, false);
 }
-void text_input(const App *a, Rectangle r, bool caret) {
+void text_input(const App *a, Rectangle r, bool caret)
+{
   panel(r, theme.bg, blend(theme.edge, theme.gold, a->anim.hover[NICK]),
         theme.radius);
   Rectangle box = inset(r, theme.gap);
   label(a->assets.regular, a->nickname, box, theme.body, theme.ink, false);
-  if (caret) {
+  if (caret)
+  {
     float width =
         MeasureTextEx(a->assets.regular, a->nickname, theme.body, 0).x;
     DrawRectangleRec((Rectangle){box.x + fminf(width, box.width) + theme.line,
@@ -136,21 +156,25 @@ void text_input(const App *a, Rectangle r, bool caret) {
                      theme.gold);
   }
 }
-void progress_bar(Rectangle r, float value) {
+void progress_bar(Rectangle r, float value)
+{
   DrawRectangleRounded(r, 1, CURVE_SEGMENTS, theme.edge);
-  if (value > 0) {
+  if (value > 0)
+  {
     r.width *= fminf(value, 1);
     DrawRectangleRounded(r, 1, CURVE_SEGMENTS, theme.gold);
   }
 }
-void slider(Rectangle r, float value, float hover) {
+void slider(Rectangle r, float value, float hover)
+{
   progress_bar(r, value);
   Vector2 p = {r.x + r.width * value, r.y + r.height / 2};
   DrawCircleV(p, theme.thumb + theme.line, blend(theme.ink, WHITE, hover));
   DrawCircleV(p, theme.thumb,
               blend(theme.amber, theme.gold, 0.6f + 0.4f * hover));
 }
-void badge(Font f, Rectangle r, const char *text) {
+void badge(Font f, Rectangle r, const char *text)
+{
   panel(r, theme.glass, theme.edge, r.height / 2);
   label(f, text, r, theme.caption, theme.gold, true);
 }
