@@ -1,4 +1,0 @@
--isystem
-externals/linux/raylib-6.2_linux_amd64/include
--isystem
-externals
