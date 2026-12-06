@@ -1,6 +1,7 @@
 *.exe
+.vscode/
 /build/
-
+*exe.old
 a.exe
 
 game/

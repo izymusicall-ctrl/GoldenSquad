@@ -4,10 +4,10 @@
 //
 //                                              FDS
 //      Author: temaune(Arti Elorian)
-//      This is my library with different useful featurs made only for my
+//      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.2.0
+//	Version: 0.2.1
 //
 //
 //
@@ -92,8 +92,15 @@ typedef intptr_t iptr;
 #define TB (GB * 1024)
 
 #ifndef TEMP_ARENA_SIZE
-#define TEMP_ARENA_SIZE (16 * MB)
+#define TEMP_ARENA_SIZE (4 * MB)
 #endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#define FDS_PRINTF_FMT(fmt_idx, first_arg) __attribute__((format(printf, fmt_idx, first_arg)))
+#else
+#define FDS_PRINTF_FMT(fmt_idx, first_arg)
+#endif
+
 
 // Temp arena size for threads started with fds_thread_create (the main thread
 // keeps TEMP_ARENA_SIZE). Overflowing a temp arena is fatal, size it for the
@@ -138,28 +145,22 @@ typedef intptr_t iptr;
 
 #define fds_unused(e) (void)(e)
 
-#define fds_da_write(filepath, da) \
-  fds_da_write_file((filepath), (da)->items, (da)->count, sizeof(*(da)->items))
 
-#define fds_da_read(filepath, da)                                       \
-  fds_da_read_file((filepath), (void **)&((da)->items), &((da)->count), \
-                   sizeof(*(da)->items))
 
-// --- МАКРОСИ ДЛЯ ЗАПИСУ ---
-// Записує значення змінної (передається сама змінна, макрос сам бере її адресу
+// --- Macros for writing ---
+// Writes the value of a variable directly to the file (by its address and size).
 // &)
 #define fds_file_write_val(file, val) \
   fds_file_write((file), &(val), sizeof(val))
 
-// --- МАКРОСИ ДЛЯ ЧИТАННЯ ---
-// Читає дані безпосередньо у змінну за її адресою
+// ---  Macros for writing and reading ---
 #define fds_file_read_val(file, val_ptr) \
   fds_file_read((file), (val_ptr), sizeof(*(val_ptr)))
 
 #define fds_file_skip_type(file, type) \
   fds_file_skip((file), (s64)sizeof((type)))
 
-// Читає дані та повертає їх як результат (зручно для присвоєння: x =
+// example: x =
 // fds_file_get(f, s32))
 #define fds_file_get(file, type)                                             \
   ({                                                                         \
@@ -179,7 +180,7 @@ typedef intptr_t iptr;
 #endif
 
 // Platform constants, so user code needs no #ifdef of its own.
-//   FDS_OS_NAME        matches the "os.name" values used by Mojang's JSON rules
+//   FDS_OS_NAME        matches the "os.name" values used by my other project for JSON rules
 //   FDS_PATH_LIST_SEP  separator inside PATH / Java classpath style lists
 #if defined(_WIN32)
 #define FDS_OS_NAME "windows"
@@ -522,14 +523,42 @@ typedef intptr_t iptr;
   // Procs struct
   typedef struct
   {
-    bool success;      // Чи вдалося взагалі запустити процес (false, якщо файла не
-                       // існує)
-    s32 exit_code;     // Код завершення програми (0 = успіх)
-    char *stdout_data; // Буфер стандартного виводу (завжди нуль-термінований)
-    char *stderr_data; // Буфер виводу помилок (завжди нуль-термінований)
-    usize stdout_len;  // Довжина виводу
-    usize stderr_len;  // Довжина помилок
+    bool success; 
+                       
+    s32 exit_code;     
+    char *stdout_data; 
+    char *stderr_data; 
+    usize stdout_len;  
+    usize stderr_len; 
   } fds_cmd_result;
+
+  typedef enum
+  {
+    FDS_PROC_PIPE = 0,   
+    FDS_PROC_INHERIT = 1 
+  } FdsProcIOMode;
+
+  typedef struct
+  {
+    uptr process_handle; 
+    uptr thread_handle; 
+    uptr stdin_wr;       
+    uptr stdout_rd;     
+    uptr stderr_rd;      
+    bool stdin_open;
+    bool stdout_open;
+    bool stderr_open;
+    bool exited;
+    s32 exit_code;
+    bool is_valid;
+  } FdsProc;
+
+  typedef struct
+  {
+    FdsProc *items;
+    usize count;
+    usize capacity;
+  } FdsProcs;
 
   /////////////////////////////////////////////
   ////               Compression        ///////
@@ -575,8 +604,8 @@ typedef intptr_t iptr;
 #pragma pack(push, 1)
   typedef struct
   {
-    char magic[4]; // 4-байтний ідентифікатор формату
-    u32 version;   // Версія структури даних
+    char magic[4]; // 4-byte format identifier, e.g. "FDS1"
+    u32 version;   // version of the file format, e.g. 1
   } FdsFileHeader;
 #pragma pack(pop)
 
@@ -601,16 +630,14 @@ typedef intptr_t iptr;
   // Allocator functions
   // ============================================================================
 
-  // Створення та знищення алокатора
   fds_allocator *fds_allocator_create(void);
   void fds_allocator_destroy(fds_allocator *a);
 
-  // Керування контекстом (TLS)
   void fds_allocator_push(fds_allocator *a);
   void fds_allocator_pop(void);
   fds_allocator *fds_allocator_current(void);
 
-  // Явне очищення тимчасової пам'яті
+
   void fds_allocator_clear_tmp(fds_allocator *a);
 
   // Ownership rules
@@ -640,14 +667,14 @@ typedef intptr_t iptr;
   // and destroys the (now empty) default allocator.
   void fds_allocator_thread_handoff(fds_allocator *dst);
 
-  // Статистика та логування
+
   usize fds_allocator_live_blocks_count(fds_allocator *a);
 #ifdef DEBUG_MEM
   void fds_allocator_get_stats(fds_allocator *a, fds_allocator_stats *out_stats);
   void fds_allocator_print_stats(fds_allocator *a);
 #endif
 
-  // Внутрішні реалізації алокації
+  // Internal implementations of the allocator functions. Use the macros fds_alloc, fds_calloc, etc. instead.
   void *fds_alloc_impl(fds_allocator *a, usize size);
   void *fds_calloc_impl(fds_allocator *a, usize num, usize size);
   void *fds_realloc_impl(fds_allocator *a, void *ptr, usize size);
@@ -668,7 +695,6 @@ typedef intptr_t iptr;
                                          const char *file, s32 line);
 #endif
 
-// Макроси-обгортки
 #ifdef DEBUG_MEM
 #define fds_alloc(size) fds_alloc_impl_tracked(NULL, size, __FILE__, __LINE__)
 #define fds_calloc(num, size) \
@@ -736,21 +762,21 @@ typedef intptr_t iptr;
   bool fds_should_use_color(FILE *stream);
   const char *fds_shift_args(s32 *argc, char ***argv);
   void fds_log_impl(fds_log_level level, const char *file, s32 line,
-                    const char *func, const char *fmt, ...);
+                    const char *func, const char *fmt, ...) FDS_PRINTF_FMT(5, 6);
 
   void print_indent(const char *meta_color, const char *reset);
   void impl_newline(void);
   void impl_set_file(const char *path);
   void impl_set_level(fds_log_level level);
 
-  void impl_debug(const char *fmt, ...);
-  void impl_error(const char *fmt, ...);
-  void impl_warn(const char *fmt, ...);
-  void impl_info(const char *fmt, ...);
-  void impl_log(const char *fmt, ...);
+  void impl_debug(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
+  void impl_error(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
+  void impl_warn(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
+  void impl_info(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
+  void impl_log(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
 
   void core_log(fds_log_level level, const char *level_str,
-                       const char *base_color, const char *fmt, va_list args);
+                       const char *base_color, const char *fmt, va_list args) FDS_PRINTF_FMT(4, 0);
   // Logging fuctions End
   // ================================================================================================================
 
@@ -841,7 +867,7 @@ typedef intptr_t iptr;
   // Sort the array. If cmp == NULL, strcmp() is used.
   void sa_sort(StringArray *sa, s32 (*cmp)(const void *, const void *));
 
-  bool sa_pushf(StringArray *sa, const char *fmt, ...);
+  bool sa_pushf(StringArray *sa, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
   // Just print the array, each line on a new line (or with a prefix).
 
   void sa_print(const StringArray *sa); // uses printf for each line
@@ -875,10 +901,9 @@ typedef intptr_t iptr;
   // Start================================================================================================================
   bool fds_file_read_bytes(const char *filepath, void **out_buf, usize *out_size);
 
-  // Створює новий файл (або перезаписує існуючий) і записує туди size байт з buf.
+
   bool fds_file_write_bytes(const char *filepath, const void *buf, usize size);
 
-  // Додає size байт з buf у кінець файлу.
   bool fds_file_append_bytes(const char *filepath, const void *buf, usize size);
 
   bool fds_read_entire_file(const char *filepath, char **out_data,
@@ -947,7 +972,7 @@ typedef intptr_t iptr;
   SB sb_clone(const SB *sb);
 
   // Appends a string with formatting
-  void sb_appendf(SB *sb, const char *fmt, ...);
+  void sb_appendf(SB *sb, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
   // String builder fuctions End
   // ================================================================================================================
 
@@ -1072,7 +1097,7 @@ typedef intptr_t iptr;
 
   s32 fds_file_read_to_arena(const char *filepath, FixedArena *arena, SV *out_sv);
 
-  // TODO: Implenent this function!
+  // TODO: Implement this function!
   // s32 fds_file_read_to_growing_arena(const char *filepath, FixedArena *arena,
   // SV *out_sv);
 
@@ -1129,10 +1154,10 @@ typedef intptr_t iptr;
   // Procs fuctions Start
   // ================================================================================================================
 
-  // Run procces and gets evething what proccess put into stdout
+  // Run process and gets everything what proccess put into stdout
   s32 fds_cmd_run_Simp(const char *cmd_utf8, char **out_output);
 
-  // Run procces and gets pointer to stdout stdin stderr file descryptors
+  // Run process and gets pointer to stdout stdin stderr file descryptors
   fds_cmd_result fds_cmd_run_ext(const char *cmd_utf8);
 
   bool fds_run_cmd(FdsCmd *cmd, fds_cmd_result *out);
@@ -1147,6 +1172,45 @@ typedef intptr_t iptr;
   fds_cmd_result fds_cmd_run_sa(const StringArray *cmd);
 
   bool fds_cmd_run_detached(const char *cmd_utf8);
+
+  // Async / non-blocking process API (FdsProc)
+  FdsProc fds_proc_start_ex(const char *cmd_utf8, FdsProcIOMode io_mode);
+  FdsProc fds_proc_start_sa_ex(const StringArray *cmd, FdsProcIOMode io_mode);
+  FdsProc fds_proc_start(const char *cmd_utf8);
+  FdsProc fds_proc_start_sa(const StringArray *cmd);
+  bool fds_proc_is_running(FdsProc *proc);
+  isize fds_proc_read_stdout(FdsProc *proc, void *buf, usize size);
+  isize fds_proc_read_stderr(FdsProc *proc, void *buf, usize size);
+  bool fds_proc_read_available(FdsProc *proc, SB *out_stdout, SB *out_stderr);
+  isize fds_proc_write(FdsProc *proc, const void *data, usize size);
+  bool fds_proc_write_str(FdsProc *proc, const char *str);
+  void fds_proc_close_stdin(FdsProc *proc);
+  s32 fds_proc_wait(FdsProc *proc);
+  fds_cmd_result fds_proc_wait_result(FdsProc *proc);
+  bool fds_proc_kill(FdsProc *proc);
+  void fds_proc_close(FdsProc *proc);
+
+  // Batch / parallel processes API (FdsProcs)
+  bool fds_procs_start_ex(FdsProcs *procs, const char *cmd_utf8,
+                          FdsProcIOMode io_mode);
+  bool fds_procs_start_sa_ex(FdsProcs *procs, const StringArray *cmd,
+                             FdsProcIOMode io_mode);
+  bool fds_procs_start(FdsProcs *procs, const char *cmd_utf8);
+  bool fds_procs_start_sa(FdsProcs *procs, const StringArray *cmd);
+  void fds_procs_push(FdsProcs *procs, FdsProc proc);
+  usize fds_procs_active_count(FdsProcs *procs);
+  bool fds_procs_wait(FdsProcs *procs);
+  bool fds_procs_wait_results(FdsProcs *procs, fds_cmd_result *out_results);
+  isize fds_procs_wait_any(FdsProcs *procs);
+  void fds_procs_kill_all(FdsProcs *procs);
+  void fds_procs_free(FdsProcs *procs);
+
+#define fds_procs_foreach(it, procs)                                         \
+  for (FdsProc *it = ((procs)->count > 0) ? (procs)->items : NULL;           \
+       it && it < (procs)->items + (procs)->count; ++it)
+
+#define fds_procs_foreach_running(it, procs)                                 \
+  fds_procs_foreach(it, procs) if (fds_proc_is_running(it))
 
   s32 fds_needs_rebuild(const char *output_path, const char *input_path);
 
@@ -1217,7 +1281,7 @@ typedef intptr_t iptr;
 
   void temp_arena_destroy(void);
   void temp_arena_restore_mark(FixedArenaMark *mark);
-  char *temp_arena_sprintf(FixedArena *arena, const char *fmt, ...);
+  char *temp_arena_sprintf(FixedArena *arena, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
   void temp_arena_reset(void);
   FixedArena *temp_arena_get(void);
   void _temp_arena_thread_cleanup(s32 *dummy);
@@ -1424,7 +1488,9 @@ typedef struct
 #include <time.h>
 #else
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -1541,7 +1607,6 @@ typedef struct
     const char *meta_color = "";
     FILE *stream = stdout;
 
-    // Встановлюємо рівні та потоки
     switch (level)
     {
     case FINFO:
@@ -1569,11 +1634,10 @@ typedef struct
       break;
     }
 
-    // Якщо вивід йде у файл, зануляємо всі кольори
     if (fds_should_use_color(stream))
     {
       reset = "\x1b[0m";
-      meta_color = "\x1b[90m"; // Сірий для метаданих
+      meta_color = "\x1b[90m";
     }
     else
     {
@@ -1587,11 +1651,9 @@ typedef struct
     (void)file;
     fprintf(stream, "%s%s%s%s:%s", color, prefix, reset, meta_color, reset);
 #else
-    // Виводимо префікс і метадані (з кольором або без)
     fprintf(stream, "%s%s%s %s%s:%d:%s:%s ", color, prefix, reset, meta_color,
             file, line, func, reset);
 #endif
-    // Виводимо повідомлення
     va_list args;
     va_start(args, fmt);
     vfprintf(stream, fmt, args);
@@ -1606,7 +1668,7 @@ typedef struct
     }
   }
 
-  // Advanced logger fucntions
+  // Advanced logger functions
   void core_log(fds_log_level level, const char *level_str,
                 const char *base_color, const char *fmt, va_list args)
   {
@@ -1730,7 +1792,7 @@ typedef struct
     if (len <= 0)
       return NULL;
 
-    // Використовуємо TempArena, щоб не очищати пам'ять руками
+
     wchar_t *wstr = (wchar_t *)FDS_MALLOC(len * sizeof(wchar_t));
     if (!wstr)
       return NULL;
@@ -1739,7 +1801,7 @@ typedef struct
     return wstr;
   }
 
-  // Конвертація UTF-16 -> UTF-8 (потрібна при читанні назв файлів із папки)
+
   char *fds_internal_utf16_to_utf8(const wchar_t *utf16_str)
   {
     if (!utf16_str)
@@ -1758,28 +1820,25 @@ typedef struct
   }
 #endif
 
-  // #pragma GCC diagnostic pop
-  // Ініціалізація консолі та нормалізація argv до UTF-8
+
+
   void fds_cli_init(s32 *argc, char ***argv)
   {
 #ifdef _WIN32
-    // 1. Примусово перемикаємо консоль Windows на UTF-8 (Code Page 65001)
     SetConsoleOutputCP(65001);
     SetConsoleCP(65001);
 
-    // 2. Отримуємо точний юнікодний командний рядок Windows (UTF-16)
     s32 wargc = 0;
     wchar_t **wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     if (!wargv)
       return;
 
-    // 3. Перетворюємо wchar_t** (UTF-16) у char** (UTF-8)
-    // Використовуємо кастомну арену або malloc для виділення масиву
+
     char **utf8_argv = (char **)FDS_MALLOC(sizeof(char *) * (wargc + 1));
 
     for (s32 i = 0; i < wargc; i++)
     {
-      // Розраховуємо необхідний розмір буфера UTF-8
+
       s32 size_needed =
           WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
 
@@ -1793,11 +1852,10 @@ typedef struct
 
     LocalFree(wargv);
 
-    // Перезаписуємо вказівники на UTF-8 версію
+
     *argc = wargc;
     *argv = utf8_argv;
 #else
-    // На Linux / macOS argv та термінал вже за замовчуванням у UTF-8
     (void)argc;
     (void)argv;
 #endif
@@ -1859,8 +1917,7 @@ typedef struct
   fds_cmd_result fds_cmd_run_ext(const char *cmd_utf8)
   {
     fds_cmd_result res = zero;
-    // Ініціалізуємо буфери порожніми рядками, щоб завжди можна було безпечно
-    // робити printf
+    // Initialize the buffers with empty strings so printf calls are always safe.
     res.stdout_data = (char *)FDS_CALLOC(1, 1);
     res.stderr_data = (char *)FDS_CALLOC(1, 1);
 
@@ -1873,11 +1930,11 @@ typedef struct
     sa.lpSecurityDescriptor = NULL;
 
     HANDLE out_rd, out_wr, err_rd, err_wr;
-    // Створюємо пайпи
+    // Create pipes for stdout and stderr
     if (!CreatePipe(&out_rd, &out_wr, &sa, 0))
       return res;
     SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT,
-                         0); // Читаючі кінці не успадковуються
+                         0); //read end of the pipe should not be inherited by the child process
 
     if (!CreatePipe(&err_rd, &err_wr, &sa, 0))
     {
@@ -1892,12 +1949,10 @@ typedef struct
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.hStdOutput = out_wr;
     si.hStdError = err_wr;
-    si.wShowWindow = SW_HIDE; // Не блимаємо чорним вікном консолі
-
+    si.wShowWindow = SW_HIDE; 
     PROCESS_INFORMATION pi = zero;
 
-    // Перетворюємо команду в UTF-16. (Буфер має бути змінним, CreateProcessW може
-    // його модифікувати)
+
     wchar_t *wcmd = fds_internal_utf8_to_utf16(cmd_utf8);
     if (!wcmd)
     {
@@ -1919,14 +1974,13 @@ typedef struct
     }
     FDS_FREE(wcmd);
 
-    // Батьківський процес повинен закрити свої копії записуючих кінців
     CloseHandle(out_wr);
     CloseHandle(err_wr);
 
     res.success = true;
     bool out_open = true, err_open = true;
 
-    // Читаємо пайпи одночасно (Deadlock Prevention)
+    //(Deadlock Prevention)
     while (out_open || err_open)
     {
       bool data_read = false;
@@ -1950,7 +2004,7 @@ typedef struct
       }
       else if (out_open && !avail)
       {
-        // Перевіряємо, чи процес вже закрив пайп
+        // Check if the pipe is still open; if not, mark it as closed
         if (!PeekNamedPipe(out_rd, NULL, 0, NULL, &avail, NULL))
           out_open = false;
       }
@@ -1976,7 +2030,7 @@ typedef struct
           err_open = false;
       }
 
-      // Щоб не палити 100% CPU у циклі, якщо процес нічого не пише
+      // Avoid burning 100% CPU in the loop when the process writes nothing
       if (!data_read && (out_open || err_open))
         Sleep(1);
     }
@@ -1992,7 +2046,7 @@ typedef struct
     CloseHandle(err_rd);
 
 #else
-    // POSIX реалізація
+    // POSIX 
     s32 out_pipe[2], err_pipe[2];
     if (pipe(out_pipe) == -1 || pipe(err_pipe) == -1)
       return res;
@@ -2010,10 +2064,9 @@ typedef struct
       close(err_pipe[0]);
       close(err_pipe[1]);
 
-      // Використовуємо sh -c для того, щоб команда парсилася так само, як у
-      // Windows
+
       execl("/bin/sh", "sh", "-c", cmd_utf8, (char *)NULL);
-      _exit(127); // Якщо execl провалився
+      _exit(127);
     }
 
     // Parent
@@ -2021,7 +2074,7 @@ typedef struct
     close(err_pipe[1]);
     res.success = true;
 
-    // Використовуємо poll() для одночасного читання
+
     struct pollfd pfd[2];
     pfd[0].fd = out_pipe[0];
     pfd[0].events = POLLIN;
@@ -2092,15 +2145,14 @@ typedef struct
     FILE *pipe = NULL;
 
 #ifdef _WIN32
-    // На Windows переводимо команду в UTF-16, щоб підтримувати кирилицю в шляхах
     wchar_t *wcmd = fds_internal_utf8_to_utf16(cmd_utf8);
     if (!wcmd)
       return -1;
 
-    // "rt" - read text mode (автоматично конвертує \r\n у \n)
+    // "rt" - read text mode ( \r\n у \n)
     pipe = _wpopen(wcmd, L"rt");
 #else
-    // На POSIX системах UTF-8 працює нативно
+    // Works native on POSIX systems, but does not support UTF-8 commands on Windows.
     pipe = popen(cmd_utf8, "r");
 #endif
 
@@ -2114,7 +2166,7 @@ typedef struct
       return -1;
     }
 
-    // Якщо користувач хоче отримати вивід
+    // If user wants to capture the output, we read it into a dynamically allocated buffer.
     if (out_output)
     {
       usize capacity = 1024;
@@ -2126,18 +2178,18 @@ typedef struct
         buffer[0] = '\0';
         char chunk[256];
 
-        // Зчитуємо потік шматками
+        // Read by chunks to avoid buffer overflow and to handle large outputs.
         while (fgets(chunk, sizeof(chunk), pipe) != NULL)
         {
           usize chunk_len = strlen(chunk);
 
-          // Розширюємо буфер, якщо не вистачає місця
+          //Extend buffer if needed
           if (size + chunk_len + 1 > capacity)
           {
             capacity = capacity * 2 + chunk_len;
             char *new_buf = (char *)FDS_REALLOC(buffer, capacity);
             if (!new_buf)
-              break; // Обробка нестачі пам'яті
+              break; // Handle memory allocation failure gracefully
             buffer = new_buf;
           }
 
@@ -2149,8 +2201,6 @@ typedef struct
     }
     else
     {
-      // Якщо вивід не потрібен, просто чекаємо завершення команди,
-      // але треба вичитати буфер, щоб процес не завис, якщо виводу багато
       char dump[256];
       while (fgets(dump, sizeof(dump), pipe) != NULL)
       {
@@ -2159,14 +2209,919 @@ typedef struct
 #ifdef _WIN32
     FDS_FREE(wcmd);
 #endif
-    // Закриваємо pipe і повертаємо код завершення команди
+    // Close pipe and return the exit code of the command. On Windows, _pclose returns the exit code directly. On POSIX, pclose returns a status that needs to be unpacked using WEXITSTATUS.
 #ifdef _WIN32
     return _pclose(pipe);
 #else
-    // pclose на POSIX повертає статус, який треба розпакувати через WEXITSTATUS
+    // pclose на POSIX 
     s32 status = pclose(pipe);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
+  }
+
+  // ============================================================================
+  // Async / Non-blocking FdsProc implementation
+  // ============================================================================
+
+#ifndef _WIN32
+  static void fds_proc_set_nonblock_posix(s32 fd)
+  {
+    s32 flags = fcntl(fd, F_GETFL, 0);
+    if (flags != -1)
+    {
+      fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+  }
+
+  static isize fds_proc_read_pipe_posix(uptr *fd_ptr, bool *is_open, void *buf,
+                                        usize size)
+  {
+    if (!*is_open)
+      return -1;
+    if (!buf || size == 0)
+      return 0;
+
+    s32 fd = (s32)(*fd_ptr);
+    ssize_t n;
+    do
+    {
+      n = read(fd, buf, size);
+    } while (n == -1 && errno == EINTR);
+
+    if (n > 0)
+      return (isize)n;
+
+    if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
+      return 0;
+
+    close(fd);
+    *fd_ptr = 0;
+    *is_open = false;
+    return -1;
+  }
+#else
+  static isize fds_proc_read_pipe_win(uptr *pipe_ptr, bool *is_open, void *buf,
+                                      usize size)
+  {
+    if (!*is_open)
+      return -1;
+    if (!buf || size == 0)
+      return 0;
+
+    HANDLE h = (HANDLE)(*pipe_ptr);
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL))
+    {
+      CloseHandle(h);
+      *pipe_ptr = 0;
+      *is_open = false;
+      return -1;
+    }
+
+    if (avail == 0)
+      return 0;
+
+    usize max_chunk = size < (usize)avail ? size : (usize)avail;
+    if (max_chunk > 0x7FFFFFFFU)
+      max_chunk = 0x7FFFFFFFU;
+
+    DWORD bytes_read = 0;
+    if (!ReadFile(h, buf, (DWORD)max_chunk, &bytes_read, NULL) ||
+        bytes_read == 0)
+    {
+      CloseHandle(h);
+      *pipe_ptr = 0;
+      *is_open = false;
+      return -1;
+    }
+
+    return (isize)bytes_read;
+  }
+#endif
+
+  FdsProc fds_proc_start_ex(const char *cmd_utf8, FdsProcIOMode io_mode)
+  {
+    FdsProc proc = zero;
+    proc.exit_code = -1;
+    if (!cmd_utf8 || !cmd_utf8[0])
+      return proc;
+
+#ifdef _WIN32
+    wchar_t *wcmd = fds_internal_utf8_to_utf16(cmd_utf8);
+    if (!wcmd)
+      return proc;
+
+    if (io_mode == FDS_PROC_INHERIT)
+    {
+      STARTUPINFOW si = zero;
+      si.cb = sizeof(si);
+      PROCESS_INFORMATION pi = zero;
+      BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL,
+                               &si, &pi);
+      FDS_FREE(wcmd);
+      if (!ok)
+        return proc;
+
+      proc.process_handle = (uptr)pi.hProcess;
+      proc.thread_handle = (uptr)pi.hThread;
+      proc.is_valid = true;
+      return proc;
+    }
+
+    SECURITY_ATTRIBUTES sa = zero;
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+
+    HANDLE in_rd = NULL, in_wr = NULL;
+    HANDLE out_rd = NULL, out_wr = NULL;
+    HANDLE err_rd = NULL, err_wr = NULL;
+
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0))
+    {
+      FDS_FREE(wcmd);
+      return proc;
+    }
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 0))
+    {
+      FDS_FREE(wcmd);
+      CloseHandle(in_rd);
+      CloseHandle(in_wr);
+      return proc;
+    }
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+
+    if (!CreatePipe(&err_rd, &err_wr, &sa, 0))
+    {
+      FDS_FREE(wcmd);
+      CloseHandle(in_rd);
+      CloseHandle(in_wr);
+      CloseHandle(out_rd);
+      CloseHandle(out_wr);
+      return proc;
+    }
+    SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = zero;
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdInput = in_rd;
+    si.hStdOutput = out_wr;
+    si.hStdError = err_wr;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = zero;
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si,
+                             &pi);
+    FDS_FREE(wcmd);
+
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    CloseHandle(err_wr);
+
+    if (!ok)
+    {
+      CloseHandle(in_wr);
+      CloseHandle(out_rd);
+      CloseHandle(err_rd);
+      return proc;
+    }
+
+    proc.process_handle = (uptr)pi.hProcess;
+    proc.thread_handle = (uptr)pi.hThread;
+    proc.stdin_wr = (uptr)in_wr;
+    proc.stdout_rd = (uptr)out_rd;
+    proc.stderr_rd = (uptr)err_rd;
+    proc.stdin_open = true;
+    proc.stdout_open = true;
+    proc.stderr_open = true;
+    proc.is_valid = true;
+#else
+    if (io_mode == FDS_PROC_INHERIT)
+    {
+      pid_t pid = fork();
+      if (pid < 0)
+        return proc;
+      if (pid == 0)
+      {
+        execl("/bin/sh", "sh", "-c", cmd_utf8, (char *)NULL);
+        _exit(127);
+      }
+      proc.process_handle = (uptr)pid;
+      proc.is_valid = true;
+      return proc;
+    }
+
+    s32 in_pipe[2], out_pipe[2], err_pipe[2];
+    if (pipe(in_pipe) == -1)
+      return proc;
+
+    if (pipe(out_pipe) == -1)
+    {
+      close(in_pipe[0]);
+      close(in_pipe[1]);
+      return proc;
+    }
+
+    if (pipe(err_pipe) == -1)
+    {
+      close(in_pipe[0]);
+      close(in_pipe[1]);
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      return proc;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+      close(in_pipe[0]);
+      close(in_pipe[1]);
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      close(err_pipe[0]);
+      close(err_pipe[1]);
+      return proc;
+    }
+
+    if (pid == 0)
+    {
+      dup2(in_pipe[0], STDIN_FILENO);
+      dup2(out_pipe[1], STDOUT_FILENO);
+      dup2(err_pipe[1], STDERR_FILENO);
+
+      close(in_pipe[0]);
+      close(in_pipe[1]);
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      close(err_pipe[0]);
+      close(err_pipe[1]);
+
+      execl("/bin/sh", "sh", "-c", cmd_utf8, (char *)NULL);
+      _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    fds_proc_set_nonblock_posix(in_pipe[1]);
+    fds_proc_set_nonblock_posix(out_pipe[0]);
+    fds_proc_set_nonblock_posix(err_pipe[0]);
+
+    proc.process_handle = (uptr)pid;
+    proc.thread_handle = 0;
+    proc.stdin_wr = (uptr)in_pipe[1];
+    proc.stdout_rd = (uptr)out_pipe[0];
+    proc.stderr_rd = (uptr)err_pipe[0];
+    proc.stdin_open = true;
+    proc.stdout_open = true;
+    proc.stderr_open = true;
+    proc.is_valid = true;
+#endif
+
+    return proc;
+  }
+
+  FdsProc fds_proc_start_sa_ex(const StringArray *cmd, FdsProcIOMode io_mode)
+  {
+    FdsProc proc = zero;
+    proc.exit_code = -1;
+    char *line = fds_cmd_render(cmd);
+    if (!line)
+      return proc;
+    proc = fds_proc_start_ex(line, io_mode);
+    FDS_FREE(line);
+    return proc;
+  }
+
+  FdsProc fds_proc_start(const char *cmd_utf8)
+  {
+    return fds_proc_start_ex(cmd_utf8, FDS_PROC_PIPE);
+  }
+
+  FdsProc fds_proc_start_sa(const StringArray *cmd)
+  {
+    return fds_proc_start_sa_ex(cmd, FDS_PROC_PIPE);
+  }
+
+  bool fds_proc_is_running(FdsProc *proc)
+  {
+    if (!proc || !proc->is_valid || proc->exited)
+      return false;
+
+#ifdef _WIN32
+    DWORD wait_res = WaitForSingleObject((HANDLE)proc->process_handle, 0);
+    if (wait_res == WAIT_TIMEOUT)
+      return true;
+
+    DWORD code = 0;
+    if (GetExitCodeProcess((HANDLE)proc->process_handle, &code))
+      proc->exit_code = (s32)code;
+    else
+      proc->exit_code = -1;
+    proc->exited = true;
+    return false;
+#else
+    s32 status = 0;
+    pid_t res;
+    do
+    {
+      res = waitpid((pid_t)proc->process_handle, &status, WNOHANG);
+    } while (res == -1 && errno == EINTR);
+
+    if (res == 0)
+      return true;
+
+    proc->exited = true;
+    if (res == (pid_t)proc->process_handle)
+    {
+      if (WIFEXITED(status))
+        proc->exit_code = WEXITSTATUS(status);
+      else if (WIFSIGNALED(status))
+        proc->exit_code = -WTERMSIG(status);
+      else
+        proc->exit_code = -1;
+    }
+    else
+    {
+      proc->exit_code = -1;
+    }
+    return false;
+#endif
+  }
+
+  isize fds_proc_read_stdout(FdsProc *proc, void *buf, usize size)
+  {
+    if (!proc || !proc->is_valid)
+      return -1;
+#ifdef _WIN32
+    return fds_proc_read_pipe_win(&proc->stdout_rd, &proc->stdout_open, buf,
+                                  size);
+#else
+    return fds_proc_read_pipe_posix(&proc->stdout_rd, &proc->stdout_open, buf,
+                                    size);
+#endif
+  }
+
+  isize fds_proc_read_stderr(FdsProc *proc, void *buf, usize size)
+  {
+    if (!proc || !proc->is_valid)
+      return -1;
+#ifdef _WIN32
+    return fds_proc_read_pipe_win(&proc->stderr_rd, &proc->stderr_open, buf,
+                                  size);
+#else
+    return fds_proc_read_pipe_posix(&proc->stderr_rd, &proc->stderr_open, buf,
+                                    size);
+#endif
+  }
+
+  bool fds_proc_read_available(FdsProc *proc, SB *out_stdout, SB *out_stderr)
+  {
+    if (!proc || !proc->is_valid)
+      return false;
+
+    char chunk[4096];
+    if (proc->stdout_open)
+    {
+      for (;;)
+      {
+        isize n = fds_proc_read_stdout(proc, chunk, sizeof(chunk));
+        if (n > 0)
+        {
+          if (out_stdout)
+            sb_append_n(out_stdout, chunk, (usize)n);
+        }
+        else
+        {
+          break;
+        }
+      }
+    }
+
+    if (proc->stderr_open)
+    {
+      for (;;)
+      {
+        isize n = fds_proc_read_stderr(proc, chunk, sizeof(chunk));
+        if (n > 0)
+        {
+          if (out_stderr)
+            sb_append_n(out_stderr, chunk, (usize)n);
+        }
+        else
+        {
+          break;
+        }
+      }
+    }
+
+    return proc->stdout_open || proc->stderr_open;
+  }
+
+  void fds_proc_close_stdin(FdsProc *proc)
+  {
+    if (!proc || !proc->is_valid || !proc->stdin_open)
+      return;
+#ifdef _WIN32
+    CloseHandle((HANDLE)proc->stdin_wr);
+#else
+    close((s32)proc->stdin_wr);
+#endif
+    proc->stdin_wr = 0;
+    proc->stdin_open = false;
+  }
+
+  isize fds_proc_write(FdsProc *proc, const void *data, usize size)
+  {
+    if (!proc || !proc->is_valid || !proc->stdin_open)
+      return -1;
+    if (!data || size == 0)
+      return 0;
+
+#ifdef _WIN32
+    usize max_chunk = size > 0x7FFFFFFFU ? 0x7FFFFFFFU : size;
+    DWORD written = 0;
+    if (!WriteFile((HANDLE)proc->stdin_wr, data, (DWORD)max_chunk, &written,
+                   NULL))
+    {
+      fds_proc_close_stdin(proc);
+      return -1;
+    }
+    return (isize)written;
+#else
+    s32 fd = (s32)proc->stdin_wr;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+
+    s32 pr = poll(&pfd, 1, 0);
+    if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+    {
+      fds_proc_close_stdin(proc);
+      return -1;
+    }
+
+    ssize_t n;
+    do
+    {
+      n = write(fd, data, size);
+    } while (n == -1 && errno == EINTR);
+
+    if (n >= 0)
+      return (isize)n;
+
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+
+    fds_proc_close_stdin(proc);
+    return -1;
+#endif
+  }
+
+  bool fds_proc_write_str(FdsProc *proc, const char *str)
+  {
+    if (!proc || !proc->is_valid || !proc->stdin_open || !str)
+      return false;
+
+    usize len = strlen(str);
+    usize sent = 0;
+    while (sent < len)
+    {
+      isize n = fds_proc_write(proc, str + sent, len - sent);
+      if (n < 0)
+        return false;
+      if (n == 0)
+      {
+#ifdef _WIN32
+        fds_sleep_ms(1);
+#else
+        struct pollfd pfd;
+        pfd.fd = (s32)proc->stdin_wr;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 50) < 0 && errno != EINTR)
+          return false;
+#endif
+        continue;
+      }
+      sent += (usize)n;
+    }
+    return true;
+  }
+
+  s32 fds_proc_wait(FdsProc *proc)
+  {
+    if (!proc || !proc->is_valid)
+      return -1;
+    if (proc->exited)
+      return proc->exit_code;
+
+#ifdef _WIN32
+    WaitForSingleObject((HANDLE)proc->process_handle, INFINITE);
+    DWORD code = 0;
+    if (GetExitCodeProcess((HANDLE)proc->process_handle, &code))
+      proc->exit_code = (s32)code;
+    else
+      proc->exit_code = -1;
+    proc->exited = true;
+    return proc->exit_code;
+#else
+    s32 status = 0;
+    pid_t res;
+    do
+    {
+      res = waitpid((pid_t)proc->process_handle, &status, 0);
+    } while (res == -1 && errno == EINTR);
+
+    proc->exited = true;
+    if (res == (pid_t)proc->process_handle)
+    {
+      if (WIFEXITED(status))
+        proc->exit_code = WEXITSTATUS(status);
+      else if (WIFSIGNALED(status))
+        proc->exit_code = -WTERMSIG(status);
+      else
+        proc->exit_code = -1;
+    }
+    else
+    {
+      proc->exit_code = -1;
+    }
+    return proc->exit_code;
+#endif
+  }
+
+  bool fds_proc_kill(FdsProc *proc)
+  {
+    if (!proc || !proc->is_valid || proc->exited)
+      return false;
+#ifdef _WIN32
+    return TerminateProcess((HANDLE)proc->process_handle, 1) != 0;
+#else
+    return kill((pid_t)proc->process_handle, SIGKILL) == 0;
+#endif
+  }
+
+  void fds_proc_close(FdsProc *proc)
+  {
+    if (!proc || !proc->is_valid)
+      return;
+
+    if (proc->stdin_open)
+      fds_proc_close_stdin(proc);
+
+#ifdef _WIN32
+    if (proc->stdout_open)
+    {
+      CloseHandle((HANDLE)proc->stdout_rd);
+      proc->stdout_rd = 0;
+      proc->stdout_open = false;
+    }
+    if (proc->stderr_open)
+    {
+      CloseHandle((HANDLE)proc->stderr_rd);
+      proc->stderr_rd = 0;
+      proc->stderr_open = false;
+    }
+    if (proc->thread_handle)
+    {
+      CloseHandle((HANDLE)proc->thread_handle);
+      proc->thread_handle = 0;
+    }
+    if (proc->process_handle)
+    {
+      CloseHandle((HANDLE)proc->process_handle);
+      proc->process_handle = 0;
+    }
+#else
+    if (proc->stdout_open)
+    {
+      close((s32)proc->stdout_rd);
+      proc->stdout_rd = 0;
+      proc->stdout_open = false;
+    }
+    if (proc->stderr_open)
+    {
+      close((s32)proc->stderr_rd);
+      proc->stderr_rd = 0;
+      proc->stderr_open = false;
+    }
+    if (!proc->exited && proc->process_handle)
+    {
+      s32 st = 0;
+      if (waitpid((pid_t)proc->process_handle, &st, WNOHANG) ==
+          (pid_t)proc->process_handle)
+      {
+        proc->exited = true;
+      }
+    }
+    proc->process_handle = 0;
+    proc->thread_handle = 0;
+#endif
+    proc->is_valid = false;
+  }
+
+  // ============================================================================
+  // Batch / Parallel FdsProcs implementation
+  // ============================================================================
+
+  void fds_procs_push(FdsProcs *procs, FdsProc proc)
+  {
+    if (!procs)
+      return;
+    if (procs->count >= procs->capacity)
+    {
+      usize new_cap = procs->capacity ? procs->capacity * 2 : 4;
+      FdsProc *new_items =
+          (FdsProc *)FDS_REALLOC(procs->items, new_cap * sizeof(FdsProc));
+      if (!new_items)
+        fds_log(FFATAL, "Out of memory");
+      procs->items = new_items;
+      procs->capacity = new_cap;
+    }
+    procs->items[procs->count++] = proc;
+  }
+
+  bool fds_procs_start_ex(FdsProcs *procs, const char *cmd_utf8,
+                          FdsProcIOMode io_mode)
+  {
+    if (!procs)
+      return false;
+    FdsProc proc = fds_proc_start_ex(cmd_utf8, io_mode);
+    if (!proc.is_valid)
+      return false;
+    fds_procs_push(procs, proc);
+    return true;
+  }
+
+  bool fds_procs_start_sa_ex(FdsProcs *procs, const StringArray *cmd,
+                             FdsProcIOMode io_mode)
+  {
+    if (!procs)
+      return false;
+    FdsProc proc = fds_proc_start_sa_ex(cmd, io_mode);
+    if (!proc.is_valid)
+      return false;
+    fds_procs_push(procs, proc);
+    return true;
+  }
+
+  bool fds_procs_start(FdsProcs *procs, const char *cmd_utf8)
+  {
+    return fds_procs_start_ex(procs, cmd_utf8, FDS_PROC_PIPE);
+  }
+
+  bool fds_procs_start_sa(FdsProcs *procs, const StringArray *cmd)
+  {
+    return fds_procs_start_sa_ex(procs, cmd, FDS_PROC_PIPE);
+  }
+
+  usize fds_procs_active_count(FdsProcs *procs)
+  {
+    if (!procs)
+      return 0;
+    usize active = 0;
+    for (usize i = 0; i < procs->count; i++)
+    {
+      if (fds_proc_is_running(&procs->items[i]))
+        active++;
+    }
+    return active;
+  }
+
+  bool fds_procs_wait(FdsProcs *procs)
+  {
+    if (!procs)
+      return false;
+    bool all_ok = true;
+    for (usize i = 0; i < procs->count; i++)
+    {
+      s32 code = fds_proc_wait(&procs->items[i]);
+      if (!procs->items[i].is_valid || code != 0)
+        all_ok = false;
+    }
+    return all_ok;
+  }
+
+  isize fds_procs_wait_any(FdsProcs *procs)
+  {
+    if (!procs || procs->count == 0)
+      return -1;
+
+    for (;;)
+    {
+      bool has_active = false;
+      for (usize i = 0; i < procs->count; i++)
+      {
+        FdsProc *p = &procs->items[i];
+        if (!p->is_valid || p->exited)
+          continue;
+        has_active = true;
+        if (!fds_proc_is_running(p))
+          return (isize)i;
+      }
+      if (!has_active)
+        return -1;
+      fds_sleep_ms(1);
+    }
+  }
+
+  void fds_procs_kill_all(FdsProcs *procs)
+  {
+    if (!procs)
+      return;
+    for (usize i = 0; i < procs->count; i++)
+    {
+      fds_proc_kill(&procs->items[i]);
+    }
+  }
+
+  void fds_procs_free(FdsProcs *procs)
+  {
+    if (!procs)
+      return;
+    for (usize i = 0; i < procs->count; i++)
+    {
+      fds_proc_close(&procs->items[i]);
+    }
+    FDS_FREE(procs->items);
+    procs->items = NULL;
+    procs->count = 0;
+    procs->capacity = 0;
+  }
+
+  fds_cmd_result fds_proc_wait_result(FdsProc *proc)
+  {
+    fds_cmd_result res = zero;
+    res.exit_code = -1;
+    res.stdout_data = (char *)FDS_CALLOC(1, 1);
+    res.stderr_data = (char *)FDS_CALLOC(1, 1);
+    if (!proc || !proc->is_valid)
+      return res;
+
+    res.success = true;
+    usize out_cap = 1, err_cap = 1;
+    char chunk[4096];
+
+    while (fds_proc_is_running(proc) || proc->stdout_open || proc->stderr_open)
+    {
+      bool got_data = false;
+      if (proc->stdout_open)
+      {
+        for (;;)
+        {
+          isize n = fds_proc_read_stdout(proc, chunk, sizeof(chunk));
+          if (n > 0)
+          {
+            fds_append_pipe_data(&res.stdout_data, &res.stdout_len, &out_cap,
+                                 chunk, (usize)n);
+            got_data = true;
+          }
+          else
+          {
+            break;
+          }
+        }
+      }
+      if (proc->stderr_open)
+      {
+        for (;;)
+        {
+          isize n = fds_proc_read_stderr(proc, chunk, sizeof(chunk));
+          if (n > 0)
+          {
+            fds_append_pipe_data(&res.stderr_data, &res.stderr_len, &err_cap,
+                                 chunk, (usize)n);
+            got_data = true;
+          }
+          else
+          {
+            break;
+          }
+        }
+      }
+      if (!got_data &&
+          (fds_proc_is_running(proc) || proc->stdout_open || proc->stderr_open))
+      {
+        fds_sleep_ms(1);
+      }
+    }
+
+    res.exit_code = fds_proc_wait(proc);
+    return res;
+  }
+
+  bool fds_procs_wait_results(FdsProcs *procs, fds_cmd_result *out_results)
+  {
+    if (!procs)
+      return false;
+    if (procs->count == 0)
+      return true;
+    if (!out_results)
+      return fds_procs_wait(procs);
+
+    usize *out_caps = (usize *)FDS_MALLOC(procs->count * sizeof(usize));
+    usize *err_caps = (usize *)FDS_MALLOC(procs->count * sizeof(usize));
+    if (!out_caps || !err_caps)
+    {
+      FDS_FREE(out_caps);
+      FDS_FREE(err_caps);
+      fds_log(FFATAL, "Out of memory");
+      return false;
+    }
+
+    for (usize i = 0; i < procs->count; i++)
+    {
+      out_results[i] = (fds_cmd_result)zero;
+      out_results[i].exit_code = -1;
+      out_results[i].stdout_data = (char *)FDS_CALLOC(1, 1);
+      out_results[i].stderr_data = (char *)FDS_CALLOC(1, 1);
+      out_results[i].success = procs->items[i].is_valid;
+      out_caps[i] = 1;
+      err_caps[i] = 1;
+    }
+
+    char chunk[4096];
+    for (;;)
+    {
+      bool any_active = false;
+      bool any_data = false;
+
+      for (usize i = 0; i < procs->count; i++)
+      {
+        FdsProc *p = &procs->items[i];
+        if (!p->is_valid)
+          continue;
+
+        if (p->stdout_open)
+        {
+          for (;;)
+          {
+            isize n = fds_proc_read_stdout(p, chunk, sizeof(chunk));
+            if (n > 0)
+            {
+              fds_append_pipe_data(&out_results[i].stdout_data,
+                                   &out_results[i].stdout_len, &out_caps[i],
+                                   chunk, (usize)n);
+              any_data = true;
+            }
+            else
+            {
+              break;
+            }
+          }
+        }
+
+        if (p->stderr_open)
+        {
+          for (;;)
+          {
+            isize n = fds_proc_read_stderr(p, chunk, sizeof(chunk));
+            if (n > 0)
+            {
+              fds_append_pipe_data(&out_results[i].stderr_data,
+                                   &out_results[i].stderr_len, &err_caps[i],
+                                   chunk, (usize)n);
+              any_data = true;
+            }
+            else
+            {
+              break;
+            }
+          }
+        }
+
+        if (fds_proc_is_running(p) || p->stdout_open || p->stderr_open)
+          any_active = true;
+      }
+
+      if (!any_active)
+        break;
+      if (!any_data)
+        fds_sleep_ms(1);
+    }
+
+    bool all_ok = true;
+    for (usize i = 0; i < procs->count; i++)
+    {
+      if (!procs->items[i].is_valid)
+      {
+        all_ok = false;
+        continue;
+      }
+      out_results[i].exit_code = fds_proc_wait(&procs->items[i]);
+      if (out_results[i].exit_code != 0)
+        all_ok = false;
+    }
+
+    FDS_FREE(out_caps);
+    FDS_FREE(err_caps);
+    return all_ok;
   }
 
   // Procs functions End
@@ -2276,7 +3231,7 @@ typedef struct
     if (!f)
       return false;
 
-    // Отримуємо розмір файлу
+    // Get the file size by seeking to the end and using ftell/ftello
     if (fseek(f, 0, SEEK_END) != 0)
     {
       fclose(f);
@@ -2300,7 +3255,6 @@ typedef struct
       return false;
     }
 
-    // Якщо файл порожній — повертаємо успіх із NULL буфером
     if (size == 0)
     {
       fclose(f);
@@ -2575,11 +3529,11 @@ typedef struct
 
   bool fds_file_skip(FdsFile file, s64 bytes_to_skip)
   {
-    // Якщо просити пропустити 0 байт — це успіх, нічого робити не треба
+    // if bytes_to_skip is zero, we don't need to do anything
     if (bytes_to_skip == 0)
       return true;
 
-    // Забороняємо відмотувати файл назад через skip (для цього є чіткий seek)
+    // disallow negative values for bytes_to_skip, as it would require seeking backwards
     if (bytes_to_skip < 0)
       return false;
 
@@ -2623,7 +3577,7 @@ typedef struct
     return fds_file_write(file, str, len) == len;
   }
 
-  // Повертає зліпок рядка
+  // returns a null-terminated string allocated with the provided allocator, or NULL on failure
   char *fds_file_read_str(FdsFile file, void *(*allocator)(usize))
   {
     u32 len = 0;
@@ -4899,7 +5853,7 @@ typedef struct
     // If not found, we return an empty SV
     return sv_new();
   }
-  // Return vulue by sv but if not found value in config return default  INI
+  // Return value by sv but if not found value in config return default  INI
   SV ini_get_sv(const IniConfig *config, const char *section, const char *key,
                 const char *default_val)
   {
@@ -4991,7 +5945,7 @@ typedef struct
 
   // Time utils fuctions Start
   // ================================================================================================================
-  // Повертає монотонний час у секундах з високою точністю (мікро/наносекунди)
+  // returns the current time in seconds as a floating-point number
   f64 fds_time_now(void)
   {
 #ifdef _WIN32
@@ -5006,13 +5960,12 @@ typedef struct
     return (f64)counter.QuadPart / fds_g_timer_frequency;
 #else
     struct timespec ts;
-    // CLOCK_MONOTONIC гарантує, що час завжди йде тільки вперед
+    // CLOCK_MONOTONIC 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (f64)ts.tv_sec + (f64)ts.tv_nsec / 1000000000.0;
 #endif
   }
 
-  // Додаткова зручна функція для затримки (sleep) у мілісекундах
   void fds_sleep_ms(s32 milliseconds)
   {
 #ifdef _WIN32
