@@ -9,6 +9,11 @@
 
 #define EXE_NAME "goldensquad"
 
+// Windows branch are maintain by temaune502
+//
+// Linux branch are maintain by izymusicall-ctrl
+
+
 typedef enum
 {
     DEV_BUILD = 0,
@@ -19,6 +24,7 @@ typedef struct
 {
     build_mode mode;
     bool needs_relinking;
+    bool no_sanitaze;
     bool run_program_after_build ;
     bool force_rebuild;
     bool is_build_successful;
@@ -27,27 +33,6 @@ typedef struct
 } Config;
 
 
-
-// static bool run_build_step(const char *cmd)
-// {
-//     fds_log(FINFO, "Cmd: %s", cmd);
-//     f64 start = fds_time_now();
-//     fds_cmd_result result = fds_cmd_run_ext(cmd);
-//     fds_log(FINFO, "Build step took: %.3fs", fds_time_now() - start);
-//     if (result.stdout_len > 0)
-//         printf("%s", result.stdout_data);
-//     if (result.stderr_len > 0)
-//         printf("%s", result.stderr_data);
-
-//     bool ok = (result.exit_code == 0);
-//     if (!ok)
-//     {
-//         fds_log(FERROR, "Build failed with exit code: %d", result.exit_code);
-//     }
-
-//     fds_cmd_result_free(&result);
-//     return ok;
-// }
 
 void add_standard_build_arguments(FdsCmd *cmd, build_mode mode, char *compiler)
 {
@@ -65,13 +50,13 @@ void add_standard_build_arguments(FdsCmd *cmd, build_mode mode, char *compiler)
     }
 }
 
-void add_additional_arguments(FdsCmd *cmd, build_mode mode, char *compiler)
+void add_additional_arguments(FdsCmd *cmd, Config *config)
 {
-    if (mode == DEV_BUILD)
+    if (config->mode == DEV_BUILD)
     {
-        if (!strcmp(compiler, "clang"))
+        if (!strcmp(config->compiler, "clang"))
         {
-            sa_pushm(cmd, "-fsanitize=address", "-fsanitize=undefined");
+            if(!config->no_sanitaze){sa_pushm(cmd, "-fsanitize=address", "-fsanitize=undefined");}
         }
         sa_pushm(cmd, "-fno-omit-frame-pointer", "-Wno-language-extension-token");
         sa_pushm(cmd, "-Wshadow", "-Wformat=2");
@@ -94,9 +79,11 @@ void build_incremental(Config *config, char **sources, s32 sources_size, char **
             sa_push(&cmd, config->compiler);
 
             add_standard_build_arguments(&cmd, config->mode, config->compiler);
-            add_additional_arguments(&cmd, config->mode, config->compiler);
+            add_additional_arguments(&cmd, config);
             sa_push(&cmd, "-c");
             sa_pushm(&cmd, "-I", "src/externals/win32/raylib-6.2_win64_mingw-w64/include");
+            sa_pushm(&cmd, "-I", "src/headers");
+            sa_pushm(&cmd, "-I", "src");
             sa_push(&cmd, sources[i]);
             sa_push(&cmd, "-o");
             sa_push(&cmd, object_files[i]);
@@ -142,8 +129,8 @@ void build_incremental(Config *config, char **sources, s32 sources_size, char **
         fds_log(FINFO, "Linking everything together...");
         sa_push(&cmd, config->compiler);
 
-        add_additional_arguments(&cmd, config->mode,config->compiler);
-        if(config->mode == DEV_BUILD)
+        add_additional_arguments(&cmd, config);
+        if(config->mode == RELEASE_BUILD)
         {
             sa_push(&cmd, "-s");
         }
@@ -180,6 +167,7 @@ int main(int argc, char **argv)
     flagset_string(f, &config.build_type, "build_type", "dev", "Switch between dev and release mode");
     flagset_string(f, &config.compiler, "compiler", "clang", "Sets compiler work with gcc and clang");
     flagset_bool  (f, &config.run_program_after_build, "run", false, "When provided automatically start program after build.");
+    flagset_bool  (f, &config.no_sanitaze, "no_sanitaze", false, "Disable Asan.");
     flagset_bool  (f, &config.force_rebuild, "force", false, "Force rebuild everything");
 
     flagset_parse(f, argc, argv);
@@ -192,6 +180,7 @@ int main(int argc, char **argv)
     char *sources[] = {
         "src/main.c",
         "src/fds_translation.c",
+        "src/globals.c",
         "src/update.c",
         "src/assets.c",
         "src/theme.c",
@@ -201,6 +190,7 @@ int main(int argc, char **argv)
     char *object_files[] = {
         "build/main.o",
         "build/fds_translation.o",
+        "build/globals.o",
         "build/update.o",
         "build/assets.o",
         "build/theme.o",
@@ -212,9 +202,9 @@ int main(int argc, char **argv)
     build_incremental(&config, sources, array_len(sources), object_files);
     fds_log(FINFO, "Full build took: %.3fs", fds_time_now() - start);
 
-#else
-    sa_pushm(&cmd, "sh", "build.sh", "release");
-#endif
+    #else
+        sa_pushm(&cmd, "sh", "build.sh", "release");
+    #endif
 
 
     if (config.is_build_successful && config.run_program_after_build)
