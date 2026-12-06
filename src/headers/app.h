@@ -105,20 +105,21 @@ typedef enum
 
 typedef struct
 {
-    float hover[CONTROL_COUNT], press, ram;
+    f32 hover[CONTROL_COUNT], press, ram;
 } Animation;
 
 typedef struct
 {
     Assets assets;
     char nickname[NICK_LIMIT + 1];
-    size_t selected;
-    int ram, draft_ram;
+    usize selected;
+    s32 ram;
+    s32 draft_ram;
     bool modal, editing, waiting;
     Control held;
     LauncherState state;
-    float progress;
-    double caret_epoch;
+    f32 progress;
+    f64 caret_epoch;
     Animation anim;
 } App;
 
@@ -134,5 +135,5 @@ extern const NewsCard news[NEWS_COUNT];
 
 bool app_init(App *app);
 void app_shutdown(App *app);
-bool app_update(App *app, const Layout *layout, float dt);
+bool app_update(App *app, const Layout *layout, f32 dt);
 #endif
