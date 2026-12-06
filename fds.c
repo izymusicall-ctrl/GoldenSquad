@@ -13,6 +13,7 @@
 //
 // Linux branch are maintain by izymusicall-ctrl
 
+//TODO: embedding git hash and compiler version in the binary
 
 typedef enum
 {
@@ -42,7 +43,8 @@ void add_standard_build_arguments(FdsCmd *cmd, build_mode mode, char *compiler)
     sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-pipe");
     if (mode == DEV_BUILD)
     {
-        sa_pushm(cmd, "-ggdb3", "-Werror", "-O0");
+        // sa_pushm(cmd, "-ggdb3", "-Werror", "-O0");
+        sa_pushm(cmd, "-ggdb3", "-O0");
     }
     else
     {

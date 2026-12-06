@@ -1,9 +1,12 @@
 #include "app.h"
 #include <math.h>
 #include <string.h>
+#define FDS_PROFILE_ENABLE
+#include "fds_profile.h"
 
 static Control target_at(const App *a, const Layout *l, Vector2 mouse)
 {
+    FDS_PROFILE_SCOPE("Target at");
     if (a->modal)
     {
         Rectangle hit = l->slider;
@@ -33,6 +36,7 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
 }
 static void edit_nickname(App *a)
 {
+    FDS_PROFILE_SCOPE("Edit nickname");
     size_t len = strlen(a->nickname);
     for (int ch = GetCharPressed(); ch; ch = GetCharPressed())
     {
@@ -56,6 +60,7 @@ static void edit_nickname(App *a)
 }
 static void activate(App *a, Control c)
 {
+    FDS_PROFILE_SCOPE("Activate control");
     if (c >= BUILD_FIRST && c <= BUILD_LAST && a->state != PREPARING)
     {
         a->selected = (size_t)(c - BUILD_FIRST);
@@ -84,8 +89,9 @@ static void activate(App *a, Control c)
         }
     }
 }
-static bool approach(float *value, float target, float dt)
+static inline bool approach(float *value, float target, float dt)
 {
+    FDS_PROFILE_SCOPE("Approach value");
     const float rate = 14, epsilon = 0.002f;
     *value += (target - *value) * fminf(1, rate * dt);
     if (fabsf(target - *value) <= epsilon)
@@ -97,6 +103,7 @@ static bool approach(float *value, float target, float dt)
 }
 bool app_update(App *a, const Layout *l, float dt)
 {
+    FDS_PROFILE_SCOPE("App update");
     Vector2 mouse = GetMousePosition();
     bool focused = IsWindowFocused();
     Control hover = focused ? target_at(a, l, mouse) : NONE;
@@ -159,9 +166,7 @@ bool app_update(App *a, const Layout *l, float dt)
     }
     if (approach(&a->anim.press, a->held == PLAY ? 1 : 0, dt))
         moving = true;
-    if (a->modal &&
-        approach(&a->anim.ram,
-                 (float)(a->draft_ram - RAM_MIN) / (RAM_MAX - RAM_MIN), dt))
+    if (a->modal && approach(&a->anim.ram, (float)(a->draft_ram - RAM_MIN) / (RAM_MAX - RAM_MIN), dt))
         moving = true;
     return moving || a->editing || a->state == PREPARING;
 }

@@ -1,4 +1,7 @@
 #include "theme.h"
+#define FDS_PROFILE_ENABLE
+#include "fds_profile.h"
+
 const Theme theme = {
     .margin = 16,
     .gap = 12,
@@ -36,6 +39,7 @@ const Theme theme = {
     .error = {255, 151, 130, 255}};
 Layout layout_make(int width, int height)
 {
+    FDS_PROFILE_SCOPE("Make layout");
     const Theme *t = &theme;
     float w = (float)width, h = (float)height, m = t->margin, p = t->pad,
           g = t->gap;
@@ -72,5 +76,5 @@ Layout layout_make(int width, int height)
     l.save = (Rectangle){l.modal.x + l.modal.width - p - t->play_width,
                          l.modal.y + l.modal.height - p - t->button,
                          t->play_width, t->button};
-    return l;
+                         return l;
 }

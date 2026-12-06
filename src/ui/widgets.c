@@ -29,10 +29,13 @@ static Rectangle inset(Rectangle r, float d)
 {
     return (Rectangle){r.x + d, r.y + d, r.width - 2 * d, r.height - 2 * d};
 }
-static Color blend(Color a, Color b, float amount)
-{
-    return ColorLerp(a, b, amount);
-}
+// TODO: ask izida why this is here
+// static Color blend(Color a, Color b, float amount)
+// {
+//     return ColorLerp(a, b, amount);
+// }
+
+
 static Vector2 edge_point(Rectangle r, float rad, int index)
 {
     const int per = CURVE_SEGMENTS + 1;
@@ -45,7 +48,7 @@ static Vector2 edge_point(Rectangle r, float rad, int index)
 }
 static void vertex(Vector2 p, Rectangle r, Color top, Color bottom)
 {
-    Color c = blend(top, bottom, (p.y - r.y) / r.height);
+    Color c = ColorLerp(top, bottom, (p.y - r.y) / r.height);
     rlColor4ub(c.r, c.g, c.b, c.a);
     rlVertex2f(p.x, p.y);
 }
@@ -76,12 +79,12 @@ void button(Font font, Rectangle r, const char *text, float hover, float press,
                                  CURVE_SEGMENTS,
                                  Fade(theme.amber, 0.035f + 0.035f * hover));
         }
-        gradient(r, theme.radius, blend(theme.gold, WHITE, hover * 0.32f),
-                 blend(theme.amber, theme.gold, hover * 0.4f));
+        gradient(r, theme.radius, ColorLerp(theme.gold, WHITE, hover * 0.32f),
+                 ColorLerp(theme.amber, theme.gold, hover * 0.4f));
     }
     else
-        panel(r, blend(theme.panel, theme.edge, hover * 0.55f),
-              blend(theme.edge, theme.gold, hover), theme.radius);
+        panel(r, ColorLerp(theme.panel, theme.edge, hover * 0.55f),
+              ColorLerp(theme.edge, theme.gold, hover), theme.radius);
     label(font, text, inset(r, theme.small), theme.body,
           primary ? theme.bg : theme.ink, true);
 }
@@ -89,12 +92,14 @@ static void accent(Rectangle r)
 {
     DrawRectangleRounded(r, 1, CURVE_SEGMENTS, theme.gold);
 }
+
+
 void build_card(const Assets *a, Rectangle r, const Build *b, Texture2D icon,
                 bool active, float hover)
 {
-    Color base = blend(theme.glass, theme.amber, active ? 0.14f : hover * 0.07f);
+    Color base = ColorLerp(theme.glass, theme.amber, active ? 0.14f : hover * 0.07f);
     panel(r, base,
-          blend(theme.edge, theme.gold, active ? 0.62f + 0.38f * hover : hover),
+          ColorLerp(theme.edge, theme.gold, active ? 0.62f + 0.38f * hover : hover),
           theme.radius);
     if (active)
         accent((Rectangle){r.x, r.y + theme.small, theme.accent,
@@ -127,7 +132,7 @@ void news_card(const Assets *a, Rectangle r, const NewsCard *card,
     shadow.y += theme.accent;
     DrawRectangleRounded(shadow, rounding(r, theme.radius), CURVE_SEGMENTS,
                          Fade(theme.shadow, 0.36f));
-    panel(r, theme.glass, blend(theme.edge, theme.gold, hover * 0.7f),
+    panel(r, theme.glass, ColorLerp(theme.edge, theme.gold, hover * 0.7f),
           theme.radius);
     Rectangle inner = inset(r, theme.line);
     DrawRectangleRounded(inner, rounding(inner, theme.radius), CURVE_SEGMENTS,
@@ -142,7 +147,7 @@ void news_card(const Assets *a, Rectangle r, const NewsCard *card,
 }
 void text_input(const App *a, Rectangle r, bool caret)
 {
-    panel(r, theme.bg, blend(theme.edge, theme.gold, a->anim.hover[NICK]),
+    panel(r, theme.bg, ColorLerp(theme.edge, theme.gold, a->anim.hover[NICK]),
           theme.radius);
     Rectangle box = inset(r, theme.gap);
     label(a->assets.regular, a->nickname, box, theme.body, theme.ink, false);
@@ -169,9 +174,9 @@ void slider(Rectangle r, float value, float hover)
 {
     progress_bar(r, value);
     Vector2 p = {r.x + r.width * value, r.y + r.height / 2};
-    DrawCircleV(p, theme.thumb + theme.line, blend(theme.ink, WHITE, hover));
+    DrawCircleV(p, theme.thumb + theme.line, ColorLerp(theme.ink, WHITE, hover));
     DrawCircleV(p, theme.thumb,
-                blend(theme.amber, theme.gold, 0.6f + 0.4f * hover));
+                ColorLerp(theme.amber, theme.gold, 0.6f + 0.4f * hover));
 }
 void badge(Font f, Rectangle r, const char *text)
 {

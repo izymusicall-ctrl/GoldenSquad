@@ -2,10 +2,12 @@
 #include "widgets.h"
 #include <math.h>
 #include <stdio.h>
-
+#define FDS_PROFILE_ENABLE
+#include "fds_profile.h"
 
 void fit_initial_window(void)
 {
+    FDS_PROFILE_SCOPE("Fit initial window");
     const s32 monitor = GetCurrentMonitor();
     const Vector2 origin = GetMonitorPosition(monitor);
     Rectangle area = {origin.x, origin.y, (f32)GetMonitorWidth(monitor),
@@ -42,6 +44,7 @@ static void draw_titlebar(const App *a, const Layout *l)
 }
 static void draw_sidebar(const App *a, const Layout *l, double now)
 {
+    FDS_PROFILE_SCOPE("Draw sidebar");
     panel(l->side, theme.panel, theme.edge, theme.radius);
     Rectangle row = l->nick;
     row.y -= theme.heading;
@@ -55,10 +58,11 @@ static void draw_sidebar(const App *a, const Layout *l, double now)
                    i == a->selected, a->anim.hover[BUILD_FIRST + i]);
     button(a->assets.bold, l->settings, "Settings", a->anim.hover[SETTINGS], 0,
            false);
+
 }
 static void draw_hero(const App *a, const Layout *l)
 {
-    
+    FDS_PROFILE_SCOPE("Draw hero");
     Rectangle r = l->hero;
     Texture2D t = a->assets.canyon;
     DrawRectangleRec(r, theme.panel);
@@ -86,6 +90,7 @@ static void draw_hero(const App *a, const Layout *l)
 }
 static void draw_footer(const App *a, const Layout *l)
 {
+    FDS_PROFILE_SCOPE("Draw footer");
     panel(l->footer, theme.panel, theme.edge, theme.radius);
     char ram[32], pct[16];
     s32 n = snprintf(ram, sizeof ram, "%d MB RAM", a->ram);
@@ -121,6 +126,7 @@ static void draw_footer(const App *a, const Layout *l)
 }
 static void draw_settings_modal(const App *a, const Layout *l)
 {
+    FDS_PROFILE_SCOPE("Draw settings modal");
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.68f));
     panel(l->modal, theme.panel, theme.edge, theme.radius);
     Rectangle row = {l->modal.x + theme.pad, l->modal.y + theme.pad,
@@ -137,11 +143,13 @@ static void draw_settings_modal(const App *a, const Layout *l)
 }
 void render(const App *a, const Layout *l, double now)
 {
+    FDS_PROFILE_BEGIN("Render");
     ClearBackground(theme.bg);
     draw_titlebar(a, l);
     draw_sidebar(a, l, now);
     draw_hero(a, l);
     draw_footer(a, l);
+    FDS_PROFILE_END();
     if (a->modal)
         draw_settings_modal(a, l);
 }
