@@ -810,19 +810,45 @@ typedef intptr_t iptr;
   void set_flag_value(Flag *f, SV val);
 
   static inline void flagset_bool(FlagSet *fs, bool *ptr, const char *name,
-                                  bool defval, const char *usage);
+                                  bool defval, const char *usage)
+  {
+    flagset_var(fs, FLAG_BOOL, ptr, name, defval ? "true" : "false", usage);
+  }
   static inline void flagset_string(FlagSet *fs, char **ptr, const char *name,
-                                    const char *defval, const char *usage);
+                                    const char *defval, const char *usage)
+  {
+    flagset_var(fs, FLAG_STRING, ptr, name, defval, usage);
+  }
   static inline void flagset_int(FlagSet *fs, s32 *ptr, const char *name,
-                                 s32 defval, const char *usage);
+                                 s32 defval, const char *usage)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", defval);
+    flagset_var(fs, FLAG_INT, ptr, name, buf, usage);
+  }
   static inline void flagset_float(FlagSet *fs, f32 *ptr, const char *name,
-                                   f32 defval, const char *usage);
+                                   f32 defval, const char *usage)
+  {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%g", (f64)defval);
+    flagset_var(fs, FLAG_FLOAT, ptr, name, buf, usage);
+  }
   static inline void flagset_string_list(FlagSet *fs, void *list,
-                                         const char *name, const char *usage);
+                                         const char *name, const char *usage)
+  {
+    flagset_var(fs, FLAG_STRING_LIST, list, name, "", usage);
+  }
   static inline void flagset_int_list(FlagSet *fs, void *list, const char *name,
-                                      const char *usage);
+                                      const char *usage)
+  {
+    flagset_var(fs, FLAG_INT_LIST, list, name, "", usage);
+  }
+
   static inline void flagset_float_list(FlagSet *fs, void *list, const char *name,
-                                        const char *usage);
+                                        const char *usage)
+  {
+    flagset_var(fs, FLAG_FLOAT_LIST, list, name, "", usage);
+  }
 
   // Flag parser fuctions End
   // ================================================================================================================
@@ -920,7 +946,7 @@ typedef intptr_t iptr;
   s64 fds_file_size(FdsFile file);
   void fds_file_flush(FdsFile file);
 
-  char *fds_file_read_str(FdsFile file, void *(*allocator)(usize));
+  char *fds_file_read_str(FdsFile file, void *(*alloc_fn)(usize));
   bool fds_file_write_str(FdsFile file, const char *str);
 
   bool fds_file_skip(FdsFile file, s64 bytes_to_skip);
@@ -3578,12 +3604,12 @@ typedef struct
   }
 
   // returns a null-terminated string allocated with the provided allocator, or NULL on failure
-  char *fds_file_read_str(FdsFile file, void *(*allocator)(usize))
+  char *fds_file_read_str(FdsFile file, void *(*alloc_fn)(usize))
   {
     u32 len = 0;
     if (fds_file_read(file, &len, sizeof(len)) != sizeof(len))
       return NULL;
-    char *buf = (char *)allocator(len + 1);
+    char *buf = (char *)alloc_fn(len + 1);
     if (!buf)
       return NULL;
     if (fds_file_read(file, buf, len) != len)
@@ -4729,46 +4755,6 @@ typedef struct
   // Flag parser fuctions Start
   // ================================================================================================================
 
-  static inline void flagset_bool(FlagSet *fs, bool *ptr, const char *name,
-                                  bool defval, const char *usage)
-  {
-    flagset_var(fs, FLAG_BOOL, ptr, name, defval ? "true" : "false", usage);
-  }
-  static inline void flagset_string(FlagSet *fs, char **ptr, const char *name,
-                                    const char *defval, const char *usage)
-  {
-    flagset_var(fs, FLAG_STRING, ptr, name, defval, usage);
-  }
-  static inline void flagset_int(FlagSet *fs, s32 *ptr, const char *name,
-                                 s32 defval, const char *usage)
-  {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%d", defval);
-    flagset_var(fs, FLAG_INT, ptr, name, buf, usage);
-  }
-  static inline void flagset_float(FlagSet *fs, f32 *ptr, const char *name,
-                                   f32 defval, const char *usage)
-  {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%g", (f64)defval);
-    flagset_var(fs, FLAG_FLOAT, ptr, name, buf, usage);
-  }
-  static inline void flagset_string_list(FlagSet *fs, void *list,
-                                         const char *name, const char *usage)
-  {
-    flagset_var(fs, FLAG_STRING_LIST, list, name, "", usage);
-  }
-  static inline void flagset_int_list(FlagSet *fs, void *list, const char *name,
-                                      const char *usage)
-  {
-    flagset_var(fs, FLAG_INT_LIST, list, name, "", usage);
-  }
-
-  static inline void flagset_float_list(FlagSet *fs, void *list, const char *name,
-                                        const char *usage)
-  {
-    flagset_var(fs, FLAG_FLOAT_LIST, list, name, "", usage);
-  }
 
   bool is_integer(SV sv)
   {

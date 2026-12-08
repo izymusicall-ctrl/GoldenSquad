@@ -1,80 +1,131 @@
 #include "theme.h"
+#include <math.h>
 #define FDS_PROFILE_ENABLE
 #include "fds_profile.h"
 
 const Theme theme = {
-    .margin = 16,
-    .gap = 12,
-    .pad = 18,
-    .small = 6,
-    .line = 1,
-    .accent = 3,
-    .radius = 10,
-    .titlebar = 36,
-    .sidebar = 238,
-    .footer = 86,
-    .input = 40,
-    .card = 58,
-    .news = 76,
-    .button = 42,
-    .play_width = 142,
-    .meta_width = 128,
-    .track = 8,
-    .thumb = 10,
-    .modal_width = 412,
-    .modal_height = 228,
-    .body = 17,
-    .caption = 13,
-    .heading = 22,
-    .display = 55,
-    .bg = {16, 17, 20, 255},
-    .panel = {26, 27, 31, 255},
-    .glass = {20, 21, 26, 211},
-    .edge = {66, 65, 67, 255},
-    .ink = {248, 244, 235, 255},
-    .muted = {187, 184, 179, 255},
-    .gold = {255, 208, 118, 255},
-    .amber = {214, 147, 51, 255},
-    .shadow = {0, 0, 0, 255},
-    .error = {255, 151, 130, 255}};
-Layout layout_make(int width, int height)
+    .margin       = 28,
+    .gap          = 12,
+    .pad          = 18,
+    .small        = 6,
+    .line         = 1,
+    .accent       = 3,
+    .radius       = 13,
+    .cut          = 12,
+    .topbar       = 72,
+    .dock         = 148,
+    .input        = 40,
+    .nick_width   = 196,
+    .icon_button  = 40,
+    .news         = 80,
+    .news_width   = 268,
+    .play_width   = 260,
+    .row          = 20,
+    .track        = 14,
+    .thumb        = 9,
+    .modal_width  = 500,
+    .modal_height = 446,
+    .reader_width = 1020,
+    .reader_list  = 300,
+    .reader_item  = 68,
+    .reader_line  = 27,
+    .body         = 17,
+    .caption      = 13,
+    .heading      = 22,
+    .display      = 68,
+    .coin         = 60,
+    .coin_speed   = 2.2f,
+    .tracking     = 1.4f,
+    .bg      = {11, 11, 13, 255},
+    .panel   = {22, 21, 24, 255},
+    .glass   = {17, 16, 19, 214},
+    .edge    = {72, 66, 58, 255},
+    .ink     = {247, 242, 232, 255},
+    .muted   = {158, 151, 142, 255},
+    .gold    = {255, 204, 102, 255},
+    .amber   = {219, 137, 38, 255},
+    .shadow  = {0, 0, 0, 255},
+    .error   = {255, 138, 112, 255},
+    .success = {122, 222, 146, 255},
+};
+
+// Everything is anchored to the edges of the window: the top bar to the top,
+// the dock to the bottom and the hero text stacks upwards from the dock, so the
+// canyon arch on the right stays visible at every window size.
+Layout layout_make(s32 width, s32 height)
 {
     FDS_PROFILE_SCOPE("Make layout");
     const Theme *t = &theme;
-    float w = (float)width, h = (float)height, m = t->margin, p = t->pad,
-          g = t->gap;
+    const f32 w = (f32)width, h = (f32)height, m = t->margin, p = t->pad, g = t->gap;
     Layout l = {0};
+
     l.window = (Rectangle){0, 0, w, h};
-    l.title = (Rectangle){m, 0, w - 2 * m, t->titlebar};
-    float top = t->titlebar + g, s = t->sidebar, right = m + s + g,
-          rw = w - m - right;
-    l.side = (Rectangle){m, top, s, h - m - top};
-    l.footer = (Rectangle){right, h - m - t->footer, rw, t->footer};
-    l.hero = (Rectangle){right, top, rw, l.footer.y - g - top};
-    l.nick = (Rectangle){m + p, top + p + t->heading, s - 2 * p, t->input};
-    float y = l.nick.y + l.nick.height + p + t->heading + g;
-    for (int i = 0; i < BUILD_COUNT; i++)
-        l.builds[i] =
-            (Rectangle){m + p, y + (float)i * (t->card + g), s - 2 * p, t->card};
-    l.settings = (Rectangle){m + p, h - m - p - t->button, s - 2 * p, t->button};
-    float nw = (rw - 2 * p - g) / 2;
-    for (int i = 0; i < NEWS_COUNT; i++)
-        l.news[i] =
-            (Rectangle){right + p + (float)i * (nw + g),
-                        l.hero.y + l.hero.height - p - t->news, nw, t->news};
-    l.badge = (Rectangle){right + rw - p - t->meta_width, top + p, t->meta_width,
-                          t->body + 2 * t->small};
-    l.play = (Rectangle){w - m - p - t->play_width, l.footer.y + p, t->play_width,
-                         t->footer - 2 * p};
-    float px = right + p + t->meta_width;
-    l.progress = (Rectangle){px, l.footer.y + t->footer - p - t->track,
-                             l.play.x - g - px, t->track};
-    l.modal = (Rectangle){(w - t->modal_width) / 2, (h - t->modal_height) / 2,
-                          t->modal_width, t->modal_height};
-    l.slider = (Rectangle){l.modal.x + p, l.modal.y + l.modal.height / 2,
-                           l.modal.width - 2 * p, t->track};
-    l.save = (Rectangle){l.modal.x + l.modal.width - p - t->play_width,
-                         l.modal.y + l.modal.height - p - t->button,
-                         t->play_width, t->button};
-                         return l;
+
+    l.topbar   = (Rectangle){m, 0, w - 2 * m, t->topbar};
+    f32 bar_y  = (t->topbar - t->input) / 2;
+    l.brand    = (Rectangle){m, bar_y, 280, t->input};
+    l.settings = (Rectangle){w - m - t->icon_button, bar_y, t->icon_button, t->input};
+    l.nick     = (Rectangle){l.settings.x - g - t->nick_width, bar_y, t->nick_width, t->input};
+    l.avatar   = (Rectangle){l.nick.x - t->small - t->input, bar_y, t->input, t->input};
+
+    l.dock = (Rectangle){m, h - m - t->dock, w - 2 * m, t->dock};
+    f32 inner_y = l.dock.y + p + t->row + g;
+    f32 inner_h = l.dock.y + l.dock.height - p - inner_y;
+
+    // On narrow windows the build cards need the room more than the Play button.
+    f32 play_w = fminf(t->play_width, 0.22f * w);
+    l.status = (Rectangle){l.dock.x + l.dock.width - p - play_w, l.dock.y + p, play_w, t->row};
+    l.play   = (Rectangle){l.status.x, inner_y, play_w, inner_h};
+
+    f32 builds_x = l.dock.x + p;
+    f32 builds_w = l.play.x - 2 * p - builds_x;
+    f32 card_w   = (builds_w - (f32)(BUILD_COUNT - 1) * g) / BUILD_COUNT;
+    l.builds_header = (Rectangle){builds_x, l.dock.y + p, builds_w, t->row};
+    for (s32 i = 0; i < BUILD_COUNT; i++)
+        l.builds[i] = (Rectangle){builds_x + (f32)i * (card_w + g), inner_y, card_w, inner_h};
+
+    f32 y = l.dock.y - 2 * g - t->news;
+    for (s32 i = 0; i < NEWS_COUNT; i++)
+        l.news[i] = (Rectangle){m + (f32)i * (t->news_width + g), y, t->news_width, t->news};
+
+    l.tagline = (Rectangle){m, y - 2 * g - t->heading, w / 2, t->heading};
+    l.coin    = (Rectangle){m, l.tagline.y - t->display + (t->display - t->coin) / 2, t->coin, t->coin};
+    l.title   = (Rectangle){m + t->coin + 1.5f * g, l.tagline.y - t->display, w / 2, t->display};
+    l.badge   = (Rectangle){m, l.title.y - g - 2 * t->row, 168, 1.4f * t->row};
+
+    // Settings window, top to bottom: title, memory, install folder, actions.
+    const f32 mp = 2 * p;
+    l.modal  = (Rectangle){(w - t->modal_width) / 2, (h - t->modal_height) / 2,
+                           t->modal_width, t->modal_height};
+    const f32 mx = l.modal.x + mp, mw = l.modal.width - 2 * mp;
+    l.slider = (Rectangle){mx, l.modal.y + 146, mw, t->track};
+    l.path   = (Rectangle){mx, l.modal.y + 238, mw, t->input};
+    l.path_reset    = (Rectangle){mx + mw - 104, l.path.y + l.path.height + g, 104, 34};
+    l.browse        = (Rectangle){l.path_reset.x - g - 118, l.path_reset.y, 118, 34};
+    l.settings_hint = (Rectangle){mx, l.path_reset.y + l.path_reset.height + g, mw, t->row};
+    l.save   = (Rectangle){l.modal.x + l.modal.width - mp - 150,
+                           l.modal.y + l.modal.height - mp - t->input, 150, t->input};
+
+    // News reader: list of items on the left, the open item on the right.
+    const f32 rw = fminf(t->reader_width, w - 2 * 40), rh = fminf(660, h - 2 * 40);
+    l.reader       = (Rectangle){(w - rw) / 2, (h - rh) / 2, rw, rh};
+    l.reader_close = (Rectangle){l.reader.x + rw - 24 - t->icon_button, l.reader.y + 24,
+                                 t->icon_button, t->icon_button};
+    l.reader_list  = (Rectangle){l.reader.x + 24, l.reader.y + 24 + t->icon_button + g,
+                                 t->reader_list, rh - 48 - t->icon_button - g};
+    const f32 bx = l.reader_list.x + l.reader_list.width + 40;
+    l.reader_body  = (Rectangle){bx, l.reader.y + 30, l.reader_close.x - 24 - bx, rh - 54};
+    return l;
+}
+
+Rectangle reader_item_rect(const Layout *l, s32 index, f32 scroll)
+{
+    const f32 step = theme.reader_item + theme.small;
+    return (Rectangle){l->reader_list.x, l->reader_list.y + (f32)index * step - scroll,
+                       l->reader_list.width, theme.reader_item};
+}
+
+f32 reader_items_height(s32 count)
+{
+    return count > 0 ? (f32)count * (theme.reader_item + theme.small) - theme.small : 0;
 }

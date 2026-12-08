@@ -1,13 +1,52 @@
 #include "app.h"
+#include "theme.h"
+#include "views.h"
+#include "settings.h"
+#include "folder_picker.h"
 #include <math.h>
 #include <string.h>
 #define FDS_PROFILE_ENABLE
 #include "fds_profile.h"
 
+// Controls belong to one of three layers; only the topmost open layer reacts.
+typedef enum
+{
+    LAYER_MAIN,
+    LAYER_SETTINGS,
+    LAYER_READER,
+} UiLayer;
+
+static UiLayer layer_of(Control c)
+{
+    if (c >= READER_CLOSE) return LAYER_READER;
+    if (c >= SLIDER)       return LAYER_SETTINGS;
+    return LAYER_MAIN;
+}
+
+static UiLayer top_layer(const App *a)
+{
+    if (a->reader) return LAYER_READER;
+    if (a->modal)  return LAYER_SETTINGS;
+    return LAYER_MAIN;
+}
+
 static Control target_at(const App *a, const Layout *l, Vector2 mouse)
 {
     FDS_PROFILE_SCOPE("Target at");
-    if (a->modal)
+    switch (top_layer(a))
+    {
+    case LAYER_READER:
+    {
+        if (CheckCollisionPointRec(mouse, l->reader_close))
+            return READER_CLOSE;
+        if (!CheckCollisionPointRec(mouse, l->reader_list))
+            return NONE;
+        for (s32 i = 0; i < a->feed.count; i++)
+            if (CheckCollisionPointRec(mouse, reader_item_rect(l, i, a->reader_items.offset)))
+                return (Control)(READER_ITEM_FIRST + i);
+        return NONE;
+    }
+    case LAYER_SETTINGS:
     {
         Rectangle hit = l->slider;
         hit.y -= theme.thumb;
@@ -16,9 +55,18 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
         hit.width += 2 * theme.thumb;
         if (CheckCollisionPointRec(mouse, hit))
             return SLIDER;
+        if (CheckCollisionPointRec(mouse, l->path))
+            return PATH;
+        if (CheckCollisionPointRec(mouse, l->browse) && !a->picking)
+            return BROWSE;
+        if (CheckCollisionPointRec(mouse, l->path_reset))
+            return PATH_RESET;
         if (CheckCollisionPointRec(mouse, l->save))
             return SAVE;
         return NONE;
+    }
+    case LAYER_MAIN:
+        break;
     }
     if (CheckCollisionPointRec(mouse, l->nick))
         return NICK;
@@ -26,73 +74,177 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
         return SETTINGS;
     if (CheckCollisionPointRec(mouse, l->play) && a->state != PREPARING)
         return PLAY;
-    for (int i = 0; i < BUILD_COUNT; i++)
+    for (s32 i = 0; i < BUILD_COUNT; i++)
         if (CheckCollisionPointRec(mouse, l->builds[i]))
             return (Control)(BUILD_FIRST + i);
-    for (int i = 0; i < NEWS_COUNT; i++)
+    for (s32 i = 0; i < NEWS_COUNT && i < a->feed.count; i++)
         if (CheckCollisionPointRec(mouse, l->news[i]))
             return (Control)(NEWS_FIRST + i);
     return NONE;
 }
-static void edit_nickname(App *a)
+
+static bool nickname_char(s32 ch)
 {
-    FDS_PROFILE_SCOPE("Edit nickname");
-    size_t len = strlen(a->nickname);
-    for (int ch = GetCharPressed(); ch; ch = GetCharPressed())
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+static bool path_char(s32 ch)
+{
+    return ch >= 0x20 && ch != 0x7F;
+}
+
+// Appends typed characters (UTF-8 encoded) and handles backspace, which
+// removes a whole UTF-8 sequence. `limit` counts bytes, without the '\0'.
+static void edit_text(App *a, char *text, usize limit, bool (*accept)(s32))
+{
+    FDS_PROFILE_SCOPE("Edit text");
+    usize len = strlen(text);
+    for (s32 ch = GetCharPressed(); ch; ch = GetCharPressed())
     {
-        bool valid = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-                     (ch >= '0' && ch <= '9') || ch == '_';
-        if (valid && len < NICK_LIMIT)
-        {
-            a->nickname[len++] = (char)ch;
-            a->nickname[len] = '\0';
-            a->caret_epoch = GetTime();
-        }
-    }
-    if (len &&
-        (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)))
-    {
-        a->nickname[len - 1] = '\0';
+        if (!accept(ch))
+            continue;
+        s32 size = 0;
+        const char *utf8 = CodepointToUTF8(ch, &size);
+        if (len + (usize)size > limit)
+            continue;
+        memcpy(text + len, utf8, (usize)size);
+        len += (usize)size;
+        text[len] = '\0';
         a->caret_epoch = GetTime();
     }
-    if (IsKeyPressed(KEY_ENTER))
-        a->editing = false;
+    if (len && (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)))
+    {
+        do
+            len--;
+        while (len > 0 && ((u8)text[len] & 0xC0) == 0x80);
+        text[len] = '\0';
+        a->caret_epoch = GetTime();
+    }
+    if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
+        a->editing = EDIT_NONE;
 }
+
+static void start_editing(App *a, EditField field)
+{
+    a->editing = field;
+    a->caret_epoch = GetTime();
+}
+
+static void open_news(App *a, s32 index)
+{
+    FDS_ASSERT(index >= 0 && index < a->feed.count, "News index out of range");
+    a->reader_item = index;
+    // While the reader is still unfolding, hold the text back until it is open.
+    a->reader_epoch = GetTime() + (a->anim.reader < 1 ? 0.45 * (f64)(1 - a->anim.reader) : 0);
+    a->reader_text = (Scroll){0};
+}
+
+static void save_settings(App *a)
+{
+    char dir[PATH_CAP];
+    if (!platform_normalize_dir(a->draft_dir, dir, sizeof(dir)))
+    {
+        a->settings_error = "Enter a full path, for example ~/Games/GoldenSquad";
+        start_editing(a, EDIT_PATH);
+        return;
+    }
+    if (fds_dir_create_all(dir) != 0)
+    {
+        a->settings_error = "Cannot create this folder, pick another one";
+        return;
+    }
+    memcpy(a->install_dir, dir, sizeof(dir));
+    a->ram = a->draft_ram;
+    a->modal = false;
+    a->editing = EDIT_NONE;
+    settings_save(a);
+}
+
 static void activate(App *a, Control c)
 {
     FDS_PROFILE_SCOPE("Activate control");
     if (c >= BUILD_FIRST && c <= BUILD_LAST && a->state != PREPARING)
     {
-        a->selected = (size_t)(c - BUILD_FIRST);
+        a->selected = (usize)(c - BUILD_FIRST);
         a->progress = 0;
         a->state = READY;
+    }
+    else if (c >= NEWS_FIRST && c <= NEWS_LAST)
+    {
+        a->reader = true;
+        a->reader_items = (Scroll){0};
+        open_news(a, (s32)(c - NEWS_FIRST));
+    }
+    else if (c >= READER_ITEM_FIRST && c <= READER_ITEM_LAST)
+    {
+        s32 index = (s32)(c - READER_ITEM_FIRST);
+        if (index != a->reader_item)
+            open_news(a, index);
+    }
+    else if (c == READER_CLOSE)
+    {
+        a->reader = false;
     }
     else if (c == SETTINGS)
     {
         a->modal = true;
         a->draft_ram = a->ram;
-        a->anim.ram = (float)(a->ram - RAM_MIN) / (RAM_MAX - RAM_MIN);
+        memcpy(a->draft_dir, a->install_dir, sizeof(a->draft_dir));
+        a->settings_error = NULL;
+        a->anim.ram = (f32)(a->ram - RAM_MIN) / (RAM_MAX - RAM_MIN);
+    }
+    else if (c == PATH)
+    {
+        a->settings_error = NULL;
+        start_editing(a, EDIT_PATH);
+    }
+    else if (c == BROWSE)
+    {
+        a->settings_error = NULL;
+        a->editing = EDIT_NONE;
+        a->picking = folder_picker_begin(a->draft_dir);
+    }
+    else if (c == PATH_RESET)
+    {
+        a->settings_error = NULL;
+        if (!platform_default_install_dir(a->draft_dir, sizeof(a->draft_dir)))
+            a->settings_error = "No default folder on this system, enter one";
     }
     else if (c == SAVE)
     {
-        a->ram = a->draft_ram;
-        a->modal = false;
+        save_settings(a);
     }
     else if (c == PLAY)
     {
         a->progress = 0;
         a->state = a->nickname[0] ? PREPARING : NEED_NICK;
         if (a->state == NEED_NICK)
-        {
-            a->editing = true;
-            a->caret_epoch = GetTime();
-        }
+            start_editing(a, EDIT_NICK);
     }
 }
-static inline bool approach(float *value, float target, float dt)
+
+static void poll_folder_picker(App *a)
+{
+    if (!a->picking)
+        return;
+    char chosen[PATH_CAP];
+    PickResult result = folder_picker_poll(chosen, sizeof(chosen));
+    if (result == PICK_RUNNING)
+        return;
+    a->picking = false;
+    if (result == PICK_CHOSEN && a->modal)
+        memcpy(a->draft_dir, chosen, sizeof(chosen));
+    if (result == PICK_UNAVAILABLE && a->modal)
+    {
+        a->settings_error = "No folder dialog found (install zenity or kdialog), so type the path instead";
+        start_editing(a, EDIT_PATH);
+    }
+}
+
+static inline bool approach(f32 *value, f32 target, f32 dt)
 {
     FDS_PROFILE_SCOPE("Approach value");
-    const float rate = 14, epsilon = 0.002f;
+    const f32 rate = 14, epsilon = 0.002f;
     *value += (target - *value) * fminf(1, rate * dt);
     if (fabsf(target - *value) <= epsilon)
     {
@@ -101,21 +253,64 @@ static inline bool approach(float *value, float target, float dt)
     }
     return true;
 }
-bool app_update(App *a, const Layout *l, float dt)
+
+// Moves at a constant speed, for animations that need a fixed duration.
+static bool step_toward(f32 *value, f32 target, f32 dt, f32 duration)
+{
+    const f32 step = dt / duration;
+    if (fabsf(target - *value) <= step)
+    {
+        bool moved = *value != target;
+        *value = target;
+        return moved;
+    }
+    *value += target > *value ? step : -step;
+    return true;
+}
+
+static void scroll_by(Scroll *s, f32 wheel, f32 content, f32 view)
+{
+    const f32 line = 3 * theme.reader_line;
+    s->target = fminf(fmaxf(0, s->target - wheel * line), fmaxf(0, content - view));
+}
+
+static void update_reader_scroll(App *a, const Layout *l, Vector2 mouse)
+{
+    if (!a->reader)
+        return;
+    f32 wheel = GetMouseWheelMove();
+    if (wheel == 0)
+        return;
+    if (CheckCollisionPointRec(mouse, l->reader_list))
+        scroll_by(&a->reader_items, wheel, reader_items_height(a->feed.count), l->reader_list.height);
+    else if (CheckCollisionPointRec(mouse, l->reader_body))
+    {
+        f32 content = news_article_height(&a->assets, &a->feed.items[a->reader_item], l->reader_body.width);
+        scroll_by(&a->reader_text, wheel, content, l->reader_body.height);
+    }
+}
+
+bool app_update(App *a, const Layout *l, f32 dt)
 {
     FDS_PROFILE_SCOPE("App update");
     Vector2 mouse = GetMousePosition();
     bool focused = IsWindowFocused();
     Control hover = focused ? target_at(a, l, mouse) : NONE;
+    poll_folder_picker(a);
     if (!focused)
     {
-        a->editing = false;
+        a->editing = EDIT_NONE;
         a->held = NONE;
     }
     if (IsKeyPressed(KEY_ESCAPE))
     {
-        a->modal = false;
-        a->editing = false;
+        // Escape closes one thing at a time: the field, then the topmost window.
+        if (a->editing != EDIT_NONE)
+            a->editing = EDIT_NONE;
+        else if (a->reader)
+            a->reader = false;
+        else
+            a->modal = false;
         a->held = NONE;
         hover = NONE;
     }
@@ -124,17 +319,15 @@ bool app_update(App *a, const Layout *l, float dt)
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
         {
             a->held = hover;
-            a->editing = hover == NICK;
-            if (a->editing)
-                a->caret_epoch = GetTime();
+            if (hover == NICK)
+                start_editing(a, EDIT_NICK);
+            else if (hover != PATH)
+                a->editing = EDIT_NONE;
         }
         if (a->modal && a->held == SLIDER)
         {
-            float value =
-                fminf(1, fmaxf(0, (mouse.x - l->slider.x) / l->slider.width));
-            a->draft_ram =
-                RAM_MIN +
-                (int)roundf(value * (RAM_MAX - RAM_MIN) / (float)RAM_STEP) * RAM_STEP;
+            f32 value = fminf(1, fmaxf(0, (mouse.x - l->slider.x) / l->slider.width));
+            a->draft_ram = RAM_MIN + (s32)roundf(value * (RAM_MAX - RAM_MIN) / (f32)RAM_STEP) * RAM_STEP;
         }
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT))
         {
@@ -142,31 +335,48 @@ bool app_update(App *a, const Layout *l, float dt)
                 activate(a, hover);
             a->held = NONE;
         }
-        if (a->editing && !a->modal)
-            edit_nickname(a);
+        if (a->editing == EDIT_NICK && top_layer(a) == LAYER_MAIN)
+            edit_text(a, a->nickname, NICK_LIMIT, nickname_char);
+        if (a->editing == EDIT_PATH && a->modal)
+            edit_text(a, a->draft_dir, PATH_CAP - 1, path_char);
+        update_reader_scroll(a, l, mouse);
     }
     if (a->state == PREPARING)
     {
-        const float preview_seconds = 2.0f;
+        const f32 preview_seconds = 2.0f;
         a->progress = fminf(1, a->progress + dt / preview_seconds);
         if (a->progress >= 1)
             a->state = PREPARED;
     }
-    bool moving = false;
-    for (int i = 1; i < CONTROL_COUNT; i++)
+
+    // The logo coin only spins while the launcher has focus, so an unfocused
+    // window can still fall back to event waiting and stay idle.
+    if (focused)
+        a->anim.coin = fmodf(a->anim.coin + dt * theme.coin_speed, 2 * PI);
+    bool moving = focused;
+
+    const UiLayer layer = top_layer(a);
+    for (s32 i = 1; i < CONTROL_COUNT; i++)
     {
-        if (a->modal && i < SLIDER)
+        if (layer_of((Control)i) != layer)
         {
             a->anim.hover[i] = 0;
             continue;
         }
-        float target = (hover == (Control)i || (i == NICK && a->editing)) ? 1 : 0;
+        bool editing = (i == NICK && a->editing == EDIT_NICK) || (i == PATH && a->editing == EDIT_PATH);
+        f32 target = (hover == (Control)i || editing) ? 1 : 0;
         if (approach(&a->anim.hover[i], target, dt))
             moving = true;
     }
     if (approach(&a->anim.press, a->held == PLAY ? 1 : 0, dt))
         moving = true;
-    if (a->modal && approach(&a->anim.ram, (float)(a->draft_ram - RAM_MIN) / (RAM_MAX - RAM_MIN), dt))
+    if (a->modal && approach(&a->anim.ram, (f32)(a->draft_ram - RAM_MIN) / (RAM_MAX - RAM_MIN), dt))
         moving = true;
-    return moving || a->editing || a->state == PREPARING;
+    if (step_toward(&a->anim.reader, a->reader ? 1 : 0, dt, a->reader ? 0.55f : 0.3f))
+        moving = true;
+    if (approach(&a->reader_text.offset, a->reader_text.target, dt))
+        moving = true;
+    if (approach(&a->reader_items.offset, a->reader_items.target, dt))
+        moving = true;
+    return moving || a->editing != EDIT_NONE || a->picking || a->state == PREPARING;
 }

@@ -9,4 +9,7 @@ experements/
 
 logs/
 fd
+fd.old
 profile.txt
+compile_commands.json
+.cache/

@@ -2,10 +2,10 @@
 #include "theme.h"
 #include "assets.h"
 #include "views.h"
+#include "news.h"
+#include "settings.h"
+#include "folder_picker.h"
 #include <math.h>
-#ifdef __linux__
-#include "platforms/linux/linux.h"
-#endif
 #define FDS_PROFILE_ENABLE
 #define FDS_PROFILE_IMPLEMENTATION
 #include "fds_profile.h"
@@ -17,6 +17,9 @@ bool app_init(App *a)
         .ram =       RAM_DEFAULT,
         .draft_ram = RAM_DEFAULT
     };
+    if (!platform_default_install_dir(a->install_dir, sizeof(a->install_dir)))
+        fds_log(FWARN, "No default install folder, the player has to choose one");
+    settings_load(a);
     
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIDDEN);
     InitWindow(WINDOW_W, WINDOW_H, "GoldenSquad");
@@ -28,11 +31,15 @@ bool app_init(App *a)
     SetExitKey(KEY_NULL);
     SetTargetFPS(FPS);
     assets_load(&a->assets);
+    news_load(&a->feed, NEWS_DIR);
     return true;
 }
 void app_shutdown(App *a)
 {
     DisableEventWaiting();
+    settings_save(a);
+    folder_picker_shutdown();
+    news_unload(&a->feed);
     assets_unload(&a->assets);
     CloseWindow();
 }

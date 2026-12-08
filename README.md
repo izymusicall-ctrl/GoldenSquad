@@ -2,18 +2,49 @@
 
 GoldenSquad is a C11 and raylib launcher interface. Select a build, enter a nickname and use Play to preview launch preparation locally. Settings adjusts the memory allocation for this session. Escape cancels settings or leaves the nickname field.
 
-## Linux build
+## Building
 
-The bundled raylib targets x86-64 Linux. Install a C compiler and the development libraries for X11, OpenGL and OpenAL. Debug builds also require the address and undefined-behavior sanitizer runtimes.
+The build is driven by `fds.c`, which works on Linux (bundled x86-64 raylib, X11 + OpenGL) and Windows (bundled MinGW-w64 raylib). Bootstrap it once; afterwards it rebuilds itself whenever `fds.c` or `src/fds.h` changes.
 
 ```sh
-./build.sh release
-./build/goldensquad
+clang -o fd fds.c          # Windows: clang -o fd.exe fds.c
+./fd                       # dev build: -O0, debug info, ASan + UBSan with clang
+./fd -build_type release   # optimized, stripped
+./fd -run                  # build, then start build/goldensquad
 ```
 
-Use `./build.sh debug` for a sanitizer build. Both targets write the executable to `build/goldensquad`. Keep the accompanying `assets` directory with it when moving the launcher.
+Other flags: `-compiler gcc`, `-no_sanitaze`, `-force` (rebuild everything). Only changed sources are recompiled; touching any project header recompiles all of them. Run the launcher from the repository root so it finds `assets/`. Every run also writes `compile_commands.json`, which clangd and other editors use to find the include paths.
 
 The layout and palette live in `src/theme.c`. Input and preparation state are updated in `src/update.c`, and rendering lives in `src/ui/`. The bundled Inter Regular and Bold fonts are from [Inter 3.19](https://github.com/rsms/inter/releases/tag/v3.19) and include their [license](assets/fonts/Inter-LICENSE.txt).
+
+## Writing news
+
+Every news item is one text file in `assets/news/`. Add a file, restart the launcher, and it appears. The two newest files are shown on the main screen. Clicking one opens the reader with all news.
+
+Name files so they sort by date, for example `2026-12-24-winter-event.txt`. The newest name is shown first. Save them as UTF-8, and write in Ukrainian or English, either works.
+
+```text
+title: Winter Event
+category: Weekend event
+date: 24.12.2026
+
+The first paragraph. A long line wraps on its own.
+
+# A subheading
+- A bullet point
+- Another bullet point
+
+An empty line starts a new paragraph.
+```
+
+- `title:` is required. `category:` and `date:` are optional and are shown as written.
+- The first empty line ends the header. Everything after it is the text.
+- A line starting with `# ` is a subheading, a line starting with `- ` is a bullet. Other lines are shown as they are, with long ones wrapped.
+- A file without a `title:` line is skipped, with a warning in the launcher's output.
+
+## Settings
+
+Nickname, memory, the selected build and the install folder are saved to `~/.config/goldensquad/settings.cfg` on Linux (`%APPDATA%\GoldenSquad\settings.cfg` on Windows). They are saved when you press Save in the settings and when the launcher closes. The install folder defaults to `~/.local/share/goldensquad` (`%APPDATA%\.goldensquad`). Browse opens the system folder dialog: zenity, kdialog or yad on Linux. Without one of those, click the path and type it.
 
 ## Artwork
 

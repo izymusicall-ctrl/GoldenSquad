@@ -3,6 +3,7 @@
 #pragma once
 #include  "fds.h"
 #include "raylib.h"
+#include "platforms/platform.h"
 
 #define NICK_LIMIT     16
 #define RAM_DEFAULT    4096
@@ -11,12 +12,13 @@
 #define RAM_STEP       512
 
 #define BUILD_COUNT    4
-#define NEWS_COUNT     2
-#define WINDOW_W       1140
-#define WINDOW_H       660
+#define NEWS_COUNT     2  // news cards on the main screen
+#define NEWS_MAX       64 // news files loaded from assets/news
+#define WINDOW_W       1180
+#define WINDOW_H       700
 #define MIN_W          960
-#define MIN_H          560
-#define FONT_ATLAS     64
+#define MIN_H          580
+#define FONT_ATLAS     72
 #define FPS            60
 #define CURVE_SEGMENTS 10
 
@@ -39,12 +41,35 @@ typedef struct
     const char *name;
     const char *version;
     const char *id;
+    const char *icon; // NULL or missing file: build_card draws a fallback glyph
 } Build;
+// One file in assets/news. See README.md for the file format.
 typedef struct
 {
-    const char *title;
-    const char *category;
-} NewsCard;
+    char title[128];
+    char category[64];
+    char date[32];
+    char *body; // owned, fds_alloc
+} NewsItem;
+
+typedef struct
+{
+    NewsItem items[NEWS_MAX];
+    s32 count;
+} NewsFeed;
+
+// Smoothly animated scroll position of a list or text area.
+typedef struct
+{
+    f32 offset, target;
+} Scroll;
+
+typedef enum
+{
+    EDIT_NONE,
+    EDIT_NICK,
+    EDIT_PATH,
+} EditField;
 
 typedef enum
 {
@@ -63,29 +88,41 @@ typedef struct {
     f32 line;
     f32 accent;
     f32 radius;
-    f32 titlebar;
-    f32 sidebar;
-    f32 footer;
+    f32 cut;
+    f32 topbar;
+    f32 dock;
     f32 input;
-    f32 card;
+    f32 nick_width;
+    f32 icon_button;
     f32 news;
-    f32 button;
+    f32 news_width;
     f32 play_width;
-    f32 meta_width;
+    f32 row;
     f32 track;
     f32 thumb;
     f32 modal_width;
     f32 modal_height;
+    f32 reader_width;
+    f32 reader_list;
+    f32 reader_item;
+    f32 reader_line;
     f32 body;
     f32 caption;
     f32 heading;
     f32 display;
-    Color bg, panel, glass, edge, ink, muted, gold, amber, shadow, error;
+    f32 coin;
+    f32 coin_speed;
+    f32 tracking;
+    Color bg, panel, glass, edge, ink, muted, gold, amber, shadow, error, success;
 } Theme;
 
-typedef struct {
-  Rectangle window, title, side, hero, footer, nick, builds[BUILD_COUNT],
-      news[NEWS_COUNT], badge, settings, play, progress, modal, slider, save;
+typedef struct
+{
+    Rectangle window, topbar, brand, avatar, nick, settings;
+    Rectangle badge, coin, title, tagline, news[NEWS_COUNT];
+    Rectangle dock, builds_header, builds[BUILD_COUNT], status, play;
+    Rectangle modal, slider, path, browse, path_reset, settings_hint, save;
+    Rectangle reader, reader_close, reader_list, reader_body;
 } Layout;
 
 typedef enum
@@ -98,24 +135,49 @@ typedef enum
     NEWS_LAST = NEWS_FIRST + NEWS_COUNT - 1,
     SETTINGS,
     PLAY,
+    // Settings window
     SLIDER,
+    PATH,
+    BROWSE,
+    PATH_RESET,
     SAVE,
+    // News reader
+    READER_CLOSE,
+    READER_ITEM_FIRST,
+    READER_ITEM_LAST = READER_ITEM_FIRST + NEWS_MAX - 1,
     CONTROL_COUNT
 } Control;
 
 typedef struct
 {
     f32 hover[CONTROL_COUNT], press, ram;
+    f32 coin;   // spin angle of the logo coin, radians
+    f32 reader; // 0 closed .. 1 fully unfolded news reader
 } Animation;
 
 typedef struct
 {
     Assets assets;
+    NewsFeed feed;
     char nickname[NICK_LIMIT + 1];
     usize selected;
     s32 ram;
+    char install_dir[PATH_CAP];
+
+    // Settings window: edits a draft that only Save applies.
+    bool modal, picking;
     s32 draft_ram;
-    bool modal, editing, waiting;
+    char draft_dir[PATH_CAP];
+    const char *settings_error;
+
+    // News reader
+    bool reader;
+    s32 reader_item;
+    f64 reader_epoch; // when the current item was opened, drives the text reveal
+    Scroll reader_text, reader_items;
+
+    EditField editing;
+    bool waiting;
     Control held;
     LauncherState state;
     f32 progress;
@@ -126,10 +188,7 @@ typedef struct
 
 extern const Theme theme;
 
-extern const char *icons[BUILD_COUNT];
-
 extern const Build builds[BUILD_COUNT];
-extern const NewsCard news[NEWS_COUNT];
 
 
 
