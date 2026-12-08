@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 
 static unsigned long *read_cardinals(Display *display, const char *name,
                                      long length, unsigned long *count) {
@@ -200,4 +201,39 @@ PickResult platform_pick_folder(const char *start, char *out, usize cap)
     }
     fds_cmd_result_free(&result);
     return pick;
+}
+
+bool platform_executable_path(char *out, usize cap)
+{
+    FDS_ASSERT(out && cap > 0, "Invalid arguments to platform_executable_path()");
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n <= 0 || (usize)n >= cap - 1)
+        return false;
+    out[n] = '\0';
+    return true;
+}
+
+// rename() swaps the directory entry atomically; a running executable keeps
+// its old inode alive until it exits, so replacing it is safe.
+bool platform_replace_file(const char *src, const char *dst)
+{
+    FDS_ASSERT(src && dst, "Invalid arguments to platform_replace_file()");
+    if (rename(src, dst) == 0)
+        return true;
+    fds_log(FERROR, "Could not move %s to %s: %s", src, dst, strerror(errno));
+    return false;
+}
+
+void platform_cleanup_replaced(const char *dir)
+{
+    fds_unused(dir);
+}
+
+bool platform_relaunch(const char *executable)
+{
+    FDS_ASSERT(executable, "Invalid arguments to platform_relaunch()");
+    char *const argv[] = {(char *)executable, NULL};
+    execv(executable, argv);
+    fds_log(FERROR, "Could not restart %s: %s", executable, strerror(errno));
+    return false;
 }

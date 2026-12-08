@@ -29,6 +29,8 @@ const Theme theme = {
     .reader_list  = 300,
     .reader_item  = 68,
     .reader_line  = 27,
+    .update_width = 600,
+    .update_height = 500,
     .body         = 17,
     .caption      = 13,
     .heading      = 22,
@@ -115,6 +117,17 @@ Layout layout_make(s32 width, s32 height)
                                  t->reader_list, rh - 48 - t->icon_button - g};
     const f32 bx = l.reader_list.x + l.reader_list.width + 40;
     l.reader_body  = (Rectangle){bx, l.reader.y + 30, l.reader_close.x - 24 - bx, rh - 54};
+    // Update window: header, steps, current file with progress, release notes.
+    const f32 uw = fminf(t->update_width, w - 80), uh = fminf(t->update_height, h - 60);
+    l.update      = (Rectangle){(w - uw) / 2, (h - uh) / 2, uw, uh};
+    const f32 ux = l.update.x + mp, uiw = uw - 2 * mp;
+    l.update_coin = (Rectangle){ux, l.update.y + mp - 4, 52, 52};
+    l.update_item = (Rectangle){ux, l.update.y + 158, uiw, 44};
+    l.update_progress = (Rectangle){ux, l.update_item.y + l.update_item.height + g, uiw, t->track};
+    l.update_skip  = (Rectangle){ux + uiw - 120, l.update.y + uh - mp - 38, 120, 38};
+    l.update_retry = (Rectangle){l.update_skip.x - g - 130, l.update_skip.y, 130, 38};
+    const f32 notes_y = l.update_progress.y + l.update_progress.height + 2 * p;
+    l.update_notes = (Rectangle){ux, notes_y, uiw, l.update_skip.y - g - notes_y};
     return l;
 }
 

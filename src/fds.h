@@ -1134,6 +1134,12 @@ typedef intptr_t iptr;
   s32 fds_file_write_sb(const char *filepath, const SB *sb);
   s32 fds_path_extension(SV filepath, SV *out_ext);
   s32 fds_rename(const char *oldpath, const char *newpath);
+  s32 fds_file_delete(const char *filepath);
+  s32 fds_dir_delete(const char *dirpath);
+  // Also clears the read-only attribute on Windows.
+  s32 fds_file_delete_force(const char *filepath);
+  // Deletes a folder and everything inside it.
+  s32 fds_dir_delete_force(const char *dirpath);
 
   time_t fds_get_file_mtime(const char *path);
 
@@ -5056,6 +5062,7 @@ typedef struct
           flagset_usage(fs);
           fds_log(FERROR, "flag provided but not defined: -%.*s",
                   (s32)name_sv.count, name_sv.data);
+          exit(2);
         }
 
         if (f->type == FLAG_BOOL && eq_pos == SV_NPOS)
@@ -5070,6 +5077,7 @@ typedef struct
             if (i >= argc)
             {
               fds_log(FERROR, "flag needs an argument: -%s", f->name);
+              exit(2);
             }
             value_sv = sv_from_cstr(argv[i]);
           }
@@ -5102,6 +5110,7 @@ typedef struct
       {
         flagset_usage(fs);
         fds_log(FERROR, "Error: required flag -%s not provided", f->name);
+        exit(2);
       }
     }
   }
@@ -6210,103 +6219,6 @@ typedef struct
     MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, wstr, req_len);
     return wstr;
   }
-  s32 fds_file_delete_force(const char *filepath)
-  {
-    if (!filepath)
-      return 1;
-
-#ifdef _WIN32
-    /* We convert the path to UTF-16 so that the Cyrillic alphabet works */
-    wchar_t *wpath = fds_win32_utf8_to_utf16(filepath);
-    if (!wpath)
-      return 1;
-
-    /* Remove the "Read-Only" attribute.
-     * This is often needed to remove files from folders like .git/ */
-    SetFileAttributesW(wpath, FILE_ATTRIBUTE_NORMAL);
-
-    s32 result = (DeleteFileW(wpath) != 0) ? 0 : 1;
-    FDS_FREE(wpath);
-    return result;
-#else
-    /* In Linux/POSIX, everything is much easier, because the system natively
-     * works with UTF-8 */
-    return fds_file_delete(filepath);
-#endif
-  }
-  s32 fds_dir_delete_force(const char *dirpath)
-  {
-    if (!dirpath)
-      return 1;
-
-    FdsDirIter iter;
-    /* Open the folder iterator */
-    if (fds_dir_iter_open(dirpath, &iter) != 0)
-    {
-      return 1; /* The folder does not exist or cannot be accessed */
-    }
-
-    SV item_name;
-    s32 is_dir;
-    s32 has_errors = 0;
-
-    /* We go through all the content */
-    while (fds_dir_iter_next(&iter, &item_name, &is_dir) == 0)
-    {
-      /* Form the full path to the file/folder: dirpath + "/" + item_name */
-      SB full_path = sb_from_cstr(dirpath);
-
-      /* Add a separator if there is none */
-      if (full_path.count > 0 && full_path.items[full_path.count - 1] != '/' &&
-          full_path.items[full_path.count - 1] != '\\')
-      {
-        sb_append_char(&full_path, '/');
-      }
-      sb_append_sv(&full_path, item_name);
-
-      /* We convert SB into a classic C-string for further transmission */
-      char *path_cstr = sb_to_cstr(&full_path);
-
-      if (is_dir)
-      {
-        /* We recursively dive into the subfolder */
-        if (fds_dir_delete_force(path_cstr) != 0)
-        {
-          has_errors = 1;
-        }
-      }
-      else
-      {
-        /* We delete the file */
-        if (fds_file_delete_force(path_cstr) != 0)
-        {
-          has_errors = 1;
-        }
-      }
-
-      /* Be sure to free the builder's memory at each iteration */
-      sb_free(&full_path);
-    }
-    fds_dir_iter_close(&iter);
-
-    /* Now that the folder is empty, delete it itself.
-     * Let's apply the Wide-API for Windows so that the Cyrillic alphabet in the
-     * name of the folder itself also works. */
-#ifdef _WIN32
-    wchar_t *wdir = fds_win32_utf8_to_utf16(dirpath);
-    if (!wdir)
-      return 1;
-
-    SetFileAttributesW(wdir, FILE_ATTRIBUTE_NORMAL);
-    s32 dir_result = (RemoveDirectoryW(wdir) != 0) ? 0 : 1;
-    FDS_FREE(wdir);
-
-    return (has_errors == 0 && dir_result == 0) ? 0 : 1;
-#else
-    s32 dir_result = fds_dir_delete(dirpath);
-    return (has_errors == 0 && dir_result == 0) ? 0 : 1;
-#endif
-  }
   s32 fds_file_delete(const char *filepath)
   {
     if (!filepath)
@@ -6586,6 +6498,105 @@ typedef struct
     iter->internal_find_data = NULL;
   }
 #endif
+
+  // Work on both platforms: they only call the per-platform functions above.
+  s32 fds_file_delete_force(const char *filepath)
+  {
+    if (!filepath)
+      return 1;
+
+#ifdef _WIN32
+    /* We convert the path to UTF-16 so that the Cyrillic alphabet works */
+    wchar_t *wpath = fds_win32_utf8_to_utf16(filepath);
+    if (!wpath)
+      return 1;
+
+    /* Remove the "Read-Only" attribute.
+     * This is often needed to remove files from folders like .git/ */
+    SetFileAttributesW(wpath, FILE_ATTRIBUTE_NORMAL);
+
+    s32 result = (DeleteFileW(wpath) != 0) ? 0 : 1;
+    FDS_FREE(wpath);
+    return result;
+#else
+    /* In Linux/POSIX, everything is much easier, because the system natively
+     * works with UTF-8 */
+    return fds_file_delete(filepath);
+#endif
+  }
+  s32 fds_dir_delete_force(const char *dirpath)
+  {
+    if (!dirpath)
+      return 1;
+
+    FdsDirIter iter;
+    /* Open the folder iterator */
+    if (fds_dir_iter_open(dirpath, &iter) != 0)
+    {
+      return 1; /* The folder does not exist or cannot be accessed */
+    }
+
+    SV item_name;
+    s32 is_dir;
+    s32 has_errors = 0;
+
+    /* We go through all the content */
+    while (fds_dir_iter_next(&iter, &item_name, &is_dir) == 0)
+    {
+      /* Form the full path to the file/folder: dirpath + "/" + item_name */
+      SB full_path = sb_from_cstr(dirpath);
+
+      /* Add a separator if there is none */
+      if (full_path.count > 0 && full_path.items[full_path.count - 1] != '/' &&
+          full_path.items[full_path.count - 1] != '\\')
+      {
+        sb_append_char(&full_path, '/');
+      }
+      sb_append_sv(&full_path, item_name);
+
+      /* We convert SB into a classic C-string for further transmission */
+      char *path_cstr = sb_to_cstr(&full_path);
+
+      if (is_dir)
+      {
+        /* We recursively dive into the subfolder */
+        if (fds_dir_delete_force(path_cstr) != 0)
+        {
+          has_errors = 1;
+        }
+      }
+      else
+      {
+        /* We delete the file */
+        if (fds_file_delete_force(path_cstr) != 0)
+        {
+          has_errors = 1;
+        }
+      }
+
+      /* Be sure to free the builder's memory at each iteration */
+      sb_free(&full_path);
+    }
+    fds_dir_iter_close(&iter);
+
+    /* Now that the folder is empty, delete it itself.
+     * Let's apply the Wide-API for Windows so that the Cyrillic alphabet in the
+     * name of the folder itself also works. */
+#ifdef _WIN32
+    wchar_t *wdir = fds_win32_utf8_to_utf16(dirpath);
+    if (!wdir)
+      return 1;
+
+    SetFileAttributesW(wdir, FILE_ATTRIBUTE_NORMAL);
+    s32 dir_result = (RemoveDirectoryW(wdir) != 0) ? 0 : 1;
+    FDS_FREE(wdir);
+
+    return (has_errors == 0 && dir_result == 0) ? 0 : 1;
+#else
+    s32 dir_result = fds_dir_delete(dirpath);
+    return (has_errors == 0 && dir_result == 0) ? 0 : 1;
+#endif
+  }
 
   static inline block_header *header_from_ptr(void *ptr)
   {
@@ -7739,8 +7750,10 @@ typedef struct
     char binary_path[KB];
     fds_resolve_binary_path(argv[0], binary_path, sizeof(binary_path));
 
-    const char *inputs[1] = {source_path};
-    s32 rebuild = fds_needs_rebuild_many(binary_path, inputs, 1);
+    // The build script also compiles this header, so a change to either one
+    // makes it stale. __FILE__ here names fds.h the way the script included it.
+    const char *inputs[2] = {source_path, __FILE__};
+    s32 rebuild = fds_needs_rebuild_many(binary_path, inputs, 2);
 
     if (rebuild < 0)
     {

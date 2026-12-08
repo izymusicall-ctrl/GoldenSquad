@@ -33,7 +33,7 @@ static s32 *font_codepoints(s32 *count)
 {
     static s32 codepoints[512];
     static const s32 extra[] = {0x0490, 0x0491, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x201E,
-                                0x00AB, 0x00BB, 0x2026, 0x2022, 0x2116, 0x00B0, 0x00A9, 0x00B7, 0x20B4};
+                                0x00AB, 0x00BB, 0x2026, 0x2022, 0x2116, 0x00B0, 0x00A9, 0x00B7, 0x20B4, 0x2192};
     s32 n = 0;
     for (s32 c = 0x20; c <= 0x7E; c++)
         codepoints[n++] = c;
@@ -80,6 +80,13 @@ static Texture2D load_image(const char *file)
 
     return t;
 }
+void assets_locate(void)
+{
+    const char *dir = GetApplicationDirectory();
+    if (DirectoryExists(TextFormat("%sassets", dir)) && ChangeDirectory(dir) != 0)
+        fds_log(FWARN, "Could not switch to %s", dir);
+}
+
 void assets_load(Assets *a)
 {
     FDS_PROFILE_SCOPE("Load assets");

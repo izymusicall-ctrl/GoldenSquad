@@ -3,6 +3,7 @@
 #include "views.h"
 #include "settings.h"
 #include "folder_picker.h"
+#include "updater.h"
 #include <math.h>
 #include <string.h>
 #define FDS_PROFILE_ENABLE
@@ -14,17 +15,40 @@ typedef enum
     LAYER_MAIN,
     LAYER_SETTINGS,
     LAYER_READER,
+    LAYER_UPDATE,
 } UiLayer;
 
 static UiLayer layer_of(Control c)
 {
+    if (c >= UPDATE_RETRY) return LAYER_UPDATE;
     if (c >= READER_CLOSE) return LAYER_READER;
     if (c >= SLIDER)       return LAYER_SETTINGS;
     return LAYER_MAIN;
 }
 
+// The update window covers everything once a newer version is on its way.
+bool update_window_visible(const App *a)
+{
+    if (a->update_dismissed)
+        return false;
+    switch (a->update.stage)
+    {
+    case UPDATE_DOWNLOADING:
+    case UPDATE_UNPACKING:
+    case UPDATE_INSTALLING:
+    case UPDATE_RESTART:
+        return true;
+    case UPDATE_FAILED:
+        // A failed check (offline, GitHub down) stays quiet; a failed update does not.
+        return a->update.latest[0] != '\0';
+    default:
+        return false;
+    }
+}
+
 static UiLayer top_layer(const App *a)
 {
+    if (update_window_visible(a)) return LAYER_UPDATE;
     if (a->reader) return LAYER_READER;
     if (a->modal)  return LAYER_SETTINGS;
     return LAYER_MAIN;
@@ -35,6 +59,16 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
     FDS_PROFILE_SCOPE("Target at");
     switch (top_layer(a))
     {
+    case LAYER_UPDATE:
+    {
+        if (a->update.stage != UPDATE_FAILED)
+            return NONE;
+        if (CheckCollisionPointRec(mouse, l->update_retry))
+            return UPDATE_RETRY;
+        if (CheckCollisionPointRec(mouse, l->update_skip))
+            return UPDATE_SKIP;
+        return NONE;
+    }
     case LAYER_READER:
     {
         if (CheckCollisionPointRec(mouse, l->reader_close))
@@ -181,6 +215,14 @@ static void activate(App *a, Control c)
         if (index != a->reader_item)
             open_news(a, index);
     }
+    else if (c == UPDATE_RETRY)
+    {
+        updater_retry();
+    }
+    else if (c == UPDATE_SKIP)
+    {
+        a->update_dismissed = true;
+    }
     else if (c == READER_CLOSE)
     {
         a->reader = false;
@@ -295,14 +337,37 @@ bool app_update(App *a, const Layout *l, f32 dt)
     FDS_PROFILE_SCOPE("App update");
     Vector2 mouse = GetMousePosition();
     bool focused = IsWindowFocused();
+    updater_poll(&a->update);
     Control hover = focused ? target_at(a, l, mouse) : NONE;
     poll_folder_picker(a);
+
+    // Give the player a moment to read "Restarting" before the new version starts.
+    if (a->update.stage == UPDATE_RESTART && !a->update_dismissed)
+    {
+        if (a->restart_at == 0)
+            a->restart_at = GetTime() + 1.2;
+        else if (GetTime() >= a->restart_at)
+            a->restart = true;
+    }
     if (!focused)
     {
         a->editing = EDIT_NONE;
         a->held = NONE;
     }
-    if (IsKeyPressed(KEY_ESCAPE))
+    if (top_layer(a) == LAYER_UPDATE)
+    {
+        // Nothing behind the update window reacts while it is open.
+        a->editing = EDIT_NONE;
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+            a->held = hover;
+        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT))
+        {
+            if (a->held == hover)
+                activate(a, hover);
+            a->held = NONE;
+        }
+    }
+    else if (IsKeyPressed(KEY_ESCAPE))
     {
         // Escape closes one thing at a time: the field, then the topmost window.
         if (a->editing != EDIT_NONE)
@@ -378,5 +443,6 @@ bool app_update(App *a, const Layout *l, f32 dt)
         moving = true;
     if (approach(&a->reader_items.offset, a->reader_items.target, dt))
         moving = true;
-    return moving || a->editing != EDIT_NONE || a->picking || a->state == PREPARING;
+    const bool updating = a->update.stage == UPDATE_CHECKING || update_window_visible(a);
+    return moving || updating || a->editing != EDIT_NONE || a->picking || a->state == PREPARING;
 }

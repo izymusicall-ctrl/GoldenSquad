@@ -278,6 +278,7 @@ static char json_peek(const JsonParser *p)
     return p->in.count ? p->in.data[0] : '\0';
 }
 
+static void json_set_error(JsonParser *p, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
 static void json_set_error(JsonParser *p, const char *fmt, ...)
 {
     if (!p->doc->ok)

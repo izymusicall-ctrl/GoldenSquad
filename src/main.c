@@ -5,6 +5,7 @@
 #include "news.h"
 #include "settings.h"
 #include "folder_picker.h"
+#include "updater.h"
 #include <math.h>
 #define FDS_PROFILE_ENABLE
 #define FDS_PROFILE_IMPLEMENTATION
@@ -12,6 +13,7 @@
 
 bool app_init(App *a)
 {
+    assets_locate();
     *a = (App){
         .nickname =  "GoldenPlayer",
         .ram =       RAM_DEFAULT,
@@ -32,6 +34,7 @@ bool app_init(App *a)
     SetTargetFPS(FPS);
     assets_load(&a->assets);
     news_load(&a->feed, NEWS_DIR);
+    updater_start(GetApplicationDirectory());
     return true;
 }
 void app_shutdown(App *a)
@@ -39,6 +42,7 @@ void app_shutdown(App *a)
     DisableEventWaiting();
     settings_save(a);
     folder_picker_shutdown();
+    updater_shutdown();
     news_unload(&a->feed);
     assets_unload(&a->assets);
     CloseWindow();
@@ -51,7 +55,7 @@ int main(void)
     if (!app_init(&a))
         return 1;
     FDS_PROFILE_END();
-    while (!WindowShouldClose())
+    while (!WindowShouldClose() && !a.restart)
     {
         FDS_PROFILE_BEGIN("Main loop");
         Layout l = layout_make(GetScreenWidth(), GetScreenHeight());
@@ -74,5 +78,7 @@ int main(void)
 
     FDS_PROFILE_DUMP("profile.txt");
     app_shutdown(&a);
+    if (a.restart && !updater_relaunch())
+        return 1;
     return 0;
 }

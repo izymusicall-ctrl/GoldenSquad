@@ -66,6 +66,33 @@ typedef struct
 
 typedef enum
 {
+    UPDATE_IDLE,
+    UPDATE_DISABLED,    // running from a development checkout, nothing to replace
+    UPDATE_CHECKING,
+    UPDATE_UP_TO_DATE,
+    UPDATE_DOWNLOADING,
+    UPDATE_UNPACKING,
+    UPDATE_INSTALLING,
+    UPDATE_RESTART,     // installed; the launcher restarts into the new version
+    UPDATE_FAILED,
+} UpdateStage;
+
+// What the update window shows. The updater thread owns the original; the UI
+// works on a copy taken every frame.
+typedef struct
+{
+    UpdateStage stage;
+    UpdateStage step;   // last stage reached before UPDATE_FAILED
+    char latest[32];    // newest version on GitHub, empty until it is known
+    char item[256];     // file being downloaded or installed
+    s64 done, total;    // bytes while downloading, files while installing
+    f64 speed;          // bytes per second while downloading
+    char notes[4096];   // release notes from GitHub
+    char error[256];
+} UpdateStatus;
+
+typedef enum
+{
     EDIT_NONE,
     EDIT_NICK,
     EDIT_PATH,
@@ -106,6 +133,8 @@ typedef struct {
     f32 reader_list;
     f32 reader_item;
     f32 reader_line;
+    f32 update_width;
+    f32 update_height;
     f32 body;
     f32 caption;
     f32 heading;
@@ -123,6 +152,7 @@ typedef struct
     Rectangle dock, builds_header, builds[BUILD_COUNT], status, play;
     Rectangle modal, slider, path, browse, path_reset, settings_hint, save;
     Rectangle reader, reader_close, reader_list, reader_body;
+    Rectangle update, update_coin, update_item, update_progress, update_notes, update_retry, update_skip;
 } Layout;
 
 typedef enum
@@ -145,6 +175,9 @@ typedef enum
     READER_CLOSE,
     READER_ITEM_FIRST,
     READER_ITEM_LAST = READER_ITEM_FIRST + NEWS_MAX - 1,
+    // Update window
+    UPDATE_RETRY,
+    UPDATE_SKIP,
     CONTROL_COUNT
 } Control;
 
@@ -176,6 +209,12 @@ typedef struct
     f64 reader_epoch; // when the current item was opened, drives the text reveal
     Scroll reader_text, reader_items;
 
+    // Self update
+    UpdateStatus update;
+    bool update_dismissed; // the player chose to keep this version for now
+    bool restart;          // leave the main loop and start the new version
+    f64 restart_at;
+
     EditField editing;
     bool waiting;
     Control held;
@@ -195,4 +234,6 @@ extern const Build builds[BUILD_COUNT];
 bool app_init(App *app);
 void app_shutdown(App *app);
 bool app_update(App *app, const Layout *layout, f32 dt);
+// Whether the update window covers the launcher.
+bool update_window_visible(const App *app);
 #endif

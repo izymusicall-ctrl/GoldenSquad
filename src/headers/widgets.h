@@ -39,6 +39,8 @@ void path_field(const Assets *assets, Rectangle r, const char *path, bool editin
 void identicon(Rectangle r, const char *seed, f32 hover);
 
 void block_slider(Rectangle r, s32 steps, f32 value, f32 hover);
+// Progress in lit blocks; `indeterminate` sweeps a lit run instead.
+void block_progress(Rectangle r, f32 value, f64 now, bool indeterminate);
 
 // The GoldenSquad coin with an engraved G. `angle` spins it around its
 // vertical axis; 0 faces the viewer.

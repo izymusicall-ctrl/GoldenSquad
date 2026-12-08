@@ -17,6 +17,28 @@ Other flags: `-compiler gcc`, `-no_sanitaze`, `-force` (rebuild everything). Onl
 
 The layout and palette live in `src/theme.c`. Input and preparation state are updated in `src/update.c`, and rendering lives in `src/ui/`. The bundled Inter Regular and Bold fonts are from [Inter 3.19](https://github.com/rsms/inter/releases/tag/v3.19) and include their [license](assets/fonts/Inter-LICENSE.txt).
 
+## Releasing an update
+
+Installed launchers check [GitHub Releases](https://github.com/izymusicall-ctrl/GoldenSquad/releases) every time they start. When a newer version is published, the launcher shows an update window, then downloads the archive, unpacks it, replaces its files (executable and `assets/`, news included) and restarts into the new version.
+
+To publish a version:
+
+1. Put the new version in `VERSION`, for example `1.1.0`, and commit.
+2. Push a matching tag:
+
+   ```sh
+   git tag v1.1.0
+   git push origin v1.1.0
+   ```
+
+3. GitHub Actions (`.github/workflows/release.yml`) builds Linux and Windows, packs both with `./fd -package` and publishes the release. The release text on GitHub is shown in the update window under "What's new", and you can edit it there at any time.
+
+The archives are named `goldensquad-linux-x86_64.tar.gz` and `goldensquad-windows-x86_64.tar.gz`. To install the launcher for the first time, unpack one into any folder you can write to and run `goldensquad` from there. A launcher started from `build/` in this repository never updates itself, because there is no `assets/` folder beside it.
+
+To try an update without publishing one, point the launcher at a release description with `GOLDENSQUAD_UPDATE_URL`. It accepts the same JSON as `https://api.github.com/repos/izymusicall-ctrl/GoldenSquad/releases/latest`, and `file://` URLs work.
+
+Building on Linux needs the libcurl headers, for example `sudo xbps-install libcurl-devel` on Void or `sudo apt install libcurl4-openssl-dev` on Debian and Ubuntu.
+
 ## Writing news
 
 Every news item is one text file in `assets/news/`. Add a file, restart the launcher, and it appears. The two newest files are shown on the main screen. Clicking one opens the reader with all news.

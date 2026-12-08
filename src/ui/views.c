@@ -1,6 +1,7 @@
 #include "views.h"
 #include "widgets.h"
 #include "theme.h"
+#include "version.h"
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
@@ -70,7 +71,16 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
     coin(a->assets.bold, (Vector2){b.x + 14, b.y + b.height / 2}, 14, 0);
     label(a->assets.bold, "GOLDENSQUAD", (Rectangle){b.x + 38, b.y, 150, b.height}, theme.body - 1,
           theme.tracking + 1, theme.ink, ALIGN_LEFT);
-    eyebrow(&a->assets, "launcher", (Rectangle){b.x + 192, b.y, 88, b.height}, theme.muted, ALIGN_LEFT);
+    const char *status = "";
+    switch (a->update.stage)
+    {
+    case UPDATE_CHECKING:   status = "  ·  checking for updates"; break;
+    case UPDATE_UP_TO_DATE: status = "  ·  up to date"; break;
+    case UPDATE_FAILED:     status = a->update.latest[0] ? "  ·  update available" : "  ·  offline"; break;
+    default:                break;
+    }
+    eyebrow(&a->assets, TextFormat("launcher v%s%s", LAUNCHER_VERSION, status),
+            (Rectangle){b.x + 192, b.y, 360, b.height}, theme.muted, ALIGN_LEFT);
 
     identicon(l->avatar, a->nickname, a->anim.hover[NICK]);
     text_input(a, l->nick, a->editing == EDIT_NICK && fmod(now - a->caret_epoch, 1.0) < 0.5);
@@ -274,11 +284,49 @@ static void article_wrap(Article *ar, Font font, const char *src, usize len, f32
         article_emit(ar, font, line, indent, size, spacing, height, ink);
 }
 
-static f32 article_layout(Article *ar, const NewsItem *item)
+// Each source line is wrapped on its own and an empty line separates
+// paragraphs. "# " (any number of '#') starts a subheading and "- " or "* " a
+// bullet, which also covers the markdown GitHub uses for release notes.
+static void article_body(Article *ar, const char *body)
 {
     const Assets *as = ar->assets;
     const f32 line_h = theme.reader_line;
+    const Color text = ColorLerp(theme.ink, theme.muted, 0.25f);
+    while (*body)
+    {
+        const char *end = strchr(body, '\n');
+        usize len = end ? (usize)(end - body) : strlen(body);
+        usize hashes = 0;
+        while (hashes < len && body[hashes] == '#')
+            hashes++;
+        if (len == 0)
+            ar->y += theme.gap;
+        else if (hashes > 0 && hashes < len && body[hashes] == ' ')
+        {
+            ar->y += theme.small;
+            article_wrap(ar, as->bold, body + hashes + 1, len - hashes - 1, 0, theme.heading - 2, 0, line_h + 4,
+                         theme.ink);
+        }
+        else if (len > 2 && (body[0] == '-' || body[0] == '*') && body[1] == ' ')
+        {
+            const f32 top = ar->area.y + ar->y - ar->scroll;
+            const f32 reveal = ease_out((f32)(ar->elapsed - 0.04 * ar->line) / 0.4f);
+            if (ar->draw && reveal > 0)
+                DrawPoly((Vector2){ar->area.x + 6, top + line_h / 2 + (1 - reveal) * 14}, 4, 4, 0,
+                         Fade(theme.gold, reveal * ar->fade));
+            article_wrap(ar, as->regular, body + 2, len - 2, 22, theme.body, 0, line_h, text);
+        }
+        else
+            article_wrap(ar, as->regular, body, len, 0, theme.body, 0, line_h, text);
+        body += len;
+        if (*body == '\n')
+            body++;
+    }
+}
 
+static f32 article_layout(Article *ar, const NewsItem *item)
+{
+    const Assets *as = ar->assets;
     char meta[160];
     snprintf(meta, sizeof(meta), "%s%s%s", item->category, item->category[0] && item->date[0] ? "  ·  " : "",
              item->date);
@@ -292,37 +340,7 @@ static f32 article_layout(Article *ar, const NewsItem *item)
         DrawRectangleGradientH((s32)ar->area.x, (s32)divider_y, 96, 2, Fade(theme.gold, ar->fade),
                                Fade(theme.gold, 0));
     ar->y += 2 + theme.pad;
-
-    // Each source line is wrapped on its own; an empty line separates
-    // paragraphs; "- " starts a bullet and "# " a subheading.
-    const char *body = item->body;
-    while (*body)
-    {
-        const char *end = strchr(body, '\n');
-        usize len = end ? (usize)(end - body) : strlen(body);
-        if (len == 0)
-            ar->y += theme.gap;
-        else if (len > 2 && body[0] == '#' && body[1] == ' ')
-        {
-            ar->y += theme.small;
-            article_wrap(ar, as->bold, body + 2, len - 2, 0, theme.heading - 2, 0, line_h + 4, theme.ink);
-        }
-        else if (len > 2 && body[0] == '-' && body[1] == ' ')
-        {
-            const f32 top = ar->area.y + ar->y - ar->scroll;
-            const f32 reveal = ease_out((f32)(ar->elapsed - 0.04 * ar->line) / 0.4f);
-            if (ar->draw && reveal > 0)
-                DrawPoly((Vector2){ar->area.x + 6, top + line_h / 2 + (1 - reveal) * 14}, 4, 4, 0,
-                         Fade(theme.gold, reveal * ar->fade));
-            article_wrap(ar, as->regular, body + 2, len - 2, 22, theme.body, 0, line_h,
-                         ColorLerp(theme.ink, theme.muted, 0.25f));
-        }
-        else
-            article_wrap(ar, as->regular, body, len, 0, theme.body, 0, line_h, ColorLerp(theme.ink, theme.muted, 0.25f));
-        body += len;
-        if (*body == '\n')
-            body++;
-    }
+    article_body(ar, item->body);
     return ar->y;
 }
 
@@ -407,6 +425,139 @@ static void draw_news_reader(const App *a, const Layout *l, f64 now)
     close_button(l->reader_close, a->anim.hover[READER_CLOSE]);
 }
 
+// Update window
+// ================================================================================================================
+
+static const char *megabytes(s64 bytes)
+{
+    return TextFormat("%.1f MB", (f64)bytes / (1024.0 * 1024.0));
+}
+
+static void draw_update_steps(const App *a, Rectangle row, f64 now)
+{
+    static const char *names[] = {"Download", "Unpack", "Install", "Restart"};
+    const UpdateStatus *u = &a->update;
+    const s32 current = (s32)u->step - (s32)UPDATE_DOWNLOADING;
+    const bool failed = u->stage == UPDATE_FAILED;
+    const f32 slot = row.width / (f32)array_len(names);
+    for (s32 i = 0; i < (s32)array_len(names); i++)
+    {
+        const f32 x = row.x + (f32)i * slot;
+        const Vector2 at = {x + 9, row.y + row.height / 2};
+        const bool done = i < current, active = i == current;
+        // The connector runs from the end of this label to the next marker.
+        const f32 text = MeasureTextEx(a->assets.bold, TextToUpper(names[i]), theme.caption, theme.tracking).x;
+        const f32 from = at.x + 16 + text + 10, to = at.x + slot - 14;
+        if (i + 1 < (s32)array_len(names) && to > from)
+            DrawRectangleRec((Rectangle){from, at.y - 1, to - from, 2},
+                             done ? Fade(theme.gold, 0.8f) : Fade(theme.edge, 0.7f));
+        Color mark = done ? theme.gold : active ? (failed ? theme.error : theme.gold) : theme.edge;
+        if (done)
+            DrawPoly(at, 4, 8, 0, mark);
+        else
+        {
+            DrawPoly(at, 4, 8, 0, mark);
+            DrawPoly(at, 4, 6, 0, theme.panel);
+            if (active && !failed)
+                DrawPoly(at, 4, 3.5f + 1.5f * (f32)sin(now * 5), 0, theme.gold);
+        }
+        Color ink = done ? theme.ink : active ? (failed ? theme.error : theme.gold) : theme.muted;
+        eyebrow(&a->assets, names[i], (Rectangle){at.x + 16, row.y, slot - 32, row.height}, ink, ALIGN_LEFT);
+    }
+}
+
+static void draw_update_window(const App *a, const Layout *l, f64 now)
+{
+    if (!update_window_visible(a))
+        return;
+    FDS_PROFILE_SCOPE("Draw update window");
+    const UpdateStatus *u = &a->update;
+    const bool failed = u->stage == UPDATE_FAILED;
+
+    DrawRectangleRec(l->window, Fade(theme.shadow, 0.78f));
+    const Rectangle r = l->update;
+    blade_glow(r, theme.cut * 2, failed ? theme.error : theme.amber, 0.6f);
+    blade(r, theme.cut * 2, theme.panel, theme.bg);
+    blade_outline(r, theme.cut * 2, theme.line, theme.edge);
+
+    const Rectangle c = l->update_coin;
+    coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
+    const f32 tx = c.x + c.width + 18, tw = r.x + r.width - 2 * theme.pad - tx;
+    label(a->assets.bold, failed ? "Update failed" : "Updating GoldenSquad", (Rectangle){tx, c.y, tw, 30},
+          theme.heading + 2, 0, theme.ink, ALIGN_LEFT);
+    label(a->assets.bold, TextFormat("v%s  →  v%s", LAUNCHER_VERSION, u->latest), (Rectangle){tx, c.y + 30, tw, 22},
+          theme.body - 1, 0, theme.gold, ALIGN_LEFT);
+
+    draw_update_steps(a, (Rectangle){l->update_item.x, r.y + 110, l->update_item.width, 24}, now);
+
+    // What is happening right now.
+    const Rectangle item = l->update_item;
+    const char *stage = "Restarting";
+    const char *detail = TextFormat("Starting v%s", u->latest);
+    const char *name = u->item;
+    f32 value = 1;
+    switch (u->step)
+    {
+    case UPDATE_DOWNLOADING:
+        stage = "Downloading";
+        value = u->total > 0 ? (f32)u->done / (f32)u->total : 0;
+        detail = u->speed > 0 ? TextFormat("%s / %s  ·  %s/s", megabytes(u->done), megabytes(u->total),
+                                           megabytes((s64)u->speed))
+                              : TextFormat("%s / %s", megabytes(u->done), megabytes(u->total));
+        break;
+    case UPDATE_UNPACKING:
+        stage = "Unpacking";
+        detail = "";
+        break;
+    case UPDATE_INSTALLING:
+        stage = "Installing";
+        value = u->total > 0 ? (f32)u->done / (f32)u->total : 0;
+        detail = TextFormat("%lld / %lld files", (long long)u->done, (long long)u->total);
+        break;
+    default:
+        name = "Everything is in place";
+        break;
+    }
+    eyebrow(&a->assets, failed ? "Stopped" : stage, (Rectangle){item.x, item.y, item.width / 2, 16},
+            failed ? theme.error : theme.gold, ALIGN_LEFT);
+    eyebrow(&a->assets, detail, (Rectangle){item.x + item.width / 2, item.y, item.width / 2, 16}, theme.muted,
+            ALIGN_RIGHT);
+    label(a->assets.regular, name, (Rectangle){item.x, item.y + 20, item.width, 24}, theme.body, 0, theme.ink,
+          ALIGN_LEFT);
+    block_progress(l->update_progress, value, now, u->stage == UPDATE_UNPACKING);
+
+    const Rectangle notes = l->update_notes;
+    if (failed)
+    {
+        Article ar = {.assets = &a->assets, .area = notes, .elapsed = 1e9, .fade = 1, .draw = true};
+        article_wrap(&ar, a->assets.bold, u->error, strlen(u->error), 0, theme.body, 0, theme.reader_line,
+                     theme.error);
+        ar.y += theme.small;
+        const char *hint = TextFormat("Retry, or skip to keep playing on v%s for now.", LAUNCHER_VERSION);
+        article_wrap(&ar, a->assets.regular, hint, strlen(hint), 0, theme.body - 1, 0, theme.reader_line,
+                     theme.muted);
+        action_button(&a->assets, l->update_retry, "Retry", a->anim.hover[UPDATE_RETRY]);
+        ghost_button(&a->assets, l->update_skip, "Skip", a->anim.hover[UPDATE_SKIP], true);
+        return;
+    }
+
+    DrawRectangleRec((Rectangle){notes.x, notes.y - theme.pad, notes.width, 1}, Fade(theme.edge, 0.7f));
+    eyebrow(&a->assets, TextFormat("What's new in v%s", u->latest), (Rectangle){notes.x, notes.y, notes.width, 16},
+            theme.muted, ALIGN_LEFT);
+    const Rectangle text = {notes.x, notes.y + 26, notes.width, notes.height - 26};
+    Article ar = {.assets = &a->assets, .area = text, .elapsed = 1e9, .fade = 1, .draw = true};
+    BeginScissorMode((s32)text.x - 8, (s32)text.y, (s32)text.width + 16, (s32)text.height);
+    if (u->notes[0])
+        article_body(&ar, u->notes);
+    else
+        article_wrap(&ar, a->assets.regular, "No release notes.", 17, 0, theme.body, 0, theme.reader_line,
+                     theme.muted);
+    EndScissorMode();
+    label(a->assets.regular, "The launcher restarts by itself once the update is installed.",
+          (Rectangle){notes.x, l->update_skip.y, notes.width, l->update_skip.height}, theme.caption + 1, 0,
+          theme.muted, ALIGN_LEFT);
+}
+
 void render(const App *a, const Layout *l, f64 now)
 {
     FDS_PROFILE_BEGIN("Render");
@@ -417,5 +568,6 @@ void render(const App *a, const Layout *l, f64 now)
     if (a->modal)
         draw_settings_modal(a, l, now);
     draw_news_reader(a, l, now);
+    draw_update_window(a, l, now);
     FDS_PROFILE_END();
 }

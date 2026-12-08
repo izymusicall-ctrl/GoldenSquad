@@ -399,6 +399,23 @@ void identicon(Rectangle r, const char *seed, f32 hover)
     }
 }
 
+void block_progress(Rectangle r, f32 value, f64 now, bool indeterminate)
+{
+    const s32 blocks = (s32)fmaxf(8, r.width / 16);
+    const f32 gap = 3;
+    const f32 block = (r.width - (f32)(blocks - 1) * gap) / (f32)blocks;
+    // Indeterminate: a short lit run sweeps across, for steps with no measure.
+    const f32 sweep = (f32)fmod(now * 1.4, 1.0) * (f32)(blocks + 6) - 6;
+    for (s32 i = 0; i < blocks; i++)
+    {
+        const f32 x = r.x + (f32)i * (block + gap);
+        const f32 t = (f32)i / (f32)(blocks - 1);
+        bool lit = indeterminate ? (f32)i >= sweep && (f32)i < sweep + 6 : (f32)(i + 1) <= value * (f32)blocks + 0.001f;
+        Color c = lit ? ColorLerp(theme.amber, theme.gold, t) : Fade(theme.edge, 0.6f);
+        DrawRectangleRec((Rectangle){x, r.y, block, r.height}, c);
+    }
+}
+
 void block_slider(Rectangle r, s32 steps, f32 value, f32 hover)
 {
     FDS_ASSERT(steps > 1, "A slider needs at least two steps");

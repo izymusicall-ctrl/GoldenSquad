@@ -1,0 +1,69 @@
+# Publishes a launcher release when a version tag is pushed:
+#
+#   1. set the new version in VERSION, e.g. 1.1.0, and commit it
+#   2. git tag v1.1.0 && git push origin v1.1.0
+#
+# Both platforms are built with ./fd -package and attached to a GitHub
+# release. Installed launchers find it on their next start and update
+# themselves (src/updater.c).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches VERSION
+        run: |
+          test "v$(tr -d '[:space:]' < VERSION)" = "$GITHUB_REF_NAME" ||
+            { echo "Tag $GITHUB_REF_NAME does not match VERSION $(cat VERSION)"; exit 1; }
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libx11-dev libgl-dev libcurl4-openssl-dev
+      - name: Build and package
+        run: clang -o fd fds.c && ./fd -package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-clang tar
+      - name: Build and package
+        run: clang -o fd.exe fds.c && ./fd.exe -package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.tar.gz
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz
+          # The text of the release is what launchers show under "What's new".
+          # Edit it on GitHub at any time; generated notes are only the start.
+          generate_release_notes: true

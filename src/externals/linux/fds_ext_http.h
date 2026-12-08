@@ -423,7 +423,9 @@ static FdsHttpResponse fds_http_download_internal(
     }
 #endif
 
-done:
+#ifdef _WIN32
+done: /* only the WinINet path jumps here */
+#endif
     if (wctx.file) fclose(wctx.file);
 
     response.bytes_written = wctx.bytes_written;
