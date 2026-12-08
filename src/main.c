@@ -35,6 +35,8 @@ bool app_init(App *a)
     assets_load(&a->assets);
     news_load(&a->feed, NEWS_DIR);
     updater_start(GetApplicationDirectory());
+    a->splash = true;
+    a->splash_epoch = GetTime();
     return true;
 }
 void app_shutdown(App *a)

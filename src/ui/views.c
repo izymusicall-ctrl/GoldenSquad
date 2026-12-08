@@ -5,11 +5,48 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <rlgl.h>
 #ifdef __linux__
 #include "platforms/linux/linux.h"
 #endif
 #define FDS_PROFILE_ENABLE
 #include "fds_profile.h"
+
+static f32 clamp01(f32 t)
+{
+    return fminf(1, fmaxf(0, t));
+}
+
+static f32 ease_out(f32 t)
+{
+    t = clamp01(t);
+    return 1 - (1 - t) * (1 - t) * (1 - t);
+}
+
+static f32 ease_in_out(f32 t)
+{
+    t = clamp01(t);
+    return t < 0.5f ? 4 * t * t * t : 1 - (2 - 2 * t) * (2 - 2 * t) * (2 - 2 * t) / 2;
+}
+
+// Overshoots a little before settling, for things that pop into view.
+static f32 ease_out_back(f32 t)
+{
+    const f32 c = 1.7f, u = clamp01(t) - 1;
+    return 1 + (c + 1) * u * u * u + c * u * u;
+}
+
+// How far a part of the launcher has slid into place as the splash curtain
+// opens: 0 still hidden .. 1 in place. Later `delay`s arrive later.
+static f32 entrance(const App *a, f32 delay)
+{
+    return ease_out((a->anim.open - delay) / (1 - delay));
+}
+
+static f32 hero_shift(const App *a)
+{
+    return -60 * (1 - entrance(a, 0.2f));
+}
 
 void fit_initial_window(void)
 {
@@ -103,8 +140,10 @@ static void draw_hero(const App *a, const Layout *l)
     eyebrow(&a->assets, "Server preview",
             (Rectangle){dot.x + 12, l->badge.y, l->badge.width - 40, l->badge.height}, theme.ink, ALIGN_LEFT);
 
+    // Until the curtain is open, the splash coin is on its way here instead.
     const Rectangle c = l->coin;
-    coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
+    if (a->anim.open >= 1)
+        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
 
     const char *first = "Golden", *second = "Squad";
     const f32 size = theme.display, spacing = -1;
@@ -223,12 +262,6 @@ typedef struct
     bool draw;
     s32 line;       // visual lines emitted so far, staggers the reveal
 } Article;
-
-static f32 ease_out(f32 t)
-{
-    t = fminf(1, fmaxf(0, t));
-    return 1 - (1 - t) * (1 - t) * (1 - t);
-}
 
 static void article_emit(Article *ar, Font font, const char *text, f32 x, f32 size, f32 spacing, f32 height,
                          Color ink)
@@ -481,7 +514,8 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
     blade_outline(r, theme.cut * 2, theme.line, theme.edge);
 
     const Rectangle c = l->update_coin;
-    coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
+    if (a->anim.open >= 1)
+        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
     const f32 tx = c.x + c.width + 18, tw = r.x + r.width - 2 * theme.pad - tx;
     label(a->assets.bold, failed ? "Update failed" : "Updating GoldenSquad", (Rectangle){tx, c.y, tw, 30},
           theme.heading + 2, 0, theme.ink, ALIGN_LEFT);
@@ -558,16 +592,144 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
           theme.muted, ALIGN_LEFT);
 }
 
+// Splash
+// ================================================================================================================
+
+static const char *splash_status(const App *a, f32 t, f64 now)
+{
+    if (t < 0.45f)
+        return "Loading assets";
+    if (t < 0.9f)
+        return TextFormat("Loading news  ·  %d %s", a->feed.count, a->feed.count == 1 ? "article" : "articles");
+    switch (a->update.stage)
+    {
+    case UPDATE_IDLE:
+    case UPDATE_CHECKING:
+        return TextFormat("Checking for updates%.*s", (s32)fmod(now * 3, 4), "...");
+    case UPDATE_DISABLED:
+        return "Development build  ·  updates are off";
+    case UPDATE_UP_TO_DATE:
+        return TextFormat("Up to date  ·  v%s", LAUNCHER_VERSION);
+    case UPDATE_FAILED:
+        if (!a->update.latest[0])
+            return "Offline  ·  update check skipped";
+        return TextFormat("Update found  ·  v%s", a->update.latest);
+    default:
+        return TextFormat("Update found  ·  v%s", a->update.latest);
+    }
+}
+
+// "GOLDENSQUAD" letter by letter, each one rising into place.
+static void draw_splash_title(const App *a, Rectangle r, f32 t)
+{
+    const char *text = "GOLDENSQUAD";
+    const usize golden = 6, count = strlen(text);
+    const f32 size = 46, spacing = 9;
+    const Font font = a->assets.bold;
+    f32 width = 0;
+    for (usize i = 0; i < count; i++)
+        width += MeasureTextEx(font, TextFormat("%c", text[i]), size, 0).x + (i + 1 < count ? spacing : 0);
+    f32 x = r.x + (r.width - width) / 2;
+    for (usize i = 0; i < count; i++)
+    {
+        const char *letter = TextFormat("%c", text[i]);
+        const f32 k = ease_out((t - 0.35f - 0.05f * (f32)i) / 0.35f);
+        const Color ink = i < golden ? theme.gold : theme.ink;
+        DrawTextEx(font, letter, (Vector2){x, r.y + (r.height - size) / 2 + (1 - k) * 16}, size, 0, Fade(ink, k));
+        x += MeasureTextEx(font, letter, size, 0).x + spacing;
+    }
+}
+
+// Covers the launcher while it starts: the window fades in from black, the
+// coin pops up, the title spells itself out and the bar follows the loading
+// and the update check. Then the curtain parts along a golden seam, the coin
+// flies to its place and the launcher slides in behind it.
+static void draw_splash(const App *a, const Layout *l, f64 now)
+{
+    const f32 open = a->anim.open;
+    if (!a->splash && open >= 1)
+        return;
+    FDS_PROFILE_SCOPE("Draw splash");
+    const f32 t = (f32)(now - a->splash_epoch);
+    const Rectangle w = l->window;
+    const f32 half = w.height / 2;
+    const f32 part = ease_in_out(open / 0.75f) * (half + 4);
+    const f32 seam = clamp01(open / 0.12f) * (1 - clamp01((open - 0.3f) / 0.5f));
+    const Rectangle sc = l->splash_coin;
+    const Vector2 home = {sc.x + sc.width / 2, sc.y + sc.height / 2};
+
+    // Upper half: glow, title and a golden lower edge that flares as it opens.
+    rlPushMatrix();
+    rlTranslatef(0, -part, 0);
+    DrawRectangleRec((Rectangle){w.x, w.y, w.width, half}, theme.bg);
+    DrawCircleGradient(home, 150, Fade(theme.amber, 0.16f * ease_out(t / 0.8f)),
+                       Fade(theme.amber, 0));
+    draw_splash_title(a, l->splash_title, t);
+    DrawRectangleGradientV(0, (s32)(half - 40), (s32)w.width, 40, Fade(theme.amber, 0), Fade(theme.amber, 0.3f * seam));
+    DrawRectangleRec((Rectangle){0, half - 2, w.width, 2}, Fade(theme.gold, seam));
+    rlPopMatrix();
+
+    // Lower half: tagline, loading bar and what is happening right now.
+    rlPushMatrix();
+    rlTranslatef(0, part, 0);
+    DrawRectangleRec((Rectangle){w.x, half, w.width, w.height - half}, theme.bg);
+    eyebrow(&a->assets, "Minecraft server launcher", l->splash_tagline, Fade(theme.muted, ease_out((t - 0.8f) / 0.4f)),
+            ALIGN_CENTER);
+    const bool checked = update_checked(a);
+    const f32 progress = fminf(clamp01(t / theme.splash_min), checked ? 1 : 0.85f);
+    block_progress(l->splash_progress, a->splash ? progress : 1, now, false);
+    const Color status = Fade(theme.muted, ease_out((t - 0.2f) / 0.3f));
+    eyebrow(&a->assets, splash_status(a, t, now), l->splash_status, status, ALIGN_LEFT);
+    eyebrow(&a->assets, TextFormat("%d%%", (s32)roundf((a->splash ? progress : 1) * 100)), l->splash_status, status,
+            ALIGN_RIGHT);
+    DrawRectangleGradientV(0, (s32)half, (s32)w.width, 40, Fade(theme.amber, 0.3f * seam), Fade(theme.amber, 0));
+    DrawRectangleRec((Rectangle){0, half, w.width, 2}, Fade(theme.gold, seam));
+    rlPopMatrix();
+
+    // The coin flies to where it lives: the update window if one is opening,
+    // otherwise the hero, which is still sliding in.
+    Rectangle dest = l->coin;
+    dest.x += hero_shift(a);
+    if (update_window_visible(a))
+        dest = l->update_coin;
+    const f32 fly = ease_in_out(open / 0.85f);
+    const Vector2 to = {dest.x + dest.width / 2, dest.y + dest.height / 2};
+    const Vector2 at = {home.x + (to.x - home.x) * fly, home.y + (to.y - home.y) * fly};
+    const f32 radius = (sc.width / 2 * ease_out_back(t / 0.7f)) * (1 - fly) + dest.width / 2 * fly;
+    if (radius > 1)
+        coin(a->assets.bold, at, radius, a->anim.coin);
+
+    // The window itself fades in from black.
+    const f32 dark = 1 - ease_out(t / 0.5f);
+    if (dark > 0)
+        DrawRectangleRec(w, Fade(BLACK, dark));
+}
+
 void render(const App *a, const Layout *l, f64 now)
 {
     FDS_PROFILE_BEGIN("Render");
     draw_background(a, l);
+
+    // While the curtain opens, each part slides in from its own edge.
+    rlPushMatrix();
+    rlTranslatef(hero_shift(a), 0, 0);
     draw_hero(a, l);
+    rlPopMatrix();
+
+    rlPushMatrix();
+    rlTranslatef(0, 90 * (1 - entrance(a, 0.35f)), 0);
     draw_dock(a, l, now);
+    rlPopMatrix();
+
+    rlPushMatrix();
+    rlTranslatef(0, -theme.topbar * (1 - entrance(a, 0.3f)), 0);
     draw_topbar(a, l, now);
+    rlPopMatrix();
+
     if (a->modal)
         draw_settings_modal(a, l, now);
     draw_news_reader(a, l, now);
     draw_update_window(a, l, now);
+    draw_splash(a, l, now);
     FDS_PROFILE_END();
 }

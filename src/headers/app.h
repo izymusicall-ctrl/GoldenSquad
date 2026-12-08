@@ -142,6 +142,9 @@ typedef struct {
     f32 coin;
     f32 coin_speed;
     f32 tracking;
+    f32 splash_min;  // seconds the splash stays at least, so it never just flickers
+    f32 splash_max;  // seconds it waits for the update check before giving up on it
+    f32 splash_open; // seconds the curtain takes to open onto the launcher
     Color bg, panel, glass, edge, ink, muted, gold, amber, shadow, error, success;
 } Theme;
 
@@ -153,6 +156,7 @@ typedef struct
     Rectangle modal, slider, path, browse, path_reset, settings_hint, save;
     Rectangle reader, reader_close, reader_list, reader_body;
     Rectangle update, update_coin, update_item, update_progress, update_notes, update_retry, update_skip;
+    Rectangle splash_coin, splash_title, splash_tagline, splash_progress, splash_status;
 } Layout;
 
 typedef enum
@@ -186,6 +190,7 @@ typedef struct
     f32 hover[CONTROL_COUNT], press, ram;
     f32 coin;   // spin angle of the logo coin, radians
     f32 reader; // 0 closed .. 1 fully unfolded news reader
+    f32 open;   // 0 while the splash covers the launcher .. 1 once its curtain is open
 } Animation;
 
 typedef struct
@@ -208,6 +213,10 @@ typedef struct
     s32 reader_item;
     f64 reader_epoch; // when the current item was opened, drives the text reveal
     Scroll reader_text, reader_items;
+
+    // Splash: covers the launcher while it loads and checks for an update.
+    bool splash;
+    f64 splash_epoch; // when the splash appeared, drives its entrance
 
     // Self update
     UpdateStatus update;
@@ -236,4 +245,6 @@ void app_shutdown(App *app);
 bool app_update(App *app, const Layout *layout, f32 dt);
 // Whether the update window covers the launcher.
 bool update_window_visible(const App *app);
+// Whether the update check has an answer: up to date, updating, failed or off.
+bool update_checked(const App *app);
 #endif

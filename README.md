@@ -39,6 +39,11 @@ To try an update without publishing one, point the launcher at a release descrip
 
 Building on Linux needs the libcurl headers, for example `sudo xbps-install libcurl-devel` on Void or `sudo apt install libcurl4-openssl-dev` on Debian and Ubuntu.
 
+## Credits
+
+- `assets/images/tech.png` is the ME Controller from [Applied Energistics 2](https://github.com/AppliedEnergistics/Applied-Energistics-2). Its textures are © Ridanisaurus Rid and AlgorithmX2 et al. and are licensed under [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/). The icon is a rendered cube made from them, so it carries the same license.
+- `assets/images/rpg.png` (the crossed swords) was drawn for this launcher.
+
 ## Writing news
 
 Every news item is one text file in `assets/news/`. Add a file, restart the launcher, and it appears. The two newest files are shown on the main screen. Clicking one opens the reader with all news.

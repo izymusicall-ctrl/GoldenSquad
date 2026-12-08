@@ -38,6 +38,9 @@ const Theme theme = {
     .coin         = 60,
     .coin_speed   = 2.2f,
     .tracking     = 1.4f,
+    .splash_min   = 1.8f,
+    .splash_max   = 6,
+    .splash_open  = 1.1f,
     .bg      = {11, 11, 13, 255},
     .panel   = {22, 21, 24, 255},
     .glass   = {17, 16, 19, 214},
@@ -128,6 +131,15 @@ Layout layout_make(s32 width, s32 height)
     l.update_retry = (Rectangle){l.update_skip.x - g - 130, l.update_skip.y, 130, 38};
     const f32 notes_y = l.update_progress.y + l.update_progress.height + 2 * p;
     l.update_notes = (Rectangle){ux, notes_y, uiw, l.update_skip.y - g - notes_y};
+
+    // Splash: the curtain parts along the middle of the window, so the coin and
+    // the title sit on its upper half and the loading bar on its lower half.
+    const f32 seam = h / 2, sw = 380;
+    l.splash_coin     = (Rectangle){w / 2 - 56, seam - 196, 112, 112};
+    l.splash_title    = (Rectangle){0, seam - 70, w, 48};
+    l.splash_tagline  = (Rectangle){0, seam + 26, w, 16};
+    l.splash_progress = (Rectangle){(w - sw) / 2, seam + 64, sw, 8};
+    l.splash_status   = (Rectangle){l.splash_progress.x, seam + 84, sw, 18};
     return l;
 }
 
