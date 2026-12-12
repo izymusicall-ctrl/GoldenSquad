@@ -12,8 +12,8 @@
 #define RAM_STEP       512
 
 #define BUILD_COUNT    4
-#define NEWS_COUNT     2  // news cards on the main screen
-#define NEWS_MAX       64 // news files loaded from assets/news
+#define NEWS_COUNT     2
+#define NEWS_MAX       64
 #define WINDOW_W       1180
 #define WINDOW_H       700
 #define MIN_W          960
@@ -23,9 +23,6 @@
 #define CURVE_SEGMENTS 10
 
 #define ASSET_PATH_CAPACITY 4096
-
-
-
 
 
 

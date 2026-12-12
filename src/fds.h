@@ -7,7 +7,7 @@
 //      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.2.1
+//	Version: 0.2.4
 //
 //
 //
@@ -36,9 +36,7 @@ project.
 
 #ifdef __cplusplus
 #define zeroe = {}
-#define zero \
-  {          \
-  }
+#define zero {}
 #else
 #define zeroe = {0}
 #define zero {0}
@@ -82,7 +80,8 @@ typedef double f64;
 typedef uintptr_t uptr;
 typedef intptr_t iptr;
 
-#define SV(cstr_lit) sv_from_parts(cstr_lit, sizeof(cstr_lit) - 1)
+#define SV(cstr_lit) (SV){ .data = cstr_lit, .count = sizeof(cstr_lit) - 1}
+// #define SV(cstr_lit) sv_from_parts(cstr_lit, sizeof(cstr_lit) - 1)
 
 #define SV_STATIC(cstr_lit) {sizeof(cstr_lit) - 1, (cstr_lit)}
 
@@ -380,7 +379,7 @@ typedef intptr_t iptr;
      EMPTY_STR. */
   static inline SV sv_null(void)
   {
-    SV sv = {0};
+    SV sv zeroe;
     return sv;
   }
 
@@ -905,6 +904,7 @@ typedef intptr_t iptr;
 
   // --- Adding / removing ---
   bool sa_push(StringArray *sa, const char *str); // copies the string
+  bool sa_push_sv(StringArray *sa, SV sv);
   bool sa_push_many_impl(StringArray *sa, const char *first, ...);
   char *sa_pop(StringArray *sa); // caller must free() the returned string
   bool sa_insert(StringArray *sa, usize idx, const char *str);
@@ -1260,6 +1260,211 @@ typedef intptr_t iptr;
 
   void fds_go_rebuild_urself(s32 argc, char **argv, const char *source_path);
 
+  // Path fuctions Start
+  // ================================================================================================================
+  // Paths are UTF-8. A path is stored as components, separators are added only
+  // when it is formatted for a platform. Free every FdsPath with fds_path_free.
+
+#define FDS_PATH_NAME_MAX 255         // POSIX: bytes, Windows: UTF-16 units
+#define FDS_PATH_POSIX_MAX 4096       // bytes, including '\0'
+#define FDS_PATH_WINDOWS_MAX 32767    // UTF-16 units, including '\0'
+
+  typedef enum
+  {
+    FDS_PATH_NATIVE = 0, // the platform the program was compiled for
+    FDS_PATH_POSIX,      // only '/' separates
+    FDS_PATH_WINDOWS     // '\' and '/' separate, output uses '\'
+  } FdsPathStyle;
+
+  typedef enum
+  {
+    FDS_PATH_RELATIVE = 0,   // a/b
+    FDS_PATH_ROOTED,         // /a/b      (Windows: \a\b on the current drive)
+    FDS_PATH_DRIVE_RELATIVE, // C:a
+    FDS_PATH_DRIVE_ABSOLUTE, // C:\a
+    FDS_PATH_UNC             // \\server\share\a
+  } FdsPathKind;
+
+  typedef enum
+  {
+    FDS_PATH_OK = 0,
+    FDS_PATH_ERR_EMPTY,
+    FDS_PATH_ERR_NOMEM,
+    FDS_PATH_ERR_BAD_UNC,       // \\server without a share, and similar
+    FDS_PATH_ERR_UNSUPPORTED,   // \\?\ and \\.\ prefixes
+    FDS_PATH_ERR_BAD_KIND,      // C:\ or UNC checked as a POSIX path
+    FDS_PATH_ERR_BAD_CHAR,
+    FDS_PATH_ERR_RESERVED_NAME, // CON, NUL, COM1 ...
+    FDS_PATH_ERR_TRAILING,      // Windows: name ends with '.' or ' '
+    FDS_PATH_ERR_TOO_LONG
+  } FdsPathError;
+
+  typedef struct
+  {
+    StringArray parts; // for UNC: parts[0] = server, parts[1] = share
+    FdsPathKind kind;
+    char drive;        // 'A'..'Z' for drive paths, otherwise 0
+  } FdsPath;
+
+  // `out` is overwritten: pass an empty or already freed FdsPath.
+  // On error `out` stays empty. Characters are checked by fds_path_validate.
+  FdsPathError fds_path_parse(FdsPath *out, const char *str, FdsPathStyle style);
+  void fds_path_free(FdsPath *p);
+
+  FdsPathError fds_path_validate(const FdsPath *p, FdsPathStyle style);
+  FdsPathError fds_path_check(const char *str, FdsPathStyle style); // parse + validate
+  const char *fds_path_error_str(FdsPathError err);
+
+  // Returns a new string (release via fds_free), or NULL if the path cannot be
+  // written in this style (e.g. C:\ as POSIX) or on allocation failure.
+  char *fds_path_format(const FdsPath *p, FdsPathStyle style);
+
+  bool fds_path_push(FdsPath *p, const char *name);       // one component
+  bool fds_path_join(FdsPath *dst, const FdsPath *tail);  // tail must be relative
+  bool fds_path_pop(FdsPath *p);                          // never removes the root
+  void fds_path_normalize(FdsPath *p);                    // lexical "." and ".."
+  bool fds_path_is_absolute(const FdsPath *p, FdsPathStyle style);
+  const char *fds_path_filename(const FdsPath *p);        // NULL if there is none
+  // Path fuctions End
+  // ================================================================================================================
+
+  //=======================================================
+  //                       Hash
+  //=======================================================
+  // Non-cryptographic hashes for hash tables, caches and checksums of
+  // in-memory data. Not for passwords or anything an attacker controls.
+  // Results are identical on every platform (little-endian reads).
+
+  typedef enum FdsHashAlgorithm
+  {
+    FDS_HASH_XXH3_64 = 0,
+    FDS_HASH_XXH64,
+    FDS_HASH_FNV1A_64,
+    FDS_HASH_WYHASH
+  } FdsHashAlgorithm;
+
+  typedef struct
+  {
+    FdsHashAlgorithm algorithm;
+    u64 seed;
+  } FdsHash;
+
+  // Initialize hasher with selected algorithm and seed.
+  // FNV-1a: seed 0 selects the standard FNV offset basis.
+  bool fds_hash_init(FdsHash *hash, FdsHashAlgorithm algorithm, u64 seed);
+
+  // Hash arbitrary memory block.
+  u64 fds_hash_data(const FdsHash *hash, const void *data, usize size);
+
+  // Hash StringView.
+  u64 fds_hash_sv(const FdsHash *hash, SV sv);
+
+  // Hash null-terminated C string. The terminating '\0' is not included.
+  u64 fds_hash_cstr(const FdsHash *hash, const char *str);
+
+  //=======================================================
+  //                       Random
+  //=======================================================
+  // Xorshift32. Small, fast, deterministic for a given seed. Not suitable for
+  // cryptography. The state must never be 0.
+
+  typedef struct
+  {
+    u32 state;
+  } FdsRng;
+
+  // "Sloppy" helpers are the same generator with float conveniences for
+  // gameplay code (jitter, bell curves, tolerant comparisons).
+  typedef FdsRng SloppyRNG;
+
+  FdsRng fds_rng_init(u32 seed); // seed must not be 0
+  u32 fds_rng_u32(FdsRng *rng);
+  f32 fds_rng_f32(FdsRng *rng); // [0.0f, 1.0f)
+  s32 fds_rng_rangei(FdsRng *rng, s32 min_val, s32 max_val); // both inclusive
+  f32 fds_rng_rangef(FdsRng *rng, f32 min_val, f32 max_val); // [min, max)
+  bool fds_rng_bool(FdsRng *rng);
+  bool fds_rng_chance(FdsRng *rng, f32 probability); // probability [0.0f, 1.0f]
+
+  SloppyRNG sloppy_rng_init(u32 seed); // seed 0 is replaced by a default
+  u32 sloppy_rng_next(SloppyRNG *rng);
+  f32 sloppy_rand01(SloppyRNG *rng);
+  f32 sloppy_rand_range(SloppyRNG *rng, f32 min, f32 max);
+  f32 sloppy_rand_bell(SloppyRNG *rng, f32 min, f32 max);
+  f32 sloppy_jitter(SloppyRNG *rng, f32 val, f32 amount);
+  bool sloppy_chance(SloppyRNG *rng, f32 probability);
+
+  f32 sloppy_snap(f32 val, f32 step);
+  s32 sloppy_sign(f32 val, f32 deadzone);
+  bool sloppy_between(f32 val, f32 min, f32 max, f32 margin);
+  bool sloppy_eq_rel(f32 a, f32 b, f32 rel_eps);
+  bool sloppy_eq(f32 a, f32 b, f32 max_diff);
+
+  //=======================================================
+  //                 Environment variables
+  //=======================================================
+  // All returned strings are allocated with the FDS allocator and must be
+  // released with fds_free(). Strings are UTF-8 on every platform.
+  // Like getenv/setenv themselves these are not thread-safe against each other.
+
+  char *fds_env_get(const char *name); // NULL if not set
+  bool fds_env_set(const char *name, const char *value);
+  bool fds_env_unset(const char *name);
+
+  // Expands $VAR, ${VAR} and %VAR% on every platform.
+  // Unknown variables remain unchanged.
+  char *fds_env_expand(const char *str);
+
+  // .env loader: KEY=value, `export KEY=value`, '#' comments, 'single' and
+  // "double" quotes (with \n \r \t \\ \" \$ escapes in double quotes).
+  // The file is parsed completely first: on a syntax error nothing is applied.
+  // Default: existing process variables are not overwritten.
+  bool fds_env_load(const char *filepath);
+  bool fds_env_load_ex(const char *filepath, bool overwrite_existing);
+
+  // Standard user directories (no trailing separator, NULL on failure).
+  //   Windows: %USERPROFILE%, %APPDATA%, %LOCALAPPDATA%, GetTempPath
+  //   macOS:   ~, ~/Library/Application Support, ~/Library/Caches, $TMPDIR
+  //   Linux:   ~, $XDG_CONFIG_HOME or ~/.config, $XDG_CACHE_HOME or ~/.cache, $TMPDIR
+  char *fds_get_user_home(void);
+  char *fds_get_user_config_dir(void);
+  char *fds_get_user_cache_dir(void);
+  char *fds_get_temp_dir(void);
+
+  //=======================================================
+  //          FdsPath <-> files, folders, environment
+  //=======================================================
+  // Thin wrappers: the path is formatted for the current platform and handed to
+  // the plain `const char *` function. They return what that function returns
+  // (0 = success / "exists"), or 1 / false / 0 if the path cannot be formatted.
+
+  // String helpers for code that does not need an FdsPath object.
+  // fds_path_clean: collapses repeated and trailing separators ("a//b/" -> "a/b").
+  // fds_path_join_str: tail must be relative. Both return NULL on failure and
+  // must be released with fds_free().
+  char *fds_path_clean(const char *str, FdsPathStyle style);
+  char *fds_path_join_str(const char *base, const char *tail);
+
+  s32 fds_path_cwd(FdsPath *out); // 0 on success
+  // Prepends the current directory to a relative path. Does not normalize.
+  bool fds_path_make_absolute(FdsPath *p);
+
+  bool fds_path_user_home(FdsPath *out);
+  bool fds_path_user_config_dir(FdsPath *out);
+  bool fds_path_user_cache_dir(FdsPath *out);
+  bool fds_path_temp_dir(FdsPath *out);
+
+  s32 fds_path_file_exists(const FdsPath *p);
+  s32 fds_path_dir_exists(const FdsPath *p);
+  s32 fds_path_dir_create(const FdsPath *p);
+  s32 fds_path_dir_create_all(const FdsPath *p);
+  s32 fds_path_dir_create_parents(const FdsPath *p);
+  s32 fds_path_file_delete(const FdsPath *p);
+  s32 fds_path_dir_delete_force(const FdsPath *p);
+  s32 fds_path_rename(const FdsPath *from, const FdsPath *to);
+  time_t fds_path_mtime(const FdsPath *p);
+  usize fds_path_file_size(const FdsPath *p);
+  bool fds_path_read_bytes(const FdsPath *p, void **out_buf, usize *out_size);
+
   // Procs fuctions End
   // ================================================================================================================
 
@@ -1521,6 +1726,7 @@ typedef struct
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -4030,7 +4236,19 @@ typedef struct
     sa->data[sa->size++] = copy;
     return true;
   }
-
+  bool sa_push_sv(StringArray *sa, SV sv)
+    {
+        if (sa->size == sa->capacity && !sa_grow(sa))
+            return false;
+        char *copy = (char *)FDS_MALLOC(sv.count + 1);
+        if (!copy)
+            return false;
+        if (sv.count)
+            memcpy(copy, sv.data, sv.count);
+        copy[sv.count] = '\0';
+        sa->data[sa->size++] = copy;
+        return true;
+    }
   char *sa_pop(StringArray *sa)
   {
     if (sa->size == 0)
@@ -4089,7 +4307,7 @@ typedef struct
   void sa_clear(StringArray *sa)
   {
     for (usize i = 0; i < sa->size; i++)
-      FDS_FREE(sa->data[i]);
+      fds_free(sa->data[i]);
     sa->size = 0;
   }
 
@@ -8155,6 +8373,1882 @@ typedef struct
   }
 
   // Threads functions End
+  // ================================================================================================================
+
+  // Path functions Start
+  // ================================================================================================================
+
+  static FdsPathStyle fds_path_resolve_style(FdsPathStyle style)
+  {
+    if (style != FDS_PATH_NATIVE)
+      return style;
+#ifdef _WIN32
+    return FDS_PATH_WINDOWS;
+#else
+    return FDS_PATH_POSIX;
+#endif
+  }
+
+  static bool fds_path_sep_for(char c, FdsPathStyle style)
+  {
+    return style == FDS_PATH_WINDOWS ? fds_is_path_sep(c) : c == '/';
+  }
+
+  // sa_push needs a '\0' terminated string, this one copies `len` bytes.
+  static bool fds_path_push_n(StringArray *sa, const char *str, usize len)
+  {
+    if (sa->size == sa->capacity && !sa_grow(sa))
+      return false;
+    char *copy = (char *)FDS_MALLOC(len + 1);
+    if (!copy)
+      return false;
+    memcpy(copy, str, len);
+    copy[len] = '\0';
+    sa->data[sa->size++] = copy;
+    return true;
+  }
+
+  // Number of leading parts that belong to the root and must never be removed.
+  static usize fds_path_root_parts(const FdsPath *p)
+  {
+    return p->kind == FDS_PATH_UNC ? 2 : 0;
+  }
+
+  void fds_path_free(FdsPath *p)
+  {
+    if (!p)
+      return;
+    sa_free(&p->parts);
+    p->kind = FDS_PATH_RELATIVE;
+    p->drive = 0;
+  }
+
+  FdsPathError fds_path_parse(FdsPath *out, const char *str, FdsPathStyle style)
+  {
+    FDS_ASSERT(out != NULL, "FdsPath pointer is NULL");
+    memset(out, 0, sizeof(*out));
+    if (!str || !*str)
+      return FDS_PATH_ERR_EMPTY;
+
+    style = fds_path_resolve_style(style);
+    const char *s = str;
+
+    if (style == FDS_PATH_WINDOWS)
+    {
+      if (fds_is_path_sep(s[0]) && fds_is_path_sep(s[1]))
+      {
+        out->kind = FDS_PATH_UNC;
+        s += 2;
+        if ((s[0] == '?' || s[0] == '.') && (!s[1] || fds_is_path_sep(s[1])))
+        {
+          out->kind = FDS_PATH_RELATIVE;
+          return FDS_PATH_ERR_UNSUPPORTED;
+        }
+      }
+      else if (isalpha((unsigned char)s[0]) && s[1] == ':')
+      {
+        out->drive = (char)toupper((unsigned char)s[0]);
+        s += 2;
+        out->kind = fds_is_path_sep(*s) ? FDS_PATH_DRIVE_ABSOLUTE
+                                        : FDS_PATH_DRIVE_RELATIVE;
+      }
+      else if (fds_is_path_sep(s[0]))
+      {
+        out->kind = FDS_PATH_ROOTED;
+      }
+    }
+    else if (s[0] == '/')
+    {
+      out->kind = FDS_PATH_ROOTED;
+    }
+
+    // UNC: server and share must follow the prefix with no empty component.
+    if (out->kind == FDS_PATH_UNC)
+    {
+      for (s32 i = 0; i < 2; i++)
+      {
+        usize len = 0;
+        while (s[len] && !fds_is_path_sep(s[len]))
+          len++;
+        FdsPathError err = FDS_PATH_OK;
+        if (len == 0)
+          err = FDS_PATH_ERR_BAD_UNC;
+        else if (!fds_path_push_n(&out->parts, s, len))
+          err = FDS_PATH_ERR_NOMEM;
+        if (err != FDS_PATH_OK)
+        {
+          fds_path_free(out);
+          return err;
+        }
+        s += len;
+        if (i == 0 && *s)
+          s++;
+      }
+    }
+
+    while (*s)
+    {
+      if (fds_path_sep_for(*s, style))
+      {
+        s++;
+        continue;
+      }
+      usize len = 0;
+      while (s[len] && !fds_path_sep_for(s[len], style))
+        len++;
+      if (!fds_path_push_n(&out->parts, s, len))
+      {
+        fds_path_free(out);
+        return FDS_PATH_ERR_NOMEM;
+      }
+      s += len;
+    }
+    return FDS_PATH_OK;
+  }
+
+  // Length in UTF-16 code units of a UTF-8 string (what Windows limits count).
+  static usize fds_path_utf16_len(const char *s)
+  {
+    usize n = 0;
+    for (; *s; s++)
+    {
+      unsigned char c = (unsigned char)*s;
+      if ((c & 0xC0) != 0x80)
+        n += c >= 0xF0 ? 2 : 1;
+    }
+    return n;
+  }
+
+  static bool fds_path_is_reserved(const char *name)
+  {
+    // The extension does not help: "nul.txt" is still the NUL device.
+    usize len = strcspn(name, ".");
+    while (len > 0 && name[len - 1] == ' ')
+      len--;
+    if (len < 3 || len > 4)
+      return false;
+
+    char up[5] = {0};
+    for (usize i = 0; i < len; i++)
+      up[i] = (char)toupper((unsigned char)name[i]);
+
+    if (len == 3)
+      return !strcmp(up, "CON") || !strcmp(up, "PRN") || !strcmp(up, "AUX") ||
+             !strcmp(up, "NUL");
+    return (!strncmp(up, "COM", 3) || !strncmp(up, "LPT", 3)) && up[3] >= '1' &&
+           up[3] <= '9';
+  }
+
+  static FdsPathError fds_path_validate_name(const char *name,
+                                             FdsPathStyle style)
+  {
+    if (!*name)
+      return FDS_PATH_ERR_EMPTY;
+
+    if (style != FDS_PATH_WINDOWS)
+    {
+      if (strchr(name, '/'))
+        return FDS_PATH_ERR_BAD_CHAR;
+      return strlen(name) > FDS_PATH_NAME_MAX ? FDS_PATH_ERR_TOO_LONG
+                                              : FDS_PATH_OK;
+    }
+
+    for (const char *c = name; *c; c++)
+    {
+      if ((unsigned char)*c < 32 || strchr("<>:\"/\\|?*", *c))
+        return FDS_PATH_ERR_BAD_CHAR;
+    }
+    if (fds_path_utf16_len(name) > FDS_PATH_NAME_MAX)
+      return FDS_PATH_ERR_TOO_LONG;
+    if (!strcmp(name, ".") || !strcmp(name, ".."))
+      return FDS_PATH_OK;
+    if (fds_path_is_reserved(name))
+      return FDS_PATH_ERR_RESERVED_NAME;
+
+    char last = name[strlen(name) - 1];
+    if (last == '.' || last == ' ')
+      return FDS_PATH_ERR_TRAILING;
+    return FDS_PATH_OK;
+  }
+
+  FdsPathError fds_path_validate(const FdsPath *p, FdsPathStyle style)
+  {
+    if (!p)
+      return FDS_PATH_ERR_EMPTY;
+    style = fds_path_resolve_style(style);
+
+    if (style == FDS_PATH_POSIX && p->kind != FDS_PATH_RELATIVE &&
+        p->kind != FDS_PATH_ROOTED)
+      return FDS_PATH_ERR_BAD_KIND;
+    if (p->kind == FDS_PATH_UNC && p->parts.size < 2)
+      return FDS_PATH_ERR_BAD_UNC;
+
+    usize total = 4; // drive or UNC prefix and '\0'
+    for (usize i = 0; i < p->parts.size; i++)
+    {
+      const char *name = p->parts.data[i];
+      FdsPathError err = fds_path_validate_name(name, style);
+      if (err != FDS_PATH_OK)
+        return err;
+      total += 1 + (style == FDS_PATH_WINDOWS ? fds_path_utf16_len(name)
+                                              : strlen(name));
+    }
+
+    usize max = style == FDS_PATH_WINDOWS ? FDS_PATH_WINDOWS_MAX
+                                          : FDS_PATH_POSIX_MAX;
+    return total > max ? FDS_PATH_ERR_TOO_LONG : FDS_PATH_OK;
+  }
+
+  FdsPathError fds_path_check(const char *str, FdsPathStyle style)
+  {
+    FdsPath p;
+    FdsPathError err = fds_path_parse(&p, str, style);
+    if (err == FDS_PATH_OK)
+      err = fds_path_validate(&p, style);
+    fds_path_free(&p);
+    return err;
+  }
+
+  const char *fds_path_error_str(FdsPathError err)
+  {
+    switch (err)
+    {
+    case FDS_PATH_OK: return "ok";
+    case FDS_PATH_ERR_EMPTY: return "empty path";
+    case FDS_PATH_ERR_NOMEM: return "out of memory";
+    case FDS_PATH_ERR_BAD_UNC: return "malformed UNC path";
+    case FDS_PATH_ERR_UNSUPPORTED: return "unsupported path prefix";
+    case FDS_PATH_ERR_BAD_KIND: return "root is not valid on this platform";
+    case FDS_PATH_ERR_BAD_CHAR: return "invalid character";
+    case FDS_PATH_ERR_RESERVED_NAME: return "reserved name";
+    case FDS_PATH_ERR_TRAILING: return "name ends with a dot or a space";
+    case FDS_PATH_ERR_TOO_LONG: return "path or name is too long";
+    }
+    return "unknown error";
+  }
+
+  char *fds_path_format(const FdsPath *p, FdsPathStyle style)
+  {
+    if (!p)
+      return NULL;
+    style = fds_path_resolve_style(style);
+    bool win = style == FDS_PATH_WINDOWS;
+    char sep = win ? '\\' : '/';
+
+    if (!win && p->kind != FDS_PATH_RELATIVE && p->kind != FDS_PATH_ROOTED)
+      return NULL;
+    // A component must not turn into something else in the target style.
+    for (usize i = 0; i < p->parts.size; i++)
+    {
+      if (strpbrk(p->parts.data[i], win ? "\\/:" : "/"))
+        return NULL;
+    }
+
+    SB sb = sb_new();
+    if (p->kind == FDS_PATH_ROOTED)
+      sb_append_char(&sb, sep);
+    else if (p->kind == FDS_PATH_UNC)
+      sb_append(&sb, "\\\\");
+    else if (p->drive)
+    {
+      sb_append_char(&sb, p->drive);
+      sb_append_char(&sb, ':');
+      if (p->kind == FDS_PATH_DRIVE_ABSOLUTE)
+        sb_append_char(&sb, sep);
+    }
+
+    for (usize i = 0; i < p->parts.size; i++)
+    {
+      if (i > 0)
+        sb_append_char(&sb, sep);
+      sb_append(&sb, p->parts.data[i]);
+    }
+
+    if (sb.count == 0)
+      sb_append_char(&sb, '.');
+    return sb_to_cstr(&sb);
+  }
+
+  bool fds_path_push(FdsPath *p, const char *name)
+  {
+    // Both separators are rejected so that the result stays portable.
+    if (!p || !name || !*name || strpbrk(name, "/\\"))
+      return false;
+    return sa_push(&p->parts, name);
+  }
+
+  bool fds_path_join(FdsPath *dst, const FdsPath *tail)
+  {
+    if (!dst || !tail || tail->kind != FDS_PATH_RELATIVE)
+      return false;
+    usize old_size = dst->parts.size;
+    usize count = tail->parts.size; // taken once: dst may be the same as tail
+    for (usize i = 0; i < count; i++)
+    {
+      if (!sa_push(&dst->parts, tail->parts.data[i]))
+      {
+        while (dst->parts.size > old_size)
+          sa_remove(&dst->parts, dst->parts.size - 1);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool fds_path_pop(FdsPath *p)
+  {
+    if (!p || p->parts.size <= fds_path_root_parts(p))
+      return false;
+    return sa_remove(&p->parts, p->parts.size - 1);
+  }
+
+  void fds_path_normalize(FdsPath *p)
+  {
+    if (!p)
+      return;
+    usize base = fds_path_root_parts(p);
+    // Above these roots there is nothing, so a leading ".." is dropped.
+    bool has_root = p->kind == FDS_PATH_ROOTED || p->kind == FDS_PATH_UNC ||
+                    p->kind == FDS_PATH_DRIVE_ABSOLUTE;
+
+    usize i = base;
+    while (i < p->parts.size)
+    {
+      const char *name = p->parts.data[i];
+      if (!strcmp(name, "."))
+      {
+        sa_remove(&p->parts, i);
+      }
+      else if (!strcmp(name, ".."))
+      {
+        if (i > base && strcmp(p->parts.data[i - 1], "..") != 0)
+        {
+          sa_remove(&p->parts, i);
+          sa_remove(&p->parts, i - 1);
+          i--;
+        }
+        else if (i == base && has_root)
+          sa_remove(&p->parts, i);
+        else
+          i++;
+      }
+      else
+        i++;
+    }
+  }
+
+  bool fds_path_is_absolute(const FdsPath *p, FdsPathStyle style)
+  {
+    if (!p)
+      return false;
+    if (fds_path_resolve_style(style) == FDS_PATH_POSIX)
+      return p->kind == FDS_PATH_ROOTED;
+    return p->kind == FDS_PATH_DRIVE_ABSOLUTE || p->kind == FDS_PATH_UNC;
+  }
+
+  const char *fds_path_filename(const FdsPath *p)
+  {
+    if (!p || p->parts.size <= fds_path_root_parts(p))
+      return NULL;
+    return p->parts.data[p->parts.size - 1];
+  }
+
+  // Path functions End
+  // ================================================================================================================
+
+  // Hash functions Start
+  // ================================================================================================================
+
+  static u32 fds_hash_read32le(const void *ptr)
+  {
+    const u8 *p = (const u8 *)ptr;
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+  }
+
+  static u64 fds_hash_read64le(const void *ptr)
+  {
+    const u8 *p = (const u8 *)ptr;
+    return (u64)p[0] | ((u64)p[1] << 8) | ((u64)p[2] << 16) |
+           ((u64)p[3] << 24) | ((u64)p[4] << 32) | ((u64)p[5] << 40) |
+           ((u64)p[6] << 48) | ((u64)p[7] << 56);
+  }
+
+  static inline u64 fds_hash_rotl64(u64 x, unsigned r)
+  {
+    return (x << r) | (x >> (64 - r));
+  }
+
+  static inline u32 fds_hash_bswap32(u32 x)
+  {
+    return (x >> 24) | ((x >> 8) & 0x0000FF00U) | ((x << 8) & 0x00FF0000U) |
+           (x << 24);
+  }
+
+  static inline u64 fds_hash_bswap64(u64 x)
+  {
+    return ((u64)fds_hash_bswap32((u32)x) << 32) |
+           fds_hash_bswap32((u32)(x >> 32));
+  }
+
+  // Returns the lower and upper halves of a 64x64 multiplication.
+  static void fds_hash_mul128(u64 a, u64 b, u64 *lo, u64 *hi)
+  {
+#if defined(__SIZEOF_INT128__) && !defined(FDS_HASH_NO_INT128)
+    __uint128_t product = (__uint128_t)a * (__uint128_t)b;
+    *lo = (u64)product;
+    *hi = (u64)(product >> 64);
+#else
+    u64 a0 = (u32)a;
+    u64 a1 = a >> 32;
+    u64 b0 = (u32)b;
+    u64 b1 = b >> 32;
+
+    u64 t = a0 * b0;
+    u64 w0 = (u32)t;
+    u64 carry = t >> 32;
+
+    t = a1 * b0 + carry;
+
+    u64 w1 = (u32)t;
+    u64 w2 = t >> 32;
+
+    t = a0 * b1 + w1;
+
+    *hi = a1 * b1 + w2 + (t >> 32);
+    *lo = (t << 32) + w0;
+#endif
+  }
+
+  // 64x64 -> 128 multiplication folded to 64 bits (XXH3 "mul128_fold64",
+  // wyhash "mix").
+  static u64 fds_hash_mulfold(u64 a, u64 b)
+  {
+    u64 lo, hi;
+    fds_hash_mul128(a, b, &lo, &hi);
+    return lo ^ hi;
+  }
+
+  // ---- XXH64 ----
+
+#define FDS_XXH_PRIME64_1 11400714785074694791ULL
+#define FDS_XXH_PRIME64_2 14029467366897019727ULL
+#define FDS_XXH_PRIME64_3 1609587929392839161ULL
+#define FDS_XXH_PRIME64_4 9650029242287828579ULL
+#define FDS_XXH_PRIME64_5 2870177450012600261ULL
+
+  static u64 fds_xxh64_round(u64 acc, u64 input)
+  {
+    acc += input * FDS_XXH_PRIME64_2;
+    acc = fds_hash_rotl64(acc, 31);
+    return acc * FDS_XXH_PRIME64_1;
+  }
+
+  static u64 fds_xxh64_merge(u64 acc, u64 value)
+  {
+    acc ^= fds_xxh64_round(0, value);
+    return acc * FDS_XXH_PRIME64_1 + FDS_XXH_PRIME64_4;
+  }
+
+  static u64 fds_xxh64_avalanche(u64 hash)
+  {
+    hash ^= hash >> 33;
+    hash *= FDS_XXH_PRIME64_2;
+    hash ^= hash >> 29;
+    hash *= FDS_XXH_PRIME64_3;
+    hash ^= hash >> 32;
+    return hash;
+  }
+
+  static u64 fds_hash_xxh64(const void *input, usize len, u64 seed)
+  {
+    const u8 *p = len ? (const u8 *)input : (const u8 *)"";
+    const u8 *end = p + len;
+    u64 hash;
+
+    if (len >= 32)
+    {
+      const u8 *limit = end - 32;
+
+      u64 v1 = seed + FDS_XXH_PRIME64_1 + FDS_XXH_PRIME64_2;
+      u64 v2 = seed + FDS_XXH_PRIME64_2;
+      u64 v3 = seed;
+      u64 v4 = seed - FDS_XXH_PRIME64_1;
+
+      do
+      {
+        v1 = fds_xxh64_round(v1, fds_hash_read64le(p));
+        p += 8;
+        v2 = fds_xxh64_round(v2, fds_hash_read64le(p));
+        p += 8;
+        v3 = fds_xxh64_round(v3, fds_hash_read64le(p));
+        p += 8;
+        v4 = fds_xxh64_round(v4, fds_hash_read64le(p));
+        p += 8;
+      } while (p <= limit);
+
+      hash = fds_hash_rotl64(v1, 1) + fds_hash_rotl64(v2, 7) +
+             fds_hash_rotl64(v3, 12) + fds_hash_rotl64(v4, 18);
+
+      hash = fds_xxh64_merge(hash, v1);
+      hash = fds_xxh64_merge(hash, v2);
+      hash = fds_xxh64_merge(hash, v3);
+      hash = fds_xxh64_merge(hash, v4);
+    }
+    else
+    {
+      hash = seed + FDS_XXH_PRIME64_5;
+    }
+
+    hash += (u64)len;
+
+    while ((usize)(end - p) >= 8)
+    {
+      u64 k = fds_xxh64_round(0, fds_hash_read64le(p));
+      hash ^= k;
+      hash = fds_hash_rotl64(hash, 27) * FDS_XXH_PRIME64_1 + FDS_XXH_PRIME64_4;
+      p += 8;
+    }
+
+    if ((usize)(end - p) >= 4)
+    {
+      hash ^= (u64)fds_hash_read32le(p) * FDS_XXH_PRIME64_1;
+      hash = fds_hash_rotl64(hash, 23) * FDS_XXH_PRIME64_2 + FDS_XXH_PRIME64_3;
+      p += 4;
+    }
+
+    while (p < end)
+    {
+      hash ^= (u64)*p * FDS_XXH_PRIME64_5;
+      hash = fds_hash_rotl64(hash, 11) * FDS_XXH_PRIME64_1;
+      p++;
+    }
+
+    return fds_xxh64_avalanche(hash);
+  }
+
+  // ---- XXH3 64 ----
+
+#define FDS_XXH3_MX1 0x165667919E3779F9ULL
+#define FDS_XXH3_MX2 0x9FB21C651E98DF25ULL
+
+  /*
+   * XXH3 reference constants.
+   *
+   * Based on xxHash v0.8.4.
+   * Copyright (C) 2012-2023 Yann Collet.
+   *
+   * BSD 2-Clause License:
+   *
+   * Redistribution and use in source and binary forms, with or without
+   * modification, are permitted provided that the following conditions
+   * are met:
+   *
+   * 1. Redistributions of source code must retain the above copyright
+   * notice, this list of conditions and the following disclaimer.
+   *
+   * 2. Redistributions in binary form must reproduce the above copyright
+   * notice, this list of conditions and the following disclaimer in the
+   * documentation and/or other materials provided with the distribution.
+   *
+   * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+   * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+   * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+   * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+   * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+   * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+   * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+   * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+   * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+   */
+
+  static const u8 fds_xxh3_secret[192] = {
+      0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c,
+      0xf7, 0x21, 0xad, 0x1c, 0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb,
+      0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f, 0xcb, 0x79, 0xe6, 0x4e,
+      0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+      0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6,
+      0x81, 0x3a, 0x26, 0x4c, 0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb,
+      0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3, 0x71, 0x64, 0x48, 0x97,
+      0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+      0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7,
+      0xc7, 0x0b, 0x4f, 0x1d, 0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31,
+      0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64, 0xea, 0xc5, 0xac, 0x83,
+      0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+      0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26,
+      0x29, 0xd4, 0x68, 0x9e, 0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc,
+      0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce, 0x45, 0xcb, 0x3a, 0x8f,
+      0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e};
+
+  static u64 fds_xxh3_avalanche(u64 hash)
+  {
+    hash ^= hash >> 37;
+    hash *= FDS_XXH3_MX1;
+    hash ^= hash >> 32;
+    return hash;
+  }
+
+  static u64 fds_xxh3_rrmxmx(u64 hash, u64 len)
+  {
+    hash ^= fds_hash_rotl64(hash, 49) ^ fds_hash_rotl64(hash, 24);
+    hash *= FDS_XXH3_MX2;
+    hash ^= (hash >> 35) + len;
+    hash *= FDS_XXH3_MX2;
+    hash ^= hash >> 28;
+    return hash;
+  }
+
+  static u64 fds_xxh3_mix16(const u8 *input, const u8 *secret, u64 seed)
+  {
+    u64 lo = fds_hash_read64le(input) ^ (fds_hash_read64le(secret) + seed);
+    u64 hi =
+        fds_hash_read64le(input + 8) ^ (fds_hash_read64le(secret + 8) - seed);
+    return fds_hash_mulfold(lo, hi);
+  }
+
+  static u64 fds_xxh3_len0to16(const u8 *p, usize len, const u8 *secret,
+                               u64 seed)
+  {
+    if (len > 8)
+    {
+      u64 bit1 =
+          (fds_hash_read64le(secret + 24) ^ fds_hash_read64le(secret + 32)) +
+          seed;
+      u64 bit2 =
+          (fds_hash_read64le(secret + 40) ^ fds_hash_read64le(secret + 48)) -
+          seed;
+
+      u64 lo = fds_hash_read64le(p) ^ bit1;
+      u64 hi = fds_hash_read64le(p + len - 8) ^ bit2;
+
+      return fds_xxh3_avalanche((u64)len + fds_hash_bswap64(lo) + hi +
+                                fds_hash_mulfold(lo, hi));
+    }
+
+    if (len >= 4)
+    {
+      u64 keyed_seed = seed ^ ((u64)fds_hash_bswap32((u32)seed) << 32);
+
+      u32 in1 = fds_hash_read32le(p);
+      u32 in2 = fds_hash_read32le(p + len - 4);
+
+      u64 bit =
+          (fds_hash_read64le(secret + 8) ^ fds_hash_read64le(secret + 16)) -
+          keyed_seed;
+
+      u64 input64 = ((u64)in1 << 32) | in2;
+
+      return fds_xxh3_rrmxmx(input64 ^ bit, len);
+    }
+
+    if (len > 0)
+    {
+      u32 combined = ((u32)p[0] << 16) | ((u32)p[len >> 1] << 24) |
+                     ((u32)p[len - 1]) | ((u32)len << 8);
+
+      u64 bit =
+          (u64)(fds_hash_read32le(secret) ^ fds_hash_read32le(secret + 4)) +
+          seed;
+
+      return fds_xxh64_avalanche((u64)combined ^ bit);
+    }
+
+    return fds_xxh64_avalanche(
+        seed ^ (fds_hash_read64le(secret + 56) ^ fds_hash_read64le(secret + 64)));
+  }
+
+  static u64 fds_xxh3_len17to128(const u8 *p, usize len, const u8 *secret,
+                                 u64 seed)
+  {
+    u64 acc = (u64)len * FDS_XXH_PRIME64_1;
+
+    if (len > 32)
+    {
+      if (len > 64)
+      {
+        if (len > 96)
+        {
+          acc += fds_xxh3_mix16(p + 48, secret + 96, seed);
+          acc += fds_xxh3_mix16(p + len - 64, secret + 112, seed);
+        }
+
+        acc += fds_xxh3_mix16(p + 32, secret + 64, seed);
+        acc += fds_xxh3_mix16(p + len - 48, secret + 80, seed);
+      }
+
+      acc += fds_xxh3_mix16(p + 16, secret + 32, seed);
+      acc += fds_xxh3_mix16(p + len - 32, secret + 48, seed);
+    }
+
+    acc += fds_xxh3_mix16(p, secret, seed);
+    acc += fds_xxh3_mix16(p + len - 16, secret + 16, seed);
+
+    return fds_xxh3_avalanche(acc);
+  }
+
+  static u64 fds_xxh3_len129to240(const u8 *p, usize len, const u8 *secret,
+                                  u64 seed)
+  {
+    u64 acc = (u64)len * FDS_XXH_PRIME64_1;
+    unsigned rounds = (unsigned)(len / 16);
+
+    for (unsigned i = 0; i < 8; i++)
+      acc += fds_xxh3_mix16(p + 16 * i, secret + 16 * i, seed);
+
+    u64 acc_end = fds_xxh3_mix16(p + len - 16, secret + 119, seed);
+
+    acc = fds_xxh3_avalanche(acc);
+
+    for (unsigned i = 8; i < rounds; i++)
+      acc_end += fds_xxh3_mix16(p + 16 * i, secret + 16 * (i - 8) + 3, seed);
+
+    return fds_xxh3_avalanche(acc + acc_end);
+  }
+
+  static void fds_xxh3_accum_stripe(u64 acc[8], const u8 *p, const u8 *secret)
+  {
+    for (unsigned i = 0; i < 8; i++)
+    {
+      u64 value = fds_hash_read64le(p + 8 * i);
+      u64 keyed = value ^ fds_hash_read64le(secret + 8 * i);
+
+      acc[i ^ 1] += value;
+      acc[i] += (u64)(u32)keyed * (u64)(u32)(keyed >> 32);
+    }
+  }
+
+  static void fds_xxh3_scramble(u64 acc[8], const u8 *secret)
+  {
+    for (unsigned i = 0; i < 8; i++)
+    {
+      u64 value = acc[i];
+
+      value ^= value >> 47;
+      value ^= fds_hash_read64le(secret + 8 * i);
+      value *= 0x9E3779B1U;
+
+      acc[i] = value;
+    }
+  }
+
+  static u64 fds_xxh3_long(const u8 *p, usize len, const u8 *secret)
+  {
+    u64 acc[8] = {0xC2B2AE3DU,          FDS_XXH_PRIME64_1, FDS_XXH_PRIME64_2,
+                  FDS_XXH_PRIME64_3,    FDS_XXH_PRIME64_4, 0x85EBCA77U,
+                  FDS_XXH_PRIME64_5,    0x9E3779B1U};
+
+    const usize block_len = 1024;
+    const usize stripe_len = 64;
+    const usize secret_rate = 8;
+
+    usize blocks = (len - 1) / block_len;
+
+    for (usize b = 0; b < blocks; b++)
+    {
+      const u8 *block = p + b * block_len;
+
+      for (usize s = 0; s < 16; s++)
+        fds_xxh3_accum_stripe(acc, block + s * stripe_len,
+                              secret + s * secret_rate);
+
+      fds_xxh3_scramble(acc, secret + 128);
+    }
+
+    usize remaining = len - blocks * block_len;
+    usize stripes = (remaining - 1) / stripe_len;
+    const u8 *last_block = p + blocks * block_len;
+
+    for (usize s = 0; s < stripes; s++)
+      fds_xxh3_accum_stripe(acc, last_block + s * stripe_len,
+                            secret + s * secret_rate);
+
+    fds_xxh3_accum_stripe(acc, p + len - 64, secret + 121);
+
+    u64 result = (u64)len * FDS_XXH_PRIME64_1;
+
+    for (unsigned i = 0; i < 4; i++)
+    {
+      result += fds_hash_mulfold(
+          acc[2 * i] ^ fds_hash_read64le(secret + 11 + 16 * i),
+          acc[2 * i + 1] ^ fds_hash_read64le(secret + 19 + 16 * i));
+    }
+
+    return fds_xxh3_avalanche(result);
+  }
+
+  static u64 fds_hash_xxh3(const void *input, usize len, u64 seed)
+  {
+    const u8 *p = (const u8 *)input;
+
+    if (len <= 16)
+      return fds_xxh3_len0to16(p, len, fds_xxh3_secret, seed);
+
+    if (len <= 128)
+      return fds_xxh3_len17to128(p, len, fds_xxh3_secret, seed);
+
+    if (len <= 240)
+      return fds_xxh3_len129to240(p, len, fds_xxh3_secret, seed);
+
+    if (seed == 0)
+      return fds_xxh3_long(p, len, fds_xxh3_secret);
+
+    // For long inputs XXH3 derives a custom secret from the seed.
+    u8 custom_secret[192];
+
+    for (unsigned i = 0; i < 192; i += 16)
+    {
+      u64 a = fds_hash_read64le(fds_xxh3_secret + i) + seed;
+      u64 b = fds_hash_read64le(fds_xxh3_secret + i + 8) - seed;
+
+      for (unsigned j = 0; j < 8; j++)
+      {
+        custom_secret[i + j] = (u8)(a >> (8 * j));
+        custom_secret[i + 8 + j] = (u8)(b >> (8 * j));
+      }
+    }
+
+    return fds_xxh3_long(p, len, custom_secret);
+  }
+
+  // ---- FNV-1a 64 ----
+
+  static u64 fds_hash_fnv1a64(const void *data, usize len, u64 seed)
+  {
+    const u8 *p = (const u8 *)data;
+
+    // Seed zero selects the standard FNV-1a offset basis.
+    u64 hash = seed ? seed : 14695981039346656037ULL;
+
+    for (usize i = 0; i < len; i++)
+    {
+      hash ^= p[i];
+      hash *= 1099511628211ULL;
+    }
+
+    return hash;
+  }
+
+  // ---- wyhash v4.3 (public domain, The Unlicense) ----
+
+  static u64 fds_hash_wyhash(const void *key, usize len, u64 seed)
+  {
+    static const u64 secret[4] = {0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL,
+                                  0x4b33a62ed433d4a3ULL, 0x4d5a2da51de1aa47ULL};
+
+    const u8 *p = (const u8 *)key;
+    u64 a, b;
+
+    seed ^= fds_hash_mulfold(seed ^ secret[0], secret[1]);
+
+    if (len <= 16)
+    {
+      if (len >= 4)
+      {
+        a = ((u64)fds_hash_read32le(p) << 32) |
+            fds_hash_read32le(p + ((len >> 3) << 2));
+        b = ((u64)fds_hash_read32le(p + len - 4) << 32) |
+            fds_hash_read32le(p + len - 4 - ((len >> 3) << 2));
+      }
+      else if (len > 0)
+      {
+        a = ((u64)p[0] << 16) | ((u64)p[len >> 1] << 8) | p[len - 1];
+        b = 0;
+      }
+      else
+      {
+        a = 0;
+        b = 0;
+      }
+    }
+    else
+    {
+      usize i = len;
+
+      if (i >= 48)
+      {
+        u64 see1 = seed;
+        u64 see2 = seed;
+
+        do
+        {
+          seed = fds_hash_mulfold(fds_hash_read64le(p) ^ secret[1],
+                                  fds_hash_read64le(p + 8) ^ seed);
+          see1 = fds_hash_mulfold(fds_hash_read64le(p + 16) ^ secret[2],
+                                  fds_hash_read64le(p + 24) ^ see1);
+          see2 = fds_hash_mulfold(fds_hash_read64le(p + 32) ^ secret[3],
+                                  fds_hash_read64le(p + 40) ^ see2);
+          p += 48;
+          i -= 48;
+        } while (i >= 48);
+
+        seed ^= see1 ^ see2;
+      }
+
+      while (i > 16)
+      {
+        seed = fds_hash_mulfold(fds_hash_read64le(p) ^ secret[1],
+                                fds_hash_read64le(p + 8) ^ seed);
+        p += 16;
+        i -= 16;
+      }
+
+      a = fds_hash_read64le(p + i - 16);
+      b = fds_hash_read64le(p + i - 8);
+    }
+
+    a ^= secret[1];
+    b ^= seed;
+
+    u64 lo, hi;
+    fds_hash_mul128(a, b, &lo, &hi);
+
+    return fds_hash_mulfold(lo ^ secret[0] ^ (u64)len, hi ^ secret[1]);
+  }
+
+  // ---- Public API ----
+
+  bool fds_hash_init(FdsHash *hash, FdsHashAlgorithm algorithm, u64 seed)
+  {
+    if (!hash)
+      return false;
+
+    switch (algorithm)
+    {
+    case FDS_HASH_XXH3_64:
+    case FDS_HASH_XXH64:
+    case FDS_HASH_FNV1A_64:
+    case FDS_HASH_WYHASH:
+      hash->algorithm = algorithm;
+      hash->seed = seed;
+      return true;
+    }
+    return false;
+  }
+
+  u64 fds_hash_data(const FdsHash *hash, const void *data, usize size)
+  {
+    if (!hash || (!data && size != 0))
+      return 0;
+
+    switch (hash->algorithm)
+    {
+    case FDS_HASH_XXH3_64:
+      return fds_hash_xxh3(data, size, hash->seed);
+    case FDS_HASH_XXH64:
+      return fds_hash_xxh64(data, size, hash->seed);
+    case FDS_HASH_FNV1A_64:
+      return fds_hash_fnv1a64(data, size, hash->seed);
+    case FDS_HASH_WYHASH:
+      return fds_hash_wyhash(data, size, hash->seed);
+    }
+    return 0;
+  }
+
+  u64 fds_hash_sv(const FdsHash *hash, SV sv)
+  {
+    return fds_hash_data(hash, sv.data, sv.count);
+  }
+
+  u64 fds_hash_cstr(const FdsHash *hash, const char *str)
+  {
+    return str ? fds_hash_data(hash, str, strlen(str)) : 0;
+  }
+
+  // Hash functions End
+  // ================================================================================================================
+
+  // Random functions Start
+  // ================================================================================================================
+
+  // Small float helpers so that this module does not need <math.h> / -lm.
+  static inline f32 fds_absf(f32 x) { return x < 0.0f ? -x : x; }
+  static inline f32 fds_maxf(f32 a, f32 b) { return a > b ? a : b; }
+
+  // Round half away from zero (like roundf).
+  static inline f32 fds_roundf(f32 x)
+  {
+    if (fds_absf(x) >= 8388608.0f) // 2^23: every float here is already integral
+      return x;
+    f32 whole = (f32)(s32)x;
+    f32 frac = x - whole;
+    if (frac >= 0.5f)
+      return whole + 1.0f;
+    if (frac <= -0.5f)
+      return whole - 1.0f;
+    return whole;
+  }
+
+  FdsRng fds_rng_init(u32 seed)
+  {
+    FDS_ASSERT(seed != 0, "RNG seed cannot be 0");
+    FdsRng rng;
+    rng.state = seed;
+    return rng;
+  }
+
+  u32 fds_rng_u32(FdsRng *rng)
+  {
+    FDS_ASSERT(rng != NULL, "RNG pointer is NULL");
+    FDS_ASSERT(rng->state != 0, "RNG state cannot be 0");
+    u32 x = rng->state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng->state = x;
+    return x;
+  }
+
+  f32 fds_rng_f32(FdsRng *rng)
+  {
+    // 24 random bits: exactly representable in a float, result is in [0, 1).
+    return (f32)(fds_rng_u32(rng) & 0xFFFFFF) / 16777216.0f;
+  }
+
+  s32 fds_rng_rangei(FdsRng *rng, s32 min_val, s32 max_val)
+  {
+    FDS_ASSERT(min_val <= max_val, "min_val must be <= max_val");
+    if (min_val == max_val)
+      return min_val;
+
+    // Unsigned arithmetic: max - min + 1 can exceed INT32_MAX.
+    u32 span = (u32)max_val - (u32)min_val + 1u;
+    u32 r = fds_rng_u32(rng);
+    if (span != 0) // 0 means the full 32-bit range
+      r %= span;
+    return (s32)((u32)min_val + r);
+  }
+
+  f32 fds_rng_rangef(FdsRng *rng, f32 min_val, f32 max_val)
+  {
+    FDS_ASSERT(min_val <= max_val, "min_val must be <= max_val");
+    return min_val + fds_rng_f32(rng) * (max_val - min_val);
+  }
+
+  bool fds_rng_bool(FdsRng *rng) { return (fds_rng_u32(rng) & 1) != 0; }
+
+  bool fds_rng_chance(FdsRng *rng, f32 probability)
+  {
+    // "<": probability 0 never succeeds, probability 1 always does.
+    return fds_rng_f32(rng) < probability;
+  }
+
+  // ---- Sloppy helpers ----
+
+  SloppyRNG sloppy_rng_init(u32 seed)
+  {
+    SloppyRNG rng;
+    rng.state = seed ? seed : 0xACE1u;
+    return rng;
+  }
+
+  u32 sloppy_rng_next(SloppyRNG *rng) { return fds_rng_u32(rng); }
+
+  f32 sloppy_rand01(SloppyRNG *rng) { return fds_rng_f32(rng); }
+
+  f32 sloppy_rand_range(SloppyRNG *rng, f32 min, f32 max)
+  {
+    // No min <= max assert here: sloppy_jitter relies on being forgiving.
+    return min + sloppy_rand01(rng) * (max - min);
+  }
+
+  bool sloppy_chance(SloppyRNG *rng, f32 probability)
+  {
+    return fds_rng_chance(rng, probability);
+  }
+
+  f32 sloppy_jitter(SloppyRNG *rng, f32 val, f32 amount)
+  {
+    return val + sloppy_rand_range(rng, -amount, amount);
+  }
+
+  // Average of three uniform samples: a cheap bell-shaped curve in [min, max).
+  f32 sloppy_rand_bell(SloppyRNG *rng, f32 min, f32 max)
+  {
+    f32 u1 = sloppy_rand_range(rng, min, max);
+    f32 u2 = sloppy_rand_range(rng, min, max);
+    f32 u3 = sloppy_rand_range(rng, min, max);
+    return (u1 + u2 + u3) / 3.0f;
+  }
+
+  bool sloppy_eq(f32 a, f32 b, f32 max_diff)
+  {
+    return fds_absf(a - b) <= max_diff;
+  }
+
+  bool sloppy_eq_rel(f32 a, f32 b, f32 rel_eps)
+  {
+    f32 largest = fds_maxf(fds_absf(a), fds_absf(b));
+    return fds_absf(a - b) <= largest * rel_eps;
+  }
+
+  bool sloppy_between(f32 val, f32 min, f32 max, f32 margin)
+  {
+    return val >= (min - margin) && val <= (max + margin);
+  }
+
+  s32 sloppy_sign(f32 val, f32 deadzone)
+  {
+    if (fds_absf(val) <= deadzone)
+      return 0;
+    return (val > 0.0f) ? 1 : -1;
+  }
+
+  f32 sloppy_snap(f32 val, f32 step)
+  {
+    if (step <= 0.0f)
+      return val;
+    return fds_roundf(val / step) * step;
+  }
+
+  // Random functions End
+  // ================================================================================================================
+
+  // Environment functions Start
+  // ================================================================================================================
+
+  static bool fds_env_is_name_start(char c)
+  {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+  }
+
+  static bool fds_env_is_name_char(char c)
+  {
+    return fds_env_is_name_start(c) || (c >= '0' && c <= '9');
+  }
+
+  static bool fds_env_valid_name_n(const char *name, usize len)
+  {
+    if (!name || len == 0 || !fds_env_is_name_start(name[0]))
+      return false;
+    for (usize i = 1; i < len; ++i)
+    {
+      if (!fds_env_is_name_char(name[i]))
+        return false;
+    }
+    return true;
+  }
+
+  // Hands the buffer of `sb` over to the caller (release with fds_free).
+  static char *fds_env_sb_detach(SB *sb)
+  {
+    char *result = sb_to_cstr(sb);
+    sb->items = NULL;
+    sb->count = 0;
+    sb->capacity = 0;
+    return result;
+  }
+
+  char *fds_env_get(const char *name)
+  {
+    if (!name || !name[0] || strchr(name, '='))
+      return NULL;
+
+#ifdef _WIN32
+    wchar_t *wname = fds_internal_utf8_to_utf16(name);
+    if (!wname)
+      return NULL;
+
+    SetLastError(ERROR_SUCCESS);
+    DWORD needed = GetEnvironmentVariableW(wname, NULL, 0);
+
+    if (needed == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+    {
+      FDS_FREE(wname);
+      return NULL;
+    }
+
+    // The value can change between the two calls, so retry a few times.
+    DWORD capacity = needed ? needed : 1;
+    wchar_t *wvalue = NULL;
+
+    for (s32 attempt = 0; attempt < 4; ++attempt)
+    {
+      wvalue = (wchar_t *)FDS_MALLOC((usize)capacity * sizeof(wchar_t));
+      if (!wvalue)
+        break;
+
+      wvalue[0] = L'\0';
+      SetLastError(ERROR_SUCCESS);
+      DWORD copied = GetEnvironmentVariableW(wname, wvalue, capacity);
+
+      if (copied == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+      {
+        FDS_FREE(wvalue);
+        wvalue = NULL;
+        break;
+      }
+      if (copied < capacity)
+        break; // success, a defined but empty variable has copied == 0
+
+      FDS_FREE(wvalue);
+      wvalue = NULL;
+      capacity = copied + 1;
+    }
+
+    FDS_FREE(wname);
+    if (!wvalue)
+      return NULL;
+
+    char *result = fds_internal_utf16_to_utf8(wvalue);
+    FDS_FREE(wvalue);
+    return result;
+#else
+    const char *value = getenv(name);
+    return value ? fds_strdup(value) : NULL;
+#endif
+  }
+
+  // Like fds_env_get, but an empty value counts as "not set".
+  static char *fds_env_get_nonempty(const char *name)
+  {
+    char *value = fds_env_get(name);
+    if (value && !value[0])
+    {
+      FDS_FREE(value);
+      return NULL;
+    }
+    return value;
+  }
+
+  bool fds_env_set(const char *name, const char *value)
+  {
+    if (!name || !name[0] || !value || strchr(name, '='))
+      return false;
+
+#ifdef _WIN32
+    wchar_t *wname = fds_internal_utf8_to_utf16(name);
+    wchar_t *wvalue = fds_internal_utf8_to_utf16(value);
+    BOOL ok = FALSE;
+
+    if (wname && wvalue)
+      ok = SetEnvironmentVariableW(wname, wvalue);
+
+    FDS_FREE(wname);
+    FDS_FREE(wvalue);
+    return ok != 0;
+#else
+    return setenv(name, value, 1) == 0;
+#endif
+  }
+
+  bool fds_env_unset(const char *name)
+  {
+    if (!name || !name[0] || strchr(name, '='))
+      return false;
+
+#ifdef _WIN32
+    wchar_t *wname = fds_internal_utf8_to_utf16(name);
+    BOOL ok = wname ? SetEnvironmentVariableW(wname, NULL) : FALSE;
+    FDS_FREE(wname);
+    return ok != 0;
+#else
+    return unsetenv(name) == 0;
+#endif
+  }
+
+  static void fds_env_append_variable(SB *out, SV name, SV literal)
+  {
+    char *key = sv_to_cstr(name);
+    char *value = fds_env_get(key);
+    FDS_FREE(key);
+
+    if (value)
+    {
+      sb_append(out, value);
+      FDS_FREE(value);
+    }
+    else
+    {
+      // Unknown variable: preserve the original expression.
+      sb_append_sv(out, literal);
+    }
+  }
+
+  char *fds_env_expand(const char *str)
+  {
+    if (!str)
+      return NULL;
+
+    SB out = sb_new();
+    SV in = sv_from_cstr(str);
+    usize i = 0;
+
+    while (i < in.count)
+    {
+      char c = in.data[i];
+
+      // %NAME%
+      if (c == '%')
+      {
+        SV rest = sv_from_parts(in.data + i + 1, in.count - i - 1);
+        usize close = sv_find_char(rest, '%');
+
+        if (close != SV_NPOS && fds_env_valid_name_n(rest.data, close))
+        {
+          fds_env_append_variable(&out, sv_from_parts(rest.data, close),
+                                  sv_from_parts(in.data + i, close + 2));
+          i += close + 2;
+          continue;
+        }
+      }
+
+      // $NAME or ${NAME}
+      if (c == '$' && i + 1 < in.count)
+      {
+        const char *name = in.data + i + 1;
+        usize avail = in.count - i - 1;
+
+        if (name[0] == '{')
+        {
+          SV rest = sv_from_parts(name + 1, avail - 1);
+          usize close = sv_find_char(rest, '}');
+
+          if (close != SV_NPOS && fds_env_valid_name_n(rest.data, close))
+          {
+            fds_env_append_variable(&out, sv_from_parts(rest.data, close),
+                                    sv_from_parts(in.data + i, close + 3));
+            i += close + 3;
+            continue;
+          }
+        }
+        else if (fds_env_is_name_start(name[0]))
+        {
+          usize len = 1;
+          while (len < avail && fds_env_is_name_char(name[len]))
+            ++len;
+
+          fds_env_append_variable(&out, sv_from_parts(name, len),
+                                  sv_from_parts(in.data + i, len + 1));
+          i += len + 1;
+          continue;
+        }
+      }
+
+      sb_append_char(&out, c);
+      ++i;
+    }
+
+    return fds_env_sb_detach(&out);
+  }
+
+  // Parses the part after '=' of a .env line. Returns false on a syntax error
+  // (unterminated quote, text after the closing quote).
+  static bool fds_env_parse_value(SV raw, char **out_value)
+  {
+    *out_value = NULL;
+    raw = sv_trim_ext(raw);
+
+    SB value = sb_new();
+
+    if (raw.count > 0 && (raw.data[0] == '\'' || raw.data[0] == '"'))
+    {
+      char quote = raw.data[0];
+      usize i = 1;
+      bool closed = false;
+
+      while (i < raw.count)
+      {
+        char c = raw.data[i++];
+
+        if (c == quote)
+        {
+          closed = true;
+          break;
+        }
+
+        if (quote == '"' && c == '\\' && i < raw.count)
+        {
+          char escaped = raw.data[i++];
+
+          switch (escaped)
+          {
+          case 'n': sb_append_char(&value, '\n'); break;
+          case 'r': sb_append_char(&value, '\r'); break;
+          case 't': sb_append_char(&value, '\t'); break;
+          case '\\':
+          case '"':
+          case '$': sb_append_char(&value, escaped); break;
+          default:
+            sb_append_char(&value, '\\');
+            sb_append_char(&value, escaped);
+            break;
+          }
+        }
+        else
+        {
+          sb_append_char(&value, c);
+        }
+      }
+
+      SV tail = sv_trim_ext(sv_from_parts(raw.data + i, raw.count - i));
+
+      if (!closed || (tail.count > 0 && tail.data[0] != '#'))
+      {
+        sb_free(&value);
+        return false;
+      }
+    }
+    else
+    {
+      usize end = raw.count;
+
+      // Inline comments require whitespace before '#'.
+      for (usize i = 1; i < raw.count; ++i)
+      {
+        if (raw.data[i] == '#' && isspace((unsigned char)raw.data[i - 1]))
+        {
+          end = i;
+          break;
+        }
+      }
+
+      sb_append_sv(&value, sv_trim_ext(sv_from_parts(raw.data, end)));
+    }
+
+    *out_value = fds_env_sb_detach(&value);
+    return true;
+  }
+
+  // keys[i] / vals[i] are one assignment. The last occurrence of a key wins.
+  static bool fds_env_store(StringArray *keys, StringArray *vals, SV key,
+                            const char *value)
+  {
+    char *name = sv_to_cstr(key);
+    usize idx = sa_find(keys, name);
+    bool ok;
+
+    if (idx != (usize)-1)
+      ok = sa_set(vals, idx, value);
+    else
+      ok = sa_push(keys, name) && sa_push(vals, value);
+
+    FDS_FREE(name);
+    return ok;
+  }
+
+  bool fds_env_load_ex(const char *filepath, bool overwrite_existing)
+  {
+    if (!filepath)
+      return false;
+
+    void *file_data = NULL;
+    usize file_size = 0;
+
+    if (!fds_file_read_bytes(filepath, &file_data, &file_size))
+      return false;
+
+    // .env is a text file, an embedded NUL is invalid.
+    if (file_size > 0 && memchr(file_data, '\0', file_size) != NULL)
+    {
+      FDS_FREE(file_data);
+      return false;
+    }
+
+    StringArray keys = zero;
+    StringArray vals = zero;
+    bool ok = true;
+
+    SV text = sv_from_parts((const char *)file_data, file_size);
+    sv_consume(&text, SV("\xEF\xBB\xBF")); // UTF-8 BOM
+
+    SV line;
+    while (ok && sv_next_line(&text, &line) == 0)
+    {
+      line = sv_trim_ext(line);
+
+      if (line.count == 0 || line.data[0] == '#')
+        continue;
+
+      // Optional "export " prefix.
+      if (line.count > 7 && sv_starts_with(line, SV("export")) &&
+          isspace((unsigned char)line.data[6]))
+      {
+        sv_remove_prefix(&line, 6);
+        line = sv_trim_left_ext(line);
+      }
+
+      usize equal = sv_find_char(line, '=');
+      if (equal == SV_NPOS)
+      {
+        ok = false;
+        break;
+      }
+
+      SV key = sv_trim_ext(sv_from_parts(line.data, equal));
+      if (!fds_env_valid_name_n(key.data, key.count))
+      {
+        ok = false;
+        break;
+      }
+
+      char *value = NULL;
+      SV raw = sv_from_parts(line.data + equal + 1, line.count - equal - 1);
+
+      if (!fds_env_parse_value(raw, &value))
+      {
+        ok = false;
+        break;
+      }
+
+      ok = fds_env_store(&keys, &vals, key, value);
+      FDS_FREE(value);
+    }
+
+    FDS_FREE(file_data);
+
+    // Apply only after the whole file parsed successfully.
+    for (usize i = 0; ok && i < keys.size; ++i)
+    {
+      if (!overwrite_existing)
+      {
+        char *existing = fds_env_get(keys.data[i]);
+        if (existing)
+        {
+          FDS_FREE(existing);
+          continue;
+        }
+      }
+      ok = fds_env_set(keys.data[i], vals.data[i]);
+    }
+
+    sa_free(&keys);
+    sa_free(&vals);
+    return ok;
+  }
+
+  bool fds_env_load(const char *filepath)
+  {
+    return fds_env_load_ex(filepath, false);
+  }
+
+  // Takes ownership of `path`: returns it without trailing separators (and with
+  // the separators of this platform), or unchanged if it cannot be parsed.
+  static char *fds_env_clean_path(char *path)
+  {
+    char *clean = fds_path_clean(path, FDS_PATH_NATIVE);
+    if (!clean)
+      return path;
+    FDS_FREE(path);
+    return clean;
+  }
+
+  static bool fds_env_path_is_absolute(const char *str)
+  {
+    FdsPath p;
+    if (fds_path_parse(&p, str, FDS_PATH_NATIVE) != FDS_PATH_OK)
+      return false;
+    bool absolute = fds_path_is_absolute(&p, FDS_PATH_NATIVE);
+    fds_path_free(&p);
+    return absolute;
+  }
+
+  // $env_name if it is set to an absolute path, otherwise ~/home_subdir.
+  static char *fds_env_dir(const char *env_name, const char *home_subdir)
+  {
+    char *dir = env_name ? fds_env_get_nonempty(env_name) : NULL;
+
+    if (dir && fds_env_path_is_absolute(dir))
+      return fds_env_clean_path(dir);
+    FDS_FREE(dir);
+
+    char *home = fds_get_user_home();
+    if (!home)
+      return NULL;
+
+    char *result = fds_path_join_str(home, home_subdir);
+    FDS_FREE(home);
+    return result;
+  }
+
+  char *fds_get_user_home(void)
+  {
+#ifdef _WIN32
+    char *home = fds_env_get_nonempty("USERPROFILE");
+    if (home)
+      return fds_env_clean_path(home);
+
+    char *drive = fds_env_get_nonempty("HOMEDRIVE");
+    char *path = fds_env_get_nonempty("HOMEPATH");
+    char *result = NULL;
+
+    if (drive && path)
+    {
+      SB joined = sb_new();
+      sb_appendf(&joined, "%s%s", drive, path);
+      result = fds_env_clean_path(fds_env_sb_detach(&joined));
+    }
+
+    FDS_FREE(drive);
+    FDS_FREE(path);
+    return result;
+#else
+    char *home = fds_env_get_nonempty("HOME");
+    if (home)
+      return fds_env_clean_path(home);
+
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_dir && pw->pw_dir[0])
+      return fds_env_clean_path(fds_strdup(pw->pw_dir));
+    return NULL;
+#endif
+  }
+
+  char *fds_get_user_config_dir(void)
+  {
+#if defined(_WIN32)
+    return fds_env_dir("APPDATA", "AppData/Roaming");
+#elif defined(__APPLE__)
+    return fds_env_dir(NULL, "Library/Application Support");
+#else
+    return fds_env_dir("XDG_CONFIG_HOME", ".config");
+#endif
+  }
+
+  char *fds_get_user_cache_dir(void)
+  {
+#if defined(_WIN32)
+    return fds_env_dir("LOCALAPPDATA", "AppData/Local");
+#elif defined(__APPLE__)
+    return fds_env_dir(NULL, "Library/Caches");
+#else
+    return fds_env_dir("XDG_CACHE_HOME", ".cache");
+#endif
+  }
+
+  char *fds_get_temp_dir(void)
+  {
+#ifdef _WIN32
+    DWORD capacity = MAX_PATH;
+
+    for (s32 attempt = 0; attempt < 4; ++attempt)
+    {
+      wchar_t *buffer = (wchar_t *)FDS_MALLOC((usize)capacity * sizeof(wchar_t));
+      if (!buffer)
+        return NULL;
+
+      DWORD length = GetTempPathW(capacity, buffer);
+
+      if (length == 0)
+      {
+        FDS_FREE(buffer);
+        break;
+      }
+
+      if (length < capacity)
+      {
+        char *result = fds_internal_utf16_to_utf8(buffer);
+        FDS_FREE(buffer);
+        return result ? fds_env_clean_path(result) : NULL;
+      }
+
+      FDS_FREE(buffer);
+      capacity = length + 1; // too small: `length` is the required size
+    }
+
+    char *fallback = fds_env_get_nonempty("TEMP");
+    if (!fallback)
+      fallback = fds_env_get_nonempty("TMP");
+    return fallback ? fds_env_clean_path(fallback) : NULL;
+#else
+    char *dir = fds_env_get_nonempty("TMPDIR");
+    return dir ? fds_env_clean_path(dir) : fds_strdup("/tmp");
+#endif
+  }
+
+  // Environment functions End
+  // ================================================================================================================
+
+  // FdsPath wrappers Start
+  // ================================================================================================================
+
+  char *fds_path_clean(const char *str, FdsPathStyle style)
+  {
+    FdsPath p;
+    if (fds_path_parse(&p, str, style) != FDS_PATH_OK)
+      return NULL;
+    char *result = fds_path_format(&p, style);
+    fds_path_free(&p);
+    return result;
+  }
+
+  char *fds_path_join_str(const char *base, const char *tail)
+  {
+    FdsPath b, t;
+    char *result = NULL;
+
+    if (fds_path_parse(&b, base, FDS_PATH_NATIVE) == FDS_PATH_OK)
+    {
+      if (fds_path_parse(&t, tail, FDS_PATH_NATIVE) == FDS_PATH_OK)
+      {
+        if (fds_path_join(&b, &t))
+          result = fds_path_format(&b, FDS_PATH_NATIVE);
+        fds_path_free(&t);
+      }
+      fds_path_free(&b);
+    }
+    return result;
+  }
+
+  s32 fds_path_cwd(FdsPath *out)
+  {
+    if (!out)
+      return 1;
+    memset(out, 0, sizeof(*out));
+
+    char *cwd = NULL;
+
+#ifdef _WIN32
+    // fds_get_cwd uses the ANSI API; this one keeps non-ASCII folders intact.
+    DWORD need = GetCurrentDirectoryW(0, NULL);
+    wchar_t *wide = need ? (wchar_t *)FDS_MALLOC((usize)need * sizeof(wchar_t))
+                         : NULL;
+    if (wide)
+    {
+      DWORD got = GetCurrentDirectoryW(need, wide);
+      if (got > 0 && got < need)
+        cwd = fds_internal_utf16_to_utf8(wide);
+    }
+    FDS_FREE(wide);
+#else
+    for (usize cap = 256; cap <= 1024 * 1024 && !cwd; cap *= 2)
+    {
+      char *buf = (char *)FDS_MALLOC(cap);
+      if (!buf)
+        return 1;
+      if (getcwd(buf, cap))
+        cwd = buf;
+      else
+      {
+        FDS_FREE(buf);
+        if (errno != ERANGE)
+          return 1;
+      }
+    }
+#endif
+
+    if (!cwd)
+      return 1;
+    FdsPathError err = fds_path_parse(out, cwd, FDS_PATH_NATIVE);
+    FDS_FREE(cwd);
+    return err == FDS_PATH_OK ? 0 : 1;
+  }
+
+  bool fds_path_make_absolute(FdsPath *p)
+  {
+    if (!p)
+      return false;
+    if (fds_path_is_absolute(p, FDS_PATH_NATIVE))
+      return true;
+
+    FdsPath cwd;
+    if (fds_path_cwd(&cwd) != 0)
+      return false;
+
+    // "C:name" only makes sense relative to the current directory of drive C.
+    if (p->kind == FDS_PATH_DRIVE_RELATIVE && p->drive != cwd.drive)
+    {
+      fds_path_free(&cwd);
+      return false;
+    }
+
+    // "\name" (rooted) keeps only the drive / share of the current directory.
+    usize keep = p->kind == FDS_PATH_ROOTED ? fds_path_root_parts(&cwd)
+                                            : cwd.parts.size;
+
+    FdsPath out;
+    memset(&out, 0, sizeof(out));
+    out.kind = cwd.kind;
+    out.drive = cwd.drive;
+
+    bool ok = true;
+    for (usize i = 0; ok && i < keep; ++i)
+      ok = sa_push(&out.parts, cwd.parts.data[i]);
+    for (usize i = 0; ok && i < p->parts.size; ++i)
+      ok = sa_push(&out.parts, p->parts.data[i]);
+
+    fds_path_free(&cwd);
+
+    if (!ok)
+    {
+      fds_path_free(&out);
+      return false;
+    }
+    fds_path_free(p);
+    *p = out;
+    return true;
+  }
+
+  static bool fds_path_from_owned(FdsPath *out, char *str)
+  {
+    memset(out, 0, sizeof(*out));
+    if (!str)
+      return false;
+    bool ok = fds_path_parse(out, str, FDS_PATH_NATIVE) == FDS_PATH_OK;
+    FDS_FREE(str);
+    return ok;
+  }
+
+  bool fds_path_user_home(FdsPath *out)
+  {
+    return fds_path_from_owned(out, fds_get_user_home());
+  }
+  bool fds_path_user_config_dir(FdsPath *out)
+  {
+    return fds_path_from_owned(out, fds_get_user_config_dir());
+  }
+  bool fds_path_user_cache_dir(FdsPath *out)
+  {
+    return fds_path_from_owned(out, fds_get_user_cache_dir());
+  }
+  bool fds_path_temp_dir(FdsPath *out)
+  {
+    return fds_path_from_owned(out, fds_get_temp_dir());
+  }
+
+  // Formats `p` for this platform as `s`, evaluates `call`, frees `s`.
+#define FDS_PATH_WRAP(ret_type, name, fail, call)                  \
+  ret_type name(const FdsPath *p)                                  \
+  {                                                                \
+    char *s = fds_path_format(p, FDS_PATH_NATIVE);                 \
+    if (!s)                                                        \
+      return (fail);                                               \
+    ret_type r = (call);                                           \
+    FDS_FREE(s);                                                   \
+    return r;                                                      \
+  }
+
+  FDS_PATH_WRAP(s32, fds_path_file_exists, 1, fds_file_exists(s))
+  FDS_PATH_WRAP(s32, fds_path_dir_exists, 1, fds_dir_exists(s))
+  FDS_PATH_WRAP(s32, fds_path_dir_create, 1, fds_dir_create(s))
+  FDS_PATH_WRAP(s32, fds_path_dir_create_all, 1, fds_dir_create_all(s))
+  FDS_PATH_WRAP(s32, fds_path_dir_create_parents, 1, fds_dir_create_parents(s))
+  FDS_PATH_WRAP(s32, fds_path_file_delete, 1, fds_file_delete(s))
+  FDS_PATH_WRAP(s32, fds_path_dir_delete_force, 1, fds_dir_delete_force(s))
+  FDS_PATH_WRAP(time_t, fds_path_mtime, 0, fds_get_file_mtime(s))
+  FDS_PATH_WRAP(usize, fds_path_file_size, 0, fds_get_file_size(s))
+
+  s32 fds_path_rename(const FdsPath *from, const FdsPath *to)
+  {
+    char *a = fds_path_format(from, FDS_PATH_NATIVE);
+    char *b = fds_path_format(to, FDS_PATH_NATIVE);
+    s32 r = (a && b) ? fds_rename(a, b) : 1;
+    FDS_FREE(a);
+    FDS_FREE(b);
+    return r;
+  }
+
+  bool fds_path_read_bytes(const FdsPath *p, void **out_buf, usize *out_size)
+  {
+    char *s = fds_path_format(p, FDS_PATH_NATIVE);
+    if (!s)
+      return false;
+    bool ok = fds_file_read_bytes(s, out_buf, out_size);
+    FDS_FREE(s);
+    return ok;
+  }
+
+  // FdsPath wrappers End
   // ================================================================================================================
 
 #endif // FDS_IMPL

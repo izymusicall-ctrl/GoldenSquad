@@ -57,6 +57,7 @@ int main(void)
     if (!app_init(&a))
         return 1;
     FDS_PROFILE_END();
+
     while (!WindowShouldClose() && !a.restart)
     {
         FDS_PROFILE_BEGIN("Main loop");
@@ -82,5 +83,6 @@ int main(void)
     app_shutdown(&a);
     if (a.restart && !updater_relaunch())
         return 1;
+    fds_allocator_destroy(fds_allocator_current());
     return 0;
 }
