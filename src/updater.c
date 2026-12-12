@@ -1,5 +1,6 @@
 #include "updater.h"
 #include "version.h"
+#include "fds.h"
 #include "fds_ext_http.h"
 #include "json/json.h"
 #include <stdarg.h>
@@ -9,6 +10,20 @@
 // The updater runs on its own thread: check GitHub, download the archive,
 // unpack it into <app>/.update/files and move every file over the installed
 // launcher. The UI only ever reads a copy of `status`, taken under `lock`.
+
+static void copy_sv(char *dst, usize cap, SV sv)
+{
+    usize n = sv.count < cap - 1 ? sv.count : cap - 1;
+    memcpy(dst, sv.data, n);
+    dst[n] = '\0';
+}
+
+typedef struct
+{
+    char tag[32];
+    char url[1024];
+    s64 size;
+} Release;
 
 typedef struct
 {
@@ -121,19 +136,7 @@ static FdsHttpOptions http_options(void)
     return options;
 }
 
-static void copy_sv(char *dst, usize cap, SV sv)
-{
-    usize n = sv.count < cap - 1 ? sv.count : cap - 1;
-    memcpy(dst, sv.data, n);
-    dst[n] = '\0';
-}
 
-typedef struct
-{
-    char tag[32];
-    char url[1024];
-    s64 size;
-} Release;
 
 // Returns false (after reporting why) unless a newer release with an archive
 // for this platform exists.

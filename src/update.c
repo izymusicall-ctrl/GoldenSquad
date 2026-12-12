@@ -6,8 +6,6 @@
 #include "updater.h"
 #include <math.h>
 #include <string.h>
-#define FDS_PROFILE_ENABLE
-#include "fds_profile.h"
 
 // Controls belong to a layer; only the topmost open layer reacts. The splash
 // has no controls: nothing reacts until its curtain has opened.
@@ -64,7 +62,7 @@ static UiLayer top_layer(const App *a)
 
 static Control target_at(const App *a, const Layout *l, Vector2 mouse)
 {
-    FDS_PROFILE_SCOPE("Target at");
+   
     switch (top_layer(a))
     {
     case LAYER_SPLASH:
@@ -141,7 +139,7 @@ static bool path_char(s32 ch)
 // removes a whole UTF-8 sequence. `limit` counts bytes, without the '\0'.
 static void edit_text(App *a, char *text, usize limit, bool (*accept)(s32))
 {
-    FDS_PROFILE_SCOPE("Edit text");
+
     usize len = strlen(text);
     for (s32 ch = GetCharPressed(); ch; ch = GetCharPressed())
     {
@@ -206,7 +204,6 @@ static void save_settings(App *a)
 
 static void activate(App *a, Control c)
 {
-    FDS_PROFILE_SCOPE("Activate control");
     if (c >= BUILD_FIRST && c <= BUILD_LAST && a->state != PREPARING)
     {
         a->selected = (usize)(c - BUILD_FIRST);
@@ -295,7 +292,6 @@ static void poll_folder_picker(App *a)
 
 static inline bool approach(f32 *value, f32 target, f32 dt)
 {
-    FDS_PROFILE_SCOPE("Approach value");
     const f32 rate = 14, epsilon = 0.002f;
     *value += (target - *value) * fminf(1, rate * dt);
     if (fabsf(target - *value) <= epsilon)
@@ -360,7 +356,6 @@ static void update_reader_scroll(App *a, const Layout *l, Vector2 mouse)
 
 bool app_update(App *a, const Layout *l, f32 dt)
 {
-    FDS_PROFILE_SCOPE("App update");
     Vector2 mouse = GetMousePosition();
     bool focused = IsWindowFocused();
     updater_poll(&a->update);

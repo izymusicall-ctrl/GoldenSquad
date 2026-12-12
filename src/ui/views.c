@@ -9,8 +9,7 @@
 #ifdef __linux__
 #include "platforms/linux/linux.h"
 #endif
-#define FDS_PROFILE_ENABLE
-#include "fds_profile.h"
+
 
 static f32 clamp01(f32 t)
 {
@@ -50,7 +49,6 @@ static f32 hero_shift(const App *a)
 
 void fit_initial_window(void)
 {
-    FDS_PROFILE_SCOPE("Fit initial window");
     const s32 monitor = GetCurrentMonitor();
     const Vector2 origin = GetMonitorPosition(monitor);
     Rectangle area = {origin.x, origin.y, (f32)GetMonitorWidth(monitor),
@@ -81,7 +79,7 @@ void fit_initial_window(void)
 
 static void draw_background(const App *a, const Layout *l)
 {
-    FDS_PROFILE_SCOPE("Draw background");
+
     const Rectangle r = l->window;
     const Texture2D t = a->assets.canyon;
     ClearBackground(theme.bg);
@@ -103,7 +101,7 @@ static void draw_background(const App *a, const Layout *l)
 
 static void draw_topbar(const App *a, const Layout *l, f64 now)
 {
-    FDS_PROFILE_SCOPE("Draw topbar");
+
     const Rectangle b = l->brand;
     coin(a->assets.bold, (Vector2){b.x + 14, b.y + b.height / 2}, 14, 0);
     label(a->assets.bold, "GOLDENSQUAD", (Rectangle){b.x + 38, b.y, 150, b.height}, theme.body - 1,
@@ -132,7 +130,7 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
 
 static void draw_hero(const App *a, const Layout *l)
 {
-    FDS_PROFILE_SCOPE("Draw hero");
+
     pill(l->badge, Fade(theme.bg, 0.6f), Fade(theme.edge, 0.9f));
     Vector2 dot = {l->badge.x + 16, l->badge.y + l->badge.height / 2};
     DrawCircleV(dot, 6, Fade(theme.success, 0.25f));
@@ -163,7 +161,7 @@ static void draw_hero(const App *a, const Layout *l)
 
 static void draw_dock(const App *a, const Layout *l, f64 now)
 {
-    FDS_PROFILE_SCOPE("Draw dock");
+
     const Rectangle d = l->dock;
     blade(d, theme.cut * 1.5f, Fade(theme.panel, 0.88f), Fade(theme.bg, 0.94f));
     blade_outline(d, theme.cut * 1.5f, theme.line, Fade(theme.edge, 0.85f));
@@ -196,7 +194,7 @@ static void draw_dock(const App *a, const Layout *l, f64 now)
 
 static void draw_settings_modal(const App *a, const Layout *l, f64 now)
 {
-    FDS_PROFILE_SCOPE("Draw settings modal");
+
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.62f));
     const Rectangle m = l->modal;
     const f32 p = 2 * theme.pad;
@@ -385,7 +383,6 @@ f32 news_article_height(const Assets *assets, const NewsItem *item, f32 width)
 
 static void draw_news_reader(const App *a, const Layout *l, f64 now)
 {
-    FDS_PROFILE_SCOPE("Draw news reader");
     const f32 k = a->anim.reader;
     if (k <= 0 || a->feed.count == 0)
         return;
@@ -503,7 +500,6 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
 {
     if (!update_window_visible(a))
         return;
-    FDS_PROFILE_SCOPE("Draw update window");
     const UpdateStatus *u = &a->update;
     const bool failed = u->stage == UPDATE_FAILED;
 
@@ -649,7 +645,6 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
     const f32 open = a->anim.open;
     if (!a->splash && open >= 1)
         return;
-    FDS_PROFILE_SCOPE("Draw splash");
     const f32 t = (f32)(now - a->splash_epoch);
     const Rectangle w = l->window;
     const f32 half = w.height / 2;
@@ -707,7 +702,7 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
 
 void render(const App *a, const Layout *l, f64 now)
 {
-    FDS_PROFILE_BEGIN("Render");
+
     draw_background(a, l);
 
     // While the curtain opens, each part slides in from its own edge.
@@ -731,5 +726,4 @@ void render(const App *a, const Layout *l, f64 now)
     draw_news_reader(a, l, now);
     draw_update_window(a, l, now);
     draw_splash(a, l, now);
-    FDS_PROFILE_END();
 }

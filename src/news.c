@@ -1,8 +1,7 @@
 #include "news.h"
 #include <stdlib.h>
 #include <string.h>
-#define FDS_PROFILE_ENABLE
-#include "fds_profile.h"
+
 
 // A news file is a short header, a blank line, then the text:
 //
@@ -94,7 +93,7 @@ static bool parse_news(char *text, NewsItem *item, const char *path)
 
 void news_load(NewsFeed *feed, const char *dir)
 {
-    FDS_PROFILE_SCOPE("Load news");
+
     FDS_ASSERT(feed && dir, "Invalid arguments to news_load()");
     *feed = (NewsFeed){0};
     if (!DirectoryExists(dir))

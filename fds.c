@@ -161,7 +161,7 @@ void add_additional_arguments(FdsCmd *cmd, const Config *config)
         sa_pushm(cmd, "-Wshadow", "-Wformat=2");
         sa_pushm(cmd, "-Wnull-dereference", "-Wdouble-promotion", "-Werror=implicit-function-declaration");
 
-        sa_push(cmd, "-DDEBUG_MEM");
+        // sa_push(cmd, "-DDEBUG_MEM");
     }
 }
 

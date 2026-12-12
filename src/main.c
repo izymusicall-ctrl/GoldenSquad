@@ -7,9 +7,7 @@
 #include "folder_picker.h"
 #include "updater.h"
 #include <math.h>
-#define FDS_PROFILE_ENABLE
-#define FDS_PROFILE_IMPLEMENTATION
-#include "fds_profile.h"
+
 
 bool app_init(App *a)
 {
@@ -51,16 +49,13 @@ void app_shutdown(App *a)
 }
 int main(void)
 {
-    FDS_PROFILE_INIT();
-    FDS_PROFILE_BEGIN("Init program");
     App a;
     if (!app_init(&a))
         return 1;
-    FDS_PROFILE_END();
+
 
     while (!WindowShouldClose() && !a.restart)
     {
-        FDS_PROFILE_BEGIN("Main loop");
         Layout l = layout_make(GetScreenWidth(), GetScreenHeight());
         bool active = app_update(&a, &l, fminf(GetFrameTime(), 0.05f));
         const bool should_wait = !active;
@@ -76,10 +71,8 @@ int main(void)
         render(&a, &l, GetTime());
         DrawFPS(0, 0);
         EndDrawing();
-        FDS_PROFILE_END();
     }
 
-    FDS_PROFILE_DUMP("profile.txt");
     app_shutdown(&a);
     if (a.restart && !updater_relaunch())
         return 1;

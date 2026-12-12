@@ -1,7 +1,5 @@
 #include "theme.h"
 #include <math.h>
-#define FDS_PROFILE_ENABLE
-#include "fds_profile.h"
 
 const Theme theme = {
     .margin       = 28,
@@ -59,7 +57,6 @@ const Theme theme = {
 // canyon arch on the right stays visible at every window size.
 Layout layout_make(s32 width, s32 height)
 {
-    FDS_PROFILE_SCOPE("Make layout");
     const Theme *t = &theme;
     const f32 w = (f32)width, h = (f32)height, m = t->margin, p = t->pad, g = t->gap;
     Layout l = {0};
