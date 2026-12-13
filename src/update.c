@@ -134,34 +134,35 @@ static bool path_char(s32 ch)
 {
     return ch >= 0x20 && ch != 0x7F;
 }
-
+// TODO: try to understand meaning of this function
 // Appends typed characters (UTF-8 encoded) and handles backspace, which
 // removes a whole UTF-8 sequence. `limit` counts bytes, without the '\0'.
-static void edit_text(App *a, char *text, usize limit, bool (*accept)(s32))
+static void edit_text(App *a, SB *text, usize limit, bool (*accept)(s32))
 {
-
-    usize len = strlen(text);
     for (s32 ch = GetCharPressed(); ch; ch = GetCharPressed())
     {
         if (!accept(ch))
             continue;
         s32 size = 0;
         const char *utf8 = CodepointToUTF8(ch, &size);
-        if (len + (usize)size > limit)
+        if (text->count + (usize)size > limit)
             continue;
-        memcpy(text + len, utf8, (usize)size);
-        len += (usize)size;
-        text[len] = '\0';
+
+        sb_append_n(text, utf8, (usize)size); 
+        sb_append_null(text); 
         a->caret_epoch = GetTime();
     }
-    if (len && (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)))
+
+    if (text->count > 0 && (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)))
     {
         do
-            len--;
-        while (len > 0 && ((u8)text[len] & 0xC0) == 0x80);
-        text[len] = '\0';
+            text->count--;
+        while (text->count > 0 && ((u8)text->items[text->count] & 0xC0) == 0x80);
+
+        text->items[text->count] = '\0';
         a->caret_epoch = GetTime();
     }
+
     if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
         a->editing = EDIT_NONE;
 }
@@ -170,6 +171,43 @@ static void start_editing(App *a, EditField field)
 {
     a->editing = field;
     a->caret_epoch = GetTime();
+}
+
+static bool parse_install_path(const char *text, FdsPath *path)
+{
+    FDS_ASSERT(path != NULL, "Install path output is NULL");
+    if (fds_path_parse(path, text, FDS_PATH_NATIVE) != FDS_PATH_OK ||
+        fds_path_validate(path, FDS_PATH_NATIVE) != FDS_PATH_OK ||
+        !fds_path_is_absolute(path, FDS_PATH_NATIVE))
+    {
+        fds_path_free(path);
+        return false;
+    }
+
+    fds_path_normalize(path);
+    return true;
+}
+
+static bool set_draft_path(App *a, const FdsPath *path)
+{
+    FDS_ASSERT(a != NULL && path != NULL, "Invalid arguments to set_draft_path()");
+    FdsPath copy zeroe;
+    if (!fds_path_copy(&copy, path))
+        return false;
+
+    char *text = fds_path_format(path, FDS_PATH_NATIVE);
+    if (!text)
+    {
+        fds_path_free(&copy);
+        return false;
+    }
+
+    fds_path_free(&a->draft_dir);
+    a->draft_dir = copy;
+    sb_free(&a->draft_path_text);
+    a->draft_path_text = sb_from_cstr(text);
+    fds_free(text);
+    return true;
 }
 
 static void open_news(App *a, s32 index)
@@ -183,19 +221,34 @@ static void open_news(App *a, s32 index)
 
 static void save_settings(App *a)
 {
-    char dir[PATH_CAP];
-    if (!platform_normalize_dir(a->draft_dir, dir, sizeof(dir)))
+    FdsPath install_dir zeroe;
+    if (!parse_install_path(sb_to_cstr(&a->draft_path_text), &install_dir))
     {
-        a->settings_error = "Enter a full path, for example ~/Games/GoldenSquad";
+        a->settings_error = "Enter a valid absolute path";
         start_editing(a, EDIT_PATH);
         return;
     }
+
+    char *dir = fds_path_format(&install_dir, FDS_PATH_NATIVE);
+    if (!dir)
+    {
+        fds_path_free(&install_dir);
+        a->settings_error = "Enter a valid absolute path";
+        start_editing(a, EDIT_PATH);
+        return;
+    }
+
     if (fds_dir_create_all(dir) != 0)
     {
         a->settings_error = "Cannot create this folder, pick another one";
+        fds_free(dir);
+        fds_path_free(&install_dir);
         return;
     }
-    memcpy(a->install_dir, dir, sizeof(dir));
+
+    fds_free(dir);
+    fds_path_free(&a->install_dir);
+    a->install_dir = install_dir;
     a->ram = a->draft_ram;
     a->modal = false;
     a->editing = EDIT_NONE;
@@ -238,8 +291,9 @@ static void activate(App *a, Control c)
     {
         a->modal = true;
         a->draft_ram = a->ram;
-        memcpy(a->draft_dir, a->install_dir, sizeof(a->draft_dir));
-        a->settings_error = NULL;
+        a->settings_error = set_draft_path(a, &a->install_dir)
+                                ? NULL
+                                : "Could not load the install location";
         a->anim.ram = (f32)(a->ram - RAM_MIN) / (RAM_MAX - RAM_MIN);
     }
     else if (c == PATH)
@@ -251,13 +305,33 @@ static void activate(App *a, Control c)
     {
         a->settings_error = NULL;
         a->editing = EDIT_NONE;
-        a->picking = folder_picker_begin(a->draft_dir);
+        FdsPath path zeroe;
+        if (!parse_install_path(sb_to_cstr(&a->draft_path_text), &path))
+        {
+            a->settings_error = "Enter a valid absolute path before browsing";
+            return;
+        }
+        bool copied = set_draft_path(a, &path);
+        fds_path_free(&path);
+        if (!copied)
+        {
+            a->settings_error = "Could not load the install location";
+            return;
+        }
+        a->picking = folder_picker_begin(&a->draft_dir);
     }
     else if (c == PATH_RESET)
     {
         a->settings_error = NULL;
-        if (!platform_default_install_dir(a->draft_dir, sizeof(a->draft_dir)))
+        FdsPath path zeroe;
+        if (!fds_path_user_config_dir(&path))
             a->settings_error = "No default folder on this system, enter one";
+        else
+        {
+            if (!set_draft_path(a, &path))
+                a->settings_error = "Could not load the default install location";
+            fds_path_free(&path);
+        }
     }
     else if (c == SAVE)
     {
@@ -266,7 +340,7 @@ static void activate(App *a, Control c)
     else if (c == PLAY)
     {
         a->progress = 0;
-        a->state = a->nickname[0] ? PREPARING : NEED_NICK;
+        a->state = a->nickname.items[0] ? PREPARING : NEED_NICK;
         if (a->state == NEED_NICK)
             start_editing(a, EDIT_NICK);
     }
@@ -277,12 +351,22 @@ static void poll_folder_picker(App *a)
     if (!a->picking)
         return;
     char chosen[PATH_CAP];
-    PickResult result = folder_picker_poll(chosen, sizeof(chosen));
+    PickResult result = folder_picker_poll(chosen, PATH_CAP);
     if (result == PICK_RUNNING)
         return;
     a->picking = false;
     if (result == PICK_CHOSEN && a->modal)
-        memcpy(a->draft_dir, chosen, sizeof(chosen));
+    {
+        FdsPath path zeroe;
+        if (!parse_install_path(chosen, &path))
+            a->settings_error = "The selected folder is not a valid absolute path";
+        else
+        {
+            if (!set_draft_path(a, &path))
+                a->settings_error = "Could not load the selected folder";
+            fds_path_free(&path);
+        }
+    }
     if (result == PICK_UNAVAILABLE && a->modal)
     {
         a->settings_error = "No folder dialog found (install zenity or kdialog), so type the path instead";
@@ -427,9 +511,9 @@ bool app_update(App *a, const Layout *l, f32 dt)
             a->held = NONE;
         }
         if (a->editing == EDIT_NICK && top_layer(a) == LAYER_MAIN)
-            edit_text(a, a->nickname, NICK_LIMIT, nickname_char);
+            edit_text(a, &a->nickname, NICK_LIMIT, nickname_char);
         if (a->editing == EDIT_PATH && a->modal)
-            edit_text(a, a->draft_dir, PATH_CAP - 1, path_char);
+            edit_text(a, &a->draft_path_text, PATH_CAP - 1, path_char);
         update_reader_scroll(a, l, mouse);
     }
     if (a->state == PREPARING)

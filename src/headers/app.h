@@ -1,7 +1,7 @@
 #ifndef GS_APP_H
 #define GS_APP_H
 #pragma once
-#include  "fds.h"
+#include "fds.h"
 #include "raylib.h"
 #include "platforms/platform.h"
 
@@ -194,15 +194,16 @@ typedef struct
 {
     Assets assets;
     NewsFeed feed;
-    char nickname[NICK_LIMIT + 1];
+    SB nickname;
     usize selected;
     s32 ram;
-    char install_dir[PATH_CAP];
+    FdsPath install_dir;
 
     // Settings window: edits a draft that only Save applies.
     bool modal, picking;
     s32 draft_ram;
-    char draft_dir[PATH_CAP];
+    FdsPath draft_dir;
+    SB draft_path_text;
     const char *settings_error;
 
     // News reader

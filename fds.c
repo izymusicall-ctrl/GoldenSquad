@@ -462,7 +462,6 @@ int main(int argc, char **argv)
 #endif
 
     da_push(&headers, SV("src/fds.h"));
-    da_push(&headers, SV("src/fds_profile.h"));
     da_push(&headers, SV("src/headers/app.h"));
     da_push(&headers, SV("src/headers/assets.h"));
     da_push(&headers, SV("src/headers/theme.h"));

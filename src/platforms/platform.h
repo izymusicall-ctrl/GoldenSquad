@@ -16,15 +16,6 @@ typedef enum
     PICK_UNAVAILABLE,
 } PickResult;
 
-// Folder the launcher keeps settings.cfg in. Created if it does not exist.
-bool platform_config_dir(char *out, usize cap);
-
-// Where the game is installed unless the player chooses another folder.
-bool platform_default_install_dir(char *out, usize cap);
-
-// Turns what the player typed into a clean absolute path (expanding "~" on
-// Linux). Returns false if it cannot be used as an install folder.
-bool platform_normalize_dir(const char *in, char *out, usize cap);
 
 // Full path of the running launcher executable.
 bool platform_executable_path(char *out, usize cap);

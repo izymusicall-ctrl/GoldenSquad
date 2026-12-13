@@ -435,6 +435,7 @@ extern "C"
     {
         SV key;
         SV value;
+        u8 save_state; // used internally by ini_save
     } IniKV;
 
     // A structure for a section (eg [Window]) of the INI
@@ -1176,6 +1177,20 @@ extern "C"
 
     void ini_print(const IniConfig *config);
 
+    // Changing values (in memory). section == NULL or "" means GLOBAL.
+    // A missing section or key is created. Returns false on invalid input.
+    bool ini_set(IniConfig *config, const char *section, const char *key,
+                 const char *value);
+    bool ini_set_int(IniConfig *config, const char *section, const char *key,
+                     s32 value);
+    bool ini_set_float(IniConfig *config, const char *section, const char *key,
+                       f32 value);
+    bool ini_set_bool(IniConfig *config, const char *section, const char *key,
+                      s32 value);
+    bool ini_remove(IniConfig *config, const char *section, const char *key);
+    // Writes changes to the file, keeping its comments, blank lines and order.
+    bool ini_save(IniConfig *config, const char *filepath);
+
     IniConfig ini_parse(const char *filepath);
     IniConfig ini_parse_sv(SV content);
     IniConfig ini_parse_sb(SB *content);
@@ -1310,6 +1325,8 @@ extern "C"
     // On error `out` stays empty. Characters are checked by fds_path_validate.
     FdsPathError fds_path_parse(FdsPath *out, const char *str, FdsPathStyle style);
     void fds_path_free(FdsPath *p);
+
+    bool fds_path_copy(FdsPath *dst, const FdsPath *src);
 
     FdsPathError fds_path_validate(const FdsPath *p, FdsPathStyle style);
     FdsPathError fds_path_check(const char *str, FdsPathStyle style); // parse + validate
@@ -6143,6 +6160,379 @@ typedef struct
         return fixed_arena_strndup(temp_arena_get(), val.data, val.count);
     }
 
+    static IniKV *ini_find(IniConfig *config, SV section, SV key)
+    {
+        da_foreach(IniSection, sec, config)
+        {
+            if (!sv_eq(sec->name, section))
+                continue;
+            da_foreach(IniKV, kv, sec)
+            {
+                if (sv_eq(kv->key, key))
+                    return kv;
+            }
+        }
+        return NULL;
+    }
+
+    static const char *ini_section_name(const char *section)
+    {
+        return (section && section[0]) ? section : "GLOBAL";
+    }
+
+    // Copies a string into the config arena. Fails instead of overflowing it.
+    static bool ini_copy(IniConfig *config, const char *str, SV *out)
+    {
+        usize len = strlen(str);
+        if (fixed_arena_available(&config->arena) < len + 64)
+            return false;
+        *out = sv_from_parts(fixed_arena_strndup(&config->arena, str, len), len);
+        return true;
+    }
+
+    bool ini_set(IniConfig *config, const char *section, const char *key,
+                 const char *value)
+    {
+        if (!config || !key || !value)
+            return false;
+        section = ini_section_name(section);
+
+        // Reject input that would break the file structure
+        if (!key[0] || strchr("[;#", key[0]) || strpbrk(key, "=\r\n") ||
+            strpbrk(value, "\r\n") || strpbrk(section, "\r\n"))
+            return false;
+
+        if (!config->arena.data)
+            config->arena = fixed_arena_create(2 * MB);
+
+        if (config->count == 0)
+        {
+            IniSection global_sec = zero;
+            global_sec.name = sv_from_cstr("GLOBAL");
+            da_push(config, global_sec);
+        }
+
+        SV new_value;
+        IniKV *kv = ini_find(config, sv_from_cstr(section), sv_from_cstr(key));
+        if (kv)
+        {
+            if (sv_eq_cstr(kv->value, value))
+                return true; // nothing changed, do not waste arena memory
+            if (!ini_copy(config, value, &new_value))
+                return false;
+            kv->value = new_value;
+            return true;
+        }
+
+        IniSection *target = NULL;
+        da_foreach(IniSection, sec, config)
+        {
+            if (sv_eq(sec->name, sv_from_cstr(section)))
+            {
+                target = sec;
+                break;
+            }
+        }
+
+        IniKV new_kv = zero;
+        if (!ini_copy(config, key, &new_kv.key) ||
+            !ini_copy(config, value, &new_kv.value))
+            return false;
+
+        if (!target)
+        {
+            IniSection new_sec = zero;
+            if (!ini_copy(config, section, &new_sec.name))
+                return false;
+            da_push(config, new_sec);
+            target = &config->items[config->count - 1];
+        }
+
+        da_push(target, new_kv);
+        return true;
+    }
+
+    bool ini_set_int(IniConfig *config, const char *section, const char *key,
+                     s32 value)
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", (int)value);
+        return ini_set(config, section, key, buf);
+    }
+
+    bool ini_set_float(IniConfig *config, const char *section, const char *key,
+                       f32 value)
+    {
+        char buf[64];
+        // Shortest text that reads back as the same number (0.8, not 0.800000012)
+        for (int digits = 6; digits <= 9; digits++)
+        {
+            snprintf(buf, sizeof(buf), "%.*g", digits, (double)value);
+            if (strtof(buf, NULL) == value)
+                break;
+        }
+        return ini_set(config, section, key, buf);
+    }
+
+    bool ini_set_bool(IniConfig *config, const char *section, const char *key,
+                      s32 value)
+    {
+        return ini_set(config, section, key, value ? "true" : "false");
+    }
+
+    bool ini_remove(IniConfig *config, const char *section, const char *key)
+    {
+        if (!config || !key)
+            return false;
+        SV sec_name = sv_from_cstr(ini_section_name(section));
+        SV key_name = sv_from_cstr(key);
+        bool removed = false;
+
+        da_foreach(IniSection, sec, config)
+        {
+            if (!sv_eq(sec->name, sec_name))
+                continue;
+            for (usize i = 0; i < sec->count;)
+            {
+                if (sv_eq(sec->items[i].key, key_name))
+                {
+                    da_remove(sec, i);
+                    removed = true;
+                }
+                else
+                    ++i;
+            }
+        }
+        return removed;
+    }
+
+    // Appends keys that exist in memory but not yet in the file
+    static void ini_emit_new(SB *out, IniConfig *config, SV section,
+                             const char *eol)
+    {
+        da_foreach(IniSection, sec, config)
+        {
+            if (!sv_eq(sec->name, section))
+                continue;
+            da_foreach(IniKV, kv, sec)
+            {
+                if (kv->save_state != 0)
+                    continue;
+                if (out->count > 0 && out->items[out->count - 1] != '\n')
+                    sb_append(out, eol);
+                sb_append_sv(out, kv->key);
+                sb_append(out, " = ");
+                sb_append_sv(out, kv->value);
+                sb_append(out, eol);
+                kv->save_state = 2;
+            }
+        }
+    }
+
+    // Takes the next line. `full` keeps the line ending, `trimmed` does not.
+    static bool ini_next_raw(SV *text, SV *full, SV *trimmed)
+    {
+        if (text->count == 0)
+            return false;
+        usize i = 0;
+        while (i < text->count && text->data[i] != '\n')
+            i++;
+        if (i < text->count)
+            i++;
+        *full = sv_from_parts(text->data, i);
+        *trimmed = *full;
+        sv_trim(trimmed);
+        sv_remove_prefix(text, i);
+        return true;
+    }
+
+    static bool ini_is_header(SV line)
+    {
+        return line.count > 0 && line.data[0] == '[' &&
+               line.data[line.count - 1] == ']';
+    }
+
+    static bool ini_is_kv(SV line)
+    {
+        return line.count > 0 && line.data[0] != ';' && line.data[0] != '#' &&
+               !ini_is_header(line) && sv_find_char(line, '=') != SIZE_MAX;
+    }
+
+    static SV ini_header_name(SV line)
+    {
+        sv_remove_prefix(&line, 1);
+        sv_remove_suffix(&line, 1);
+        sv_trim(&line);
+        return line;
+    }
+
+    bool ini_save(IniConfig *config, const char *filepath)
+    {
+        if (!config || !filepath)
+            return false;
+
+        SB src = zero;
+        // Never overwrite an existing file that we could not read
+        if (fds_file_exists(filepath) == 0 &&
+            fds_file_read_to_sb(filepath, &src) != 0)
+        {
+            sb_free(&src);
+            return false;
+        }
+        SV original = sb_to_sv(&src);
+        const char *eol = "\n";
+        for (usize i = 1; i < original.count; i++)
+        {
+            if (original.data[i] == '\n')
+            {
+                eol = original.data[i - 1] == '\r' ? "\r\n" : "\n";
+                break;
+            }
+        }
+
+        da_foreach(IniSection, sec, config)
+        {
+            da_foreach(IniKV, kv, sec) { kv->save_state = 0; }
+        }
+
+        // Pass 1: mark the keys that are already in the file
+        SV text = original, full, line;
+        SV current = sv_from_cstr("GLOBAL");
+        while (ini_next_raw(&text, &full, &line))
+        {
+            if (ini_is_header(line))
+                current = ini_header_name(line);
+            else if (ini_is_kv(line))
+            {
+                SV key = sv_split_left(&line, '=');
+                sv_trim(&key);
+                da_foreach(IniSection, sec, config)
+                {
+                    if (!sv_eq(sec->name, current))
+                        continue;
+                    da_foreach(IniKV, kv, sec)
+                    {
+                        if (sv_eq(kv->key, key))
+                            kv->save_state = 1;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: rebuild the file. Blank lines and comments are held back, so
+        // new keys land right after the last key of their section.
+        SB out = zero;
+        SB held = zero;
+        text = original;
+        current = sv_from_cstr("GLOBAL");
+        while (ini_next_raw(&text, &full, &line))
+        {
+            if (line.count == 0 || line.data[0] == ';' || line.data[0] == '#')
+            {
+                sb_append_sv(&held, full);
+                continue;
+            }
+
+            if (ini_is_header(line))
+            {
+                ini_emit_new(&out, config, current, eol);
+                current = ini_header_name(line);
+            }
+            sb_append_sv(&out, sb_to_sv(&held));
+            held.count = 0;
+
+            if (!ini_is_kv(line))
+            {
+                sb_append_sv(&out, full);
+                continue;
+            }
+
+            SV rest = line;
+            SV key = sv_split_left(&rest, '=');
+            sv_trim(&key);
+            sv_trim(&rest);
+
+            IniKV *kv = ini_find(config, current, key);
+            if (!kv)
+                continue; // removed with ini_remove
+
+            bool first = kv->save_state == 1;
+            kv->save_state = 2;
+            if (!first || sv_eq(kv->value, rest))
+            {
+                sb_append_sv(&out, full); // unchanged: copy byte for byte
+                continue;
+            }
+
+            // Keep "key = " as it was written, replace only the value
+            usize pos = 0;
+            while (full.data[pos] != '=')
+                pos++;
+            pos++;
+            while (pos < full.count && (full.data[pos] == ' ' || full.data[pos] == '\t'))
+                pos++;
+            sb_append_sv(&out, sv_from_parts(full.data, pos));
+            sb_append_sv(&out, kv->value);
+            if (full.data[full.count - 1] == '\n')
+                sb_append(&out, eol);
+        }
+        ini_emit_new(&out, config, current, eol);
+        sb_append_sv(&out, sb_to_sv(&held));
+
+        // Sections that are not in the file at all
+        da_foreach(IniSection, sec, config)
+        {
+            bool has_new = false;
+            da_foreach(IniKV, kv, sec)
+            {
+                if (kv->save_state == 0)
+                    has_new = true;
+            }
+            if (!has_new)
+                continue;
+
+            if (!sv_eq_cstr(sec->name, "GLOBAL"))
+            {
+                if (out.count > 0)
+                {
+                    if (out.items[out.count - 1] != '\n')
+                        sb_append(&out, eol);
+                    sb_append(&out, eol);
+                }
+                sb_append(&out, "[");
+                sb_append_sv(&out, sec->name);
+                sb_append(&out, "]");
+                sb_append(&out, eol);
+            }
+            ini_emit_new(&out, config, sec->name, eol);
+        }
+
+        // Write to a temporary file first, then replace the original
+        SB tmp = zero;
+        sb_append(&tmp, filepath);
+        sb_append(&tmp, ".tmp");
+        sb_append_null(&tmp);
+
+        bool ok = fds_file_write_sb(tmp.items, &out) == 0;
+        if (ok)
+        {
+#ifdef _WIN32
+            // fds_rename cannot replace an existing file on Windows
+            ok = MoveFileExA(tmp.items, filepath, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+            ok = fds_rename(tmp.items, filepath) == 0;
+#endif
+            if (!ok)
+                fds_file_delete(tmp.items);
+        }
+
+        sb_free(&tmp);
+        sb_free(&held);
+        sb_free(&out);
+        sb_free(&src);
+        return ok;
+    }
+
     // INI parse fuctions End
     // ================================================================================================================
 
@@ -8456,6 +8846,27 @@ typedef struct
         p->kind = FDS_PATH_RELATIVE;
         p->drive = 0;
     }
+
+    bool fds_path_copy(FdsPath *dst, const FdsPath *src)
+    {
+        if (!dst || !src || dst == src)
+        return false;
+
+        memset(dst, 0, sizeof(*dst));
+        dst->kind = src->kind;
+        dst->drive = src->drive;
+
+        for (usize i = 0; i < src->parts.size; i++)
+        {
+        if (!sa_push(&dst->parts, src->parts.data[i]))
+        {
+            fds_path_free(dst);
+            return false;
+        }
+        }
+        return true;
+    }
+
 
     FdsPathError fds_path_parse(FdsPath *out, const char *str, FdsPathStyle style)
     {

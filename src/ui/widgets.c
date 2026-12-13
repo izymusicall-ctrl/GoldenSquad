@@ -327,15 +327,16 @@ void text_input(const App *app, Rectangle r, bool caret)
     blade_outline(r, theme.cut * 0.75f, theme.line, ColorLerp(theme.edge, theme.gold, hover));
 
     Rectangle box = inset(r, 14);
-    if (!app->nickname[0] && app->editing != EDIT_NICK)
+    if (!app->nickname.items[0] && app->editing != EDIT_NICK)
     {
         label(a->regular, "Your nickname", box, theme.body - 1, 0, theme.muted, ALIGN_LEFT);
         return;
     }
-    label(a->regular, app->nickname, box, theme.body - 1, 0, theme.ink, ALIGN_LEFT);
+    //TODO: fix this 
+    label(a->regular, sb_to_cstr((SB *)&app->nickname), box, theme.body - 1, 0, theme.ink, ALIGN_LEFT);
     if (caret)
     {
-        f32 width = MeasureTextEx(a->regular, app->nickname, theme.body - 1, 0).x;
+        f32 width = MeasureTextEx(a->regular, sb_to_cstr(&app->nickname), theme.body - 1, 0).x;
         DrawRectangleRec((Rectangle){box.x + fminf(width, box.width) + 2, r.y + (r.height - theme.body) / 2,
                                      2, theme.body},
                          theme.gold);

@@ -4,7 +4,7 @@
 
 // Opens the system folder dialog on a background thread so the launcher keeps
 // drawing while it is open. Only one dialog can be open at a time.
-bool folder_picker_begin(const char *start);
+bool folder_picker_begin(FdsPath *start);
 
 // Call every frame while a dialog may be open. Returns PICK_RUNNING until the
 // player closes it, then the outcome once (writing the folder to `out` on

@@ -117,7 +117,7 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
     eyebrow(&a->assets, TextFormat("launcher v%s%s", LAUNCHER_VERSION, status),
             (Rectangle){b.x + 192, b.y, 360, b.height}, theme.muted, ALIGN_LEFT);
 
-    identicon(l->avatar, a->nickname, a->anim.hover[NICK]);
+    identicon(l->avatar, (const char*)sb_to_cstr((SB *)&a->nickname), a->anim.hover[NICK]);
     text_input(a, l->nick, a->editing == EDIT_NICK && fmod(now - a->caret_epoch, 1.0) < 0.5);
     icon_button(l->settings, a->anim.hover[SETTINGS]);
 
@@ -161,7 +161,6 @@ static void draw_hero(const App *a, const Layout *l)
 
 static void draw_dock(const App *a, const Layout *l, f64 now)
 {
-
     const Rectangle d = l->dock;
     blade(d, theme.cut * 1.5f, Fade(theme.panel, 0.88f), Fade(theme.bg, 0.94f));
     blade_outline(d, theme.cut * 1.5f, theme.line, Fade(theme.edge, 0.85f));
@@ -223,7 +222,8 @@ static void draw_settings_modal(const App *a, const Layout *l, f64 now)
     Rectangle heading = {l->path.x, l->path.y - theme.row - theme.small, l->path.width, theme.row};
     eyebrow(&a->assets, "Install location", heading, theme.muted, ALIGN_LEFT);
     const bool editing = a->editing == EDIT_PATH;
-    path_field(&a->assets, l->path, a->draft_dir, editing, editing && fmod(now - a->caret_epoch, 1.0) < 0.5,
+    const char *path = a->draft_path_text.items ? a->draft_path_text.items : "";
+    path_field(&a->assets, l->path, path, editing, editing && fmod(now - a->caret_epoch, 1.0) < 0.5,
                a->anim.hover[PATH]);
     ghost_button(&a->assets, l->browse, a->picking ? "Waiting..." : "Browse", a->anim.hover[BROWSE], !a->picking);
     ghost_button(&a->assets, l->path_reset, "Default", a->anim.hover[PATH_RESET], true);

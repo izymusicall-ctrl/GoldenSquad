@@ -12,12 +12,11 @@
 bool app_init(App *a)
 {
     assets_locate();
-    *a = (App){
-        .nickname =  "GoldenPlayer",
-        .ram =       RAM_DEFAULT,
-        .draft_ram = RAM_DEFAULT
-    };
-    if (!platform_default_install_dir(a->install_dir, sizeof(a->install_dir)))
+    a->nickname =  sb_from_cstr("GoldenPlayer");
+    a->draft_path_text = sb_from_cstr("");
+    a->ram =       RAM_DEFAULT;
+    a->draft_ram = RAM_DEFAULT;
+    if (!fds_path_user_config_dir(&a->install_dir))
         fds_log(FWARN, "No default install folder, the player has to choose one");
     settings_load(a);
     
@@ -41,6 +40,9 @@ void app_shutdown(App *a)
 {
     DisableEventWaiting();
     settings_save(a);
+    sb_free(&a->draft_path_text);
+    fds_path_free(&a->install_dir);
+    fds_path_free(&a->draft_dir);
     folder_picker_shutdown();
     updater_shutdown();
     news_unload(&a->feed);
@@ -49,7 +51,7 @@ void app_shutdown(App *a)
 }
 int main(void)
 {
-    App a;
+    App a zeroe;
     if (!app_init(&a))
         return 1;
 

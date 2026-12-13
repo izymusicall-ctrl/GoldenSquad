@@ -99,46 +99,6 @@ static bool xdg_dir(char *out, usize cap, const char *xdg_var, const char *fallb
     return join_path(base, sizeof(base), home, fallback) && join_path(out, cap, base, "goldensquad");
 }
 
-bool platform_config_dir(char *out, usize cap)
-{
-    FDS_ASSERT(out && cap > 0, "Invalid arguments to platform_config_dir()");
-    if (!xdg_dir(out, cap, "XDG_CONFIG_HOME", ".config"))
-        return false;
-    return fds_dir_create_all(out) == 0;
-}
-
-bool platform_default_install_dir(char *out, usize cap)
-{
-    FDS_ASSERT(out && cap > 0, "Invalid arguments to platform_default_install_dir()");
-    return xdg_dir(out, cap, "XDG_DATA_HOME", ".local/share");
-}
-
-bool platform_normalize_dir(const char *in, char *out, usize cap)
-{
-    FDS_ASSERT(in && out && cap > 0, "Invalid arguments to platform_normalize_dir()");
-    while (*in == ' ' || *in == '\t')
-        in++;
-
-    s32 n;
-    if (in[0] == '~' && (in[1] == '/' || in[1] == '\0'))
-    {
-        const char *home = getenv("HOME");
-        if (!home || home[0] != '/')
-            return false;
-        n = snprintf(out, cap, "%s%s", home, in + 1);
-    }
-    else
-    {
-        n = snprintf(out, cap, "%s", in);
-    }
-    if (n <= 0 || (usize)n >= cap || out[0] != '/')
-        return false;
-
-    usize len = (usize)n;
-    while (len > 1 && (out[len - 1] == '/' || out[len - 1] == ' ' || out[len - 1] == '\t'))
-        out[--len] = '\0';
-    return true;
-}
 
 static bool find_program(const char *name)
 {

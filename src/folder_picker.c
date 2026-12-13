@@ -20,13 +20,14 @@ static s32 picker_thread(void *arg)
     return 0;
 }
 
-bool folder_picker_begin(const char *start)
+bool folder_picker_begin(FdsPath *start)
 {
     FDS_ASSERT(start, "Invalid arguments to folder_picker_begin()");
     if (picker.active)
         return true;
-
-    snprintf(picker.start, sizeof(picker.start), "%s", start);
+    char *path = fds_path_format(start, FDS_PATH_NATIVE);
+    snprintf(picker.start, sizeof(picker.start), "%s", path);
+    fds_free(path);
     picker.chosen[0] = '\0';
     fds_atomic_store_s32(&picker.result, PICK_RUNNING);
     if (!fds_thread_create(&picker.thread, picker_thread, &picker))
