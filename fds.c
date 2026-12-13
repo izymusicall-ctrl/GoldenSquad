@@ -385,9 +385,10 @@ void build_incremental(Config *config, Sources *sources, da_SV *headers)
             sa_push_sv(&cmd, sources->items[i].object_file);
 
         add_platform_libraries(&cmd);
+        #ifdef _WIN32
         sa_pushm(&cmd, "-static", "-static-libgcc");
         sa_pushm(&cmd, "-o", EXE_PATH);
-
+        #endif
         char *command = fds_cmd_render(&cmd);
         fds_log(FINFO, "%s", command);
 
