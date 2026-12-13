@@ -386,9 +386,9 @@ void build_incremental(Config *config, Sources *sources, da_SV *headers)
 
         add_platform_libraries(&cmd);
         #ifdef _WIN32
-        sa_pushm(&cmd, "-static", "-static-libgcc");
-        sa_pushm(&cmd, "-o", EXE_PATH);
+            sa_pushm(&cmd, "-static", "-static-libgcc");
         #endif
+        sa_pushm(&cmd, "-o", EXE_PATH);
         char *command = fds_cmd_render(&cmd);
         fds_log(FINFO, "%s", command);
 
@@ -497,11 +497,11 @@ int main(int argc, char **argv)
 
     if (config.run_program_after_build)
     {
-#ifdef _WIN32
-        fds_cmd_run_detached(EXE_PATH);
-#else
-        fds_cmd_run_detached("./" EXE_PATH);
-#endif
+    #ifdef _WIN32
+            fds_cmd_run_detached(EXE_PATH);
+    #else
+            fds_cmd_run_detached("./" EXE_PATH);
+    #endif
     }
 
     return 0;
