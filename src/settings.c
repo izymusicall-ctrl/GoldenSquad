@@ -19,6 +19,19 @@ static char *settings_ini_path(void)
     return path;
 }
 
+bool settings_default_install_dir(FdsPath *out)
+{
+    FDS_ASSERT(out, "Invalid arguments to settings_default_install_dir()");
+    char dir[PATH_CAP];
+    if (!platform_data_dir(dir, sizeof(dir)) || fds_path_parse(out, dir, FDS_PATH_NATIVE) != FDS_PATH_OK)
+    {
+        fds_path_free(out);
+        return false;
+    }
+    fds_path_normalize(out);
+    return true;
+}
+
 static bool valid_nickname(SV nick)
 {
     if (nick.count > NICK_LIMIT)
@@ -30,6 +43,35 @@ static bool valid_nickname(SV nick)
             return false;
     }
     return true;
+}
+
+static bool valid_token(SV token)
+{
+    if (token.count != AUTH_TOKEN_SIZE - 1)
+        return false;
+    for (usize i = 0; i < token.count; i++)
+    {
+        char c = token.data[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
+}
+
+// The session from the last sign-in. All three parts or none: a token is only
+// good for its own name on its own server.
+static void load_account(const IniConfig *ini, Account *out)
+{
+    SV name = ini_get(ini, "Account", "name");
+    SV token = ini_get(ini, "Account", "token");
+    SV server = ini_get(ini, "Account", "server");
+    if (name.count == 0 || !valid_nickname(name) || !valid_token(token) || server.count == 0 ||
+        server.count >= sizeof(out->server))
+        return;
+    *out = (Account){0};
+    memcpy(out->name, name.data, name.count);
+    memcpy(out->token, token.data, token.count);
+    memcpy(out->server, server.data, server.count);
 }
 
 void settings_load(App *a)
@@ -88,6 +130,7 @@ void settings_load(App *a)
         fds_free(dir_str);
     }
 
+    load_account(&ini, &a->account);
     ini_free(&ini);
 }
 
@@ -130,6 +173,20 @@ bool settings_save(const App *a)
     }
     ini_set(&ini, "User", "install_dir", install_str);
     fds_free(install_str);
+
+    // Never the password: the token stands in for it until the player signs out.
+    if (a->account.name[0])
+    {
+        ini_set(&ini, "Account", "name", a->account.name);
+        ini_set(&ini, "Account", "token", a->account.token);
+        ini_set(&ini, "Account", "server", a->account.server);
+    }
+    else
+    {
+        ini_remove(&ini, "Account", "name");
+        ini_remove(&ini, "Account", "token");
+        ini_remove(&ini, "Account", "server");
+    }
 
     bool ok = ini_save(&ini, config_file);
     if (!ok)

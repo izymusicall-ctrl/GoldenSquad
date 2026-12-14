@@ -1,4 +1,5 @@
 #include "updater.h"
+#include "files.h"
 #include "version.h"
 #include "fds.h"
 #include "fds_ext_http.h"
@@ -86,12 +87,6 @@ static bool on_progress(void *user, u64 downloaded, u64 total)
     up.status.speed = elapsed > 0.25 ? (f64)downloaded / elapsed : 0;
     fds_mutex_unlock(&up.lock);
     return fds_atomic_load_s32(&up.cancel) == 0;
-}
-
-static bool join_path(char *out, usize cap, const char *a, const char *b)
-{
-    s32 n = snprintf(out, cap, "%s/%s", a, b);
-    return n > 0 && (usize)n < cap;
 }
 
 // "v1.2.3" or "1.2.3" -> {1, 2, 3}. Missing parts count as 0.
@@ -256,32 +251,6 @@ static bool unpack(const char *archive, const char *files)
     return ok;
 }
 
-// Lists every file under `root`, as paths relative to it, into `out`.
-static void collect_files(const char *root, const char *relative, StringArray *out)
-{
-    char dir[PATH_CAP];
-    if (relative[0] ? !join_path(dir, sizeof(dir), root, relative) : snprintf(dir, sizeof(dir), "%s", root) <= 0)
-        return;
-    FdsDirIter iter;
-    if (fds_dir_iter_open(dir, &iter) != 0)
-        return;
-    SV name;
-    s32 is_dir = 0;
-    while (fds_dir_iter_next(&iter, &name, &is_dir) == 0)
-    {
-        char child[PATH_CAP];
-        s32 n = relative[0] ? snprintf(child, sizeof(child), "%s/%.*s", relative, (s32)name.count, name.data)
-                            : snprintf(child, sizeof(child), "%.*s", (s32)name.count, name.data);
-        if (n <= 0 || (usize)n >= sizeof(child))
-            continue;
-        if (is_dir)
-            collect_files(root, child, out);
-        else
-            sa_push(out, child);
-    }
-    fds_dir_iter_close(&iter);
-}
-
 static bool contains(const StringArray *list, const char *item)
 {
     for (usize i = 0; i < list->size; i++)
@@ -296,11 +265,11 @@ static bool contains(const StringArray *list, const char *item)
 static void remove_stale_assets(const StringArray *shipped)
 {
     StringArray installed zeroe;
-    collect_files(up.app_dir, "assets", &installed);
+    files_collect(up.app_dir, "assets", &installed);
     for (usize i = 0; i < installed.size; i++)
     {
         char path[PATH_CAP];
-        if (contains(shipped, installed.data[i]) || !join_path(path, sizeof(path), up.app_dir, installed.data[i]))
+        if (contains(shipped, installed.data[i]) || !files_join(path, sizeof(path), up.app_dir, installed.data[i]))
             continue;
         char item[PATH_CAP];
         snprintf(item, sizeof(item), "Removing %s", installed.data[i]);
@@ -314,7 +283,7 @@ static void remove_stale_assets(const StringArray *shipped)
 static bool install(const char *files)
 {
     StringArray list zeroe;
-    collect_files(files, "", &list);
+    files_collect(files, "", &list);
 
     // The new executable goes last, so a failure part way leaves a launcher
     // that still starts.
@@ -345,7 +314,7 @@ static bool install(const char *files)
     {
         set_progress((s64)i, 0, list.data[i]);
         char src[PATH_CAP], dst[PATH_CAP];
-        ok = join_path(src, sizeof(src), files, list.data[i]) && join_path(dst, sizeof(dst), up.app_dir, list.data[i]);
+        ok = files_join(src, sizeof(src), files, list.data[i]) && files_join(dst, sizeof(dst), up.app_dir, list.data[i]);
         if (ok)
         {
             fds_dir_create_parents(dst);
@@ -369,8 +338,8 @@ static s32 updater_thread(void *arg)
     set_stage(UPDATE_CHECKING, NULL, 0);
 
     char work[PATH_CAP], archive[PATH_CAP], files[PATH_CAP];
-    if (!join_path(work, sizeof(work), up.app_dir, ".update") ||
-        !join_path(archive, sizeof(archive), work, UPDATE_ASSET) || !join_path(files, sizeof(files), work, "files"))
+    if (!files_join(work, sizeof(work), up.app_dir, ".update") ||
+        !files_join(archive, sizeof(archive), work, UPDATE_ASSET) || !files_join(files, sizeof(files), work, "files"))
     {
         fail("The launcher folder path is too long");
         return 0;
@@ -431,7 +400,7 @@ void updater_start(const char *app_dir)
     while (len > 1 && (up.app_dir[len - 1] == '/' || up.app_dir[len - 1] == '\\'))
         up.app_dir[--len] = '\0';
     char assets[PATH_CAP];
-    if (!join_path(assets, sizeof(assets), up.app_dir, "assets") || fds_dir_exists(assets) != 0)
+    if (!files_join(assets, sizeof(assets), up.app_dir, "assets") || fds_dir_exists(assets) != 0)
     {
         fds_log(FINFO, "Development layout (no assets/ beside the executable): updates are off");
         return;

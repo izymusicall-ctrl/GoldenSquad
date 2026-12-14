@@ -6,6 +6,7 @@
 #include "platforms/platform.h"
 
 #define NICK_LIMIT     16
+#define PASSWORD_LIMIT 128 // bytes of UTF-8
 #define RAM_DEFAULT    4096
 #define RAM_MIN        2048
 #define RAM_MAX        16384
@@ -24,6 +25,9 @@
 
 #define ASSET_PATH_CAPACITY 4096
 
+#define AUTH_SERVER_CAP 256 // "http://example.org:25566", see pack.h
+#define AUTH_TOKEN_SIZE 65  // 64 hex characters and '\0'
+
 
 
 typedef struct {
@@ -37,8 +41,9 @@ typedef struct
 {
     const char *name;
     const char *version;
-    const char *id;
+    const char *id;   // folder of this build inside the install folder
     const char *icon; // NULL or missing file: build_card draws a fallback glyph
+    const char *pack; // URL of the build's pack.json, NULL while it is not published
 } Build;
 // One file in assets/news. See README.md for the file format.
 typedef struct
@@ -90,17 +95,51 @@ typedef struct
 
 typedef enum
 {
+    TASK_IDLE,
+    TASK_RUNNING,
+    TASK_PLAYING, // the work started a game and waits for it to close
+    TASK_DONE,
+    TASK_FAILED,
+} TaskState;
+
+// Progress of background work such as preparing and starting a build. Like
+// UpdateStatus, the worker owns the original and the UI reads a copy.
+typedef struct
+{
+    TaskState state;
+    char stage[64];  // the current step, for the player: "Downloading Minecraft"
+    char item[256];  // file being checked or downloaded
+    s64 done, total; // progress of the current step
+    bool bytes;      // done and total count bytes rather than files
+    char error[256];
+} TaskStatus;
+
+// A session on a build's account server (auth.h). The token stands in for
+// the password; it is only good for `name` on `server`.
+typedef struct
+{
+    char name[NICK_LIMIT + 1];
+    char token[AUTH_TOKEN_SIZE];
+    char server[AUTH_SERVER_CAP];
+} Account;
+
+typedef enum
+{
     EDIT_NONE,
     EDIT_NICK,
+    EDIT_PASSWORD,
+    EDIT_REPEAT, // the password again, when creating an account
     EDIT_PATH,
 } EditField;
 
 typedef enum
 {
     READY,
-    PREPARING,
-    PREPARED,
-    NEED_NICK
+    PREPARING,     // installing or updating the selected build, then starting it
+    PLAYING,       // the game runs and the launcher window is hidden until it closes
+    NEED_PASSWORD, // the build's server has accounts and there is no session for this nickname
+    UNAVAILABLE,   // the selected build has no published pack yet
+    LAUNCH_FAILED, // TaskStatus.error says why
 } LauncherState;
 
 
@@ -117,6 +156,7 @@ typedef struct {
     f32 dock;
     f32 input;
     f32 nick_width;
+    f32 account_width;
     f32 icon_button;
     f32 news;
     f32 news_width;
@@ -126,6 +166,8 @@ typedef struct {
     f32 thumb;
     f32 modal_width;
     f32 modal_height;
+    f32 account_window_width;
+    f32 account_window_height;
     f32 reader_width;
     f32 reader_list;
     f32 reader_item;
@@ -147,10 +189,12 @@ typedef struct {
 
 typedef struct
 {
-    Rectangle window, topbar, brand, avatar, nick, settings;
+    Rectangle window, topbar, brand, brand_status, avatar, nick, account, settings;
     Rectangle badge, coin, title, tagline, news[NEWS_COUNT];
     Rectangle dock, builds_header, builds[BUILD_COUNT], status, play;
     Rectangle modal, slider, path, browse, path_reset, settings_hint, save;
+    Rectangle account_window, account_close, account_login_tab, account_register_tab, account_nick, account_password,
+        account_repeat, account_hint, account_submit;
     Rectangle reader, reader_close, reader_list, reader_body;
     Rectangle update, update_coin, update_item, update_progress, update_notes, update_retry, update_skip;
     Rectangle splash_coin, splash_title, splash_tagline, splash_progress, splash_status;
@@ -159,7 +203,8 @@ typedef struct
 typedef enum
 {
     NONE,
-    NICK,
+    NICK,    // the nickname in the top bar, opens the account window
+    ACCOUNT, // "Sign in", or "Sign out" with a saved session
     BUILD_FIRST,
     BUILD_LAST = BUILD_FIRST + BUILD_COUNT - 1,
     NEWS_FIRST,
@@ -172,6 +217,14 @@ typedef enum
     BROWSE,
     PATH_RESET,
     SAVE,
+    // Account window
+    ACCOUNT_CLOSE,
+    ACCOUNT_LOGIN_TAB,
+    ACCOUNT_REGISTER_TAB,
+    ACCOUNT_NICK,
+    ACCOUNT_PASSWORD,
+    ACCOUNT_REPEAT,
+    ACCOUNT_SUBMIT,
     // News reader
     READER_CLOSE,
     READER_ITEM_FIRST,
@@ -195,6 +248,16 @@ typedef struct
     Assets assets;
     NewsFeed feed;
     SB nickname;
+    SB password; // typed for the next sign-in, wiped once it succeeds; never saved
+    Account account; // the saved session, empty name when there is none
+
+    // Account window: signs in, or creates an account; Play then uses the session.
+    bool account_window;
+    bool signing_in;      // signin.h is asking the server
+    bool account_offered; // it opened once at start for a player without a session
+    bool registering;     // the "Create account" tab
+    SB password_repeat;   // wiped like `password`
+    char account_error[256];
     usize selected;
     s32 ram;
     FdsPath install_dir;
@@ -226,6 +289,7 @@ typedef struct
     bool waiting;
     Control held;
     LauncherState state;
+    TaskStatus task;
     f32 progress;
     f64 caret_epoch;
     Animation anim;
@@ -245,4 +309,7 @@ bool app_update(App *app, const Layout *layout, f32 dt);
 bool update_window_visible(const App *app);
 // Whether the update check has an answer: up to date, updating, failed or off.
 bool update_checked(const App *app);
+// Whether the saved session belongs to the nickname being entered, so no
+// password is needed.
+bool app_signed_in(const App *app);
 #endif

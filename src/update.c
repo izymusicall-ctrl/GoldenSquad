@@ -4,6 +4,9 @@
 #include "settings.h"
 #include "folder_picker.h"
 #include "updater.h"
+#include "game.h"
+#include "auth.h"
+#include "signin.h"
 #include <math.h>
 #include <string.h>
 
@@ -13,6 +16,7 @@ typedef enum
 {
     LAYER_MAIN,
     LAYER_SETTINGS,
+    LAYER_ACCOUNT,
     LAYER_READER,
     LAYER_UPDATE,
     LAYER_SPLASH,
@@ -21,8 +25,9 @@ typedef enum
 static UiLayer layer_of(Control c)
 {
     if (c >= UPDATE_RETRY) return LAYER_UPDATE;
-    if (c >= READER_CLOSE) return LAYER_READER;
-    if (c >= SLIDER)       return LAYER_SETTINGS;
+    if (c >= READER_CLOSE)  return LAYER_READER;
+    if (c >= ACCOUNT_CLOSE) return LAYER_ACCOUNT;
+    if (c >= SLIDER)        return LAYER_SETTINGS;
     return LAYER_MAIN;
 }
 
@@ -51,11 +56,17 @@ bool update_checked(const App *a)
     return a->update.stage != UPDATE_IDLE && a->update.stage != UPDATE_CHECKING;
 }
 
+bool app_signed_in(const App *a)
+{
+    return a->account.name[0] && a->nickname.items && !strcmp(a->account.name, a->nickname.items);
+}
+
 static UiLayer top_layer(const App *a)
 {
     if (a->splash || a->anim.open < 1) return LAYER_SPLASH;
     if (update_window_visible(a)) return LAYER_UPDATE;
     if (a->reader) return LAYER_READER;
+    if (a->account_window) return LAYER_ACCOUNT;
     if (a->modal)  return LAYER_SETTINGS;
     return LAYER_MAIN;
 }
@@ -107,11 +118,31 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
             return SAVE;
         return NONE;
     }
+    case LAYER_ACCOUNT:
+    {
+        const struct
+        {
+            Rectangle r;
+            Control control;
+        } targets[] = {
+            {l->account_close, ACCOUNT_CLOSE},       {l->account_login_tab, ACCOUNT_LOGIN_TAB},
+            {l->account_register_tab, ACCOUNT_REGISTER_TAB}, {l->account_nick, ACCOUNT_NICK},
+            {l->account_password, ACCOUNT_PASSWORD}, {l->account_repeat, ACCOUNT_REPEAT},
+            {l->account_submit, ACCOUNT_SUBMIT},
+        };
+        for (usize i = 0; i < array_len(targets); i++)
+            if (CheckCollisionPointRec(mouse, targets[i].r) && (targets[i].control != ACCOUNT_REPEAT || a->registering))
+                return targets[i].control;
+        return NONE;
+    }
     case LAYER_MAIN:
         break;
     }
-    if (CheckCollisionPointRec(mouse, l->nick))
+    // A start in progress still uses the account, so it stays until the start is over.
+    if (CheckCollisionPointRec(mouse, l->nick) && a->state != PREPARING && !a->signing_in)
         return NICK;
+    if (CheckCollisionPointRec(mouse, l->account) && a->state != PREPARING && !a->signing_in)
+        return ACCOUNT;
     if (CheckCollisionPointRec(mouse, l->settings))
         return SETTINGS;
     if (CheckCollisionPointRec(mouse, l->play) && a->state != PREPARING)
@@ -131,6 +162,12 @@ static bool nickname_char(s32 ch)
 }
 
 static bool path_char(s32 ch)
+{
+    return ch >= 0x20 && ch != 0x7F;
+}
+
+// Anything printable: the account server decides what makes a good password.
+static bool password_char(s32 ch)
 {
     return ch >= 0x20 && ch != 0x7F;
 }
@@ -171,6 +208,79 @@ static void start_editing(App *a, EditField field)
 {
     a->editing = field;
     a->caret_epoch = GetTime();
+}
+
+static void clear_password(App *a)
+{
+    auth_wipe(a->password.items, a->password.capacity);
+    a->password.count = 0;
+    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
+    a->password_repeat.count = 0;
+}
+
+// Opens the account window on the sign-in or the create-account tab, with
+// `error` (the server's answer to the last try) or no message.
+static void open_account(App *a, bool registering, const char *error)
+{
+    a->account_window = true;
+    a->registering = registering;
+    snprintf(a->account_error, sizeof(a->account_error), "%s", error ? error : "");
+    start_editing(a, a->nickname.count >= 3 ? EDIT_PASSWORD : EDIT_NICK);
+}
+
+static bool same_account(const Account *x, const Account *y)
+{
+    return !strcmp(x->name, y->name) && !strcmp(x->token, y->token) && !strcmp(x->server, y->server);
+}
+
+// Ends the saved session: the server revokes the token in the background and
+// the next Play asks for the password again.
+static void sign_out(App *a)
+{
+    auth_logout_start(&a->account);
+    auth_wipe(&a->account, sizeof(a->account));
+    settings_save(a);
+    if (a->state == NEED_PASSWORD)
+        a->state = READY;
+}
+
+// Keeps what Play learned about the account. A new session replaces the
+// saved one and the password it took is wiped; a session the server no
+// longer accepts is forgotten and the password field asks for the password.
+static void follow_account(App *a, const GameAccount *account)
+{
+    switch (account->event)
+    {
+    case GAME_ACCOUNT_NONE:
+        return;
+    case GAME_ACCOUNT_SIGNED_IN:
+        clear_password(a);
+        a->account_window = false;
+        if (a->editing == EDIT_PASSWORD || a->editing == EDIT_REPEAT)
+            a->editing = EDIT_NONE;
+        // The server spells the name its own way, the launcher follows it.
+        if (strcmp(sb_to_cstr(&a->nickname), account->account.name) != 0)
+        {
+            sb_free(&a->nickname);
+            a->nickname = sb_from_cstr(account->account.name);
+        }
+        if (!same_account(&a->account, &account->account))
+        {
+            a->account = account->account;
+            settings_save(a);
+        }
+        return;
+    case GAME_ACCOUNT_NEED_PASSWORD:
+        // No session, or one the server no longer accepts: sign in again.
+        if (app_signed_in(a))
+        {
+            auth_wipe(&a->account, sizeof(a->account));
+            settings_save(a);
+        }
+        a->state = NEED_PASSWORD;
+        open_account(a, false, a->task.error);
+        return;
+    }
 }
 
 static bool parse_install_path(const char *text, FdsPath *path)
@@ -246,12 +356,168 @@ static void save_settings(App *a)
         return;
     }
 
+    // The installed game moves along, so nothing is downloaded twice.
+    char *old_dir = fds_path_format(&a->install_dir, FDS_PATH_NATIVE);
+    const char *error = NULL;
+    if (old_dir && a->state == PREPARING)
+        error = "Wait until the game has started";
+    else if (old_dir && !game_move_install(old_dir, dir))
+        error = "Cannot move the installed game there, pick a folder on the same disk";
+    fds_free(old_dir);
     fds_free(dir);
+    if (error)
+    {
+        a->settings_error = error;
+        fds_path_free(&install_dir);
+        return;
+    }
     fds_path_free(&a->install_dir);
     a->install_dir = install_dir;
     a->ram = a->draft_ram;
     a->modal = false;
     a->editing = EDIT_NONE;
+    settings_save(a);
+}
+
+// Follows Play: the progress while preparing, then the game. The window hides
+// while the game runs (main() stops drawing then) and comes back when it
+// closes, or when it could not start.
+static void follow_game(App *a)
+{
+    GameAccount account;
+    game_poll(&a->task, &account);
+    // No total means a step whose length is unknown, shown as a spinner.
+    a->progress = a->task.total > 0 ? fminf(1, (f32)a->task.done / (f32)a->task.total) : -1;
+    const bool ended = a->task.state == TASK_DONE || a->task.state == TASK_FAILED;
+    if (a->task.state == TASK_PLAYING && a->state != PLAYING)
+    {
+        a->state = PLAYING;
+        a->progress = 0;
+        SetWindowState(FLAG_WINDOW_HIDDEN);
+    }
+    else if (ended)
+    {
+        if (a->state == PLAYING)
+        {
+            ClearWindowState(FLAG_WINDOW_HIDDEN);
+            SetWindowFocused();
+        }
+        a->state = a->task.state == TASK_DONE ? READY : LAUNCH_FAILED;
+        a->progress = 0;
+    }
+    // After the state: a start that needs the password ends in NEED_PASSWORD.
+    follow_account(a, &account);
+}
+
+// Starts preparing and then starting the selected build; app_update()
+// follows the progress.
+static void play(App *a)
+{
+    const Build *build = &builds[a->selected];
+    if (!build->pack)
+    {
+        a->state = UNAVAILABLE;
+        return;
+    }
+    char *root = fds_path_format(&a->install_dir, FDS_PATH_NATIVE);
+    if (!root)
+    {
+        a->state = LAUNCH_FAILED;
+        snprintf(a->task.error, sizeof(a->task.error), "Choose an install folder in the settings");
+        return;
+    }
+    game_start(build->pack, root, build->id, sb_to_cstr(&a->nickname), app_signed_in(a) ? &a->account : NULL,
+               a->ram);
+    fds_free(root);
+    a->state = PREPARING;
+}
+
+// The pack.json that names the account server: the selected build's, or the
+// first build that has one.
+static const char *account_pack(const App *a)
+{
+    if (builds[a->selected].pack)
+        return builds[a->selected].pack;
+    for (usize i = 0; i < BUILD_COUNT; i++)
+        if (builds[i].pack)
+            return builds[i].pack;
+    return NULL;
+}
+
+// Checks what can be checked here, then asks the server in the background;
+// follow_sign_in() keeps the session. Nothing starts the game.
+static void submit_account(App *a)
+{
+    if (a->signing_in)
+        return;
+    const char *pack = account_pack(a);
+    const char *error = NULL;
+    EditField fix = EDIT_NONE;
+    if (a->nickname.count < 3)
+    {
+        error = "The nickname needs 3 to 16 letters, digits or _";
+        fix = EDIT_NICK;
+    }
+    else if (a->password.count == 0)
+    {
+        error = "Enter your password";
+        fix = EDIT_PASSWORD;
+    }
+    else if (a->registering && a->password.count < 6)
+    {
+        error = "The password needs at least 6 characters";
+        fix = EDIT_PASSWORD;
+    }
+    else if (a->registering && strcmp(sb_to_cstr(&a->password), sb_to_cstr(&a->password_repeat)) != 0)
+    {
+        error = "The passwords do not match, type the second one again";
+        auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
+        a->password_repeat.count = 0;
+        fix = EDIT_REPEAT;
+    }
+    else if (!pack)
+        error = "No build has a server with accounts yet";
+    if (error)
+    {
+        snprintf(a->account_error, sizeof(a->account_error), "%s", error);
+        if (fix != EDIT_NONE)
+            start_editing(a, fix);
+        return;
+    }
+    signin_start(pack, sb_to_cstr(&a->nickname), sb_to_cstr(&a->password), a->registering);
+    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
+    a->password_repeat.count = 0;
+    a->account_error[0] = '\0';
+    a->editing = EDIT_NONE;
+    a->signing_in = true;
+}
+
+// Keeps the session the account window got. A refusal comes back into the
+// window, with the password to type again.
+static void follow_sign_in(App *a)
+{
+    SignIn result;
+    signin_poll(&result);
+    if (result.state != TASK_DONE && result.state != TASK_FAILED)
+        return;
+    a->signing_in = false;
+    clear_password(a);
+    if (result.state == TASK_FAILED)
+    {
+        snprintf(a->account_error, sizeof(a->account_error), "%s", result.error);
+        if (a->account_window)
+            start_editing(a, EDIT_PASSWORD);
+        return;
+    }
+    // The server's spelling of the name is the one the game must use.
+    sb_free(&a->nickname);
+    a->nickname = sb_from_cstr(result.account.name);
+    a->account = result.account;
+    auth_wipe(&result.account, sizeof(result.account));
+    a->account_window = false;
+    a->editing = EDIT_NONE;
+    if (a->state == NEED_PASSWORD)
+        a->state = READY;
     settings_save(a);
 }
 
@@ -286,6 +552,31 @@ static void activate(App *a, Control c)
     else if (c == READER_CLOSE)
     {
         a->reader = false;
+    }
+    else if (c == NICK)
+    {
+        open_account(a, false, NULL);
+    }
+    else if (c == ACCOUNT)
+    {
+        if (app_signed_in(a))
+            sign_out(a);
+        else
+            open_account(a, false, NULL);
+    }
+    else if (c == ACCOUNT_CLOSE)
+    {
+        a->account_window = false;
+        a->editing = EDIT_NONE;
+    }
+    else if ((c == ACCOUNT_LOGIN_TAB || c == ACCOUNT_REGISTER_TAB) && !a->signing_in)
+    {
+        a->registering = c == ACCOUNT_REGISTER_TAB;
+        a->account_error[0] = '\0';
+    }
+    else if (c == ACCOUNT_SUBMIT)
+    {
+        submit_account(a);
     }
     else if (c == SETTINGS)
     {
@@ -324,7 +615,7 @@ static void activate(App *a, Control c)
     {
         a->settings_error = NULL;
         FdsPath path zeroe;
-        if (!fds_path_user_config_dir(&path))
+        if (!settings_default_install_dir(&path))
             a->settings_error = "No default folder on this system, enter one";
         else
         {
@@ -340,9 +631,13 @@ static void activate(App *a, Control c)
     else if (c == PLAY)
     {
         a->progress = 0;
-        a->state = a->nickname.items[0] ? PREPARING : NEED_NICK;
-        if (a->state == NEED_NICK)
-            start_editing(a, EDIT_NICK);
+        // Without a session the account window asks first, then plays.
+        if (!builds[a->selected].pack)
+            a->state = UNAVAILABLE;
+        else if (app_signed_in(a))
+            play(a);
+        else
+            open_account(a, false, NULL);
     }
 }
 
@@ -484,6 +779,8 @@ bool app_update(App *a, const Layout *l, f32 dt)
             a->editing = EDIT_NONE;
         else if (a->reader)
             a->reader = false;
+        else if (a->account_window)
+            a->account_window = false;
         else
             a->modal = false;
         a->held = NONE;
@@ -494,8 +791,12 @@ bool app_update(App *a, const Layout *l, f32 dt)
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
         {
             a->held = hover;
-            if (hover == NICK)
+            if (hover == ACCOUNT_NICK)
                 start_editing(a, EDIT_NICK);
+            else if (hover == ACCOUNT_PASSWORD)
+                start_editing(a, EDIT_PASSWORD);
+            else if (hover == ACCOUNT_REPEAT)
+                start_editing(a, EDIT_REPEAT);
             else if (hover != PATH)
                 a->editing = EDIT_NONE;
         }
@@ -510,19 +811,33 @@ bool app_update(App *a, const Layout *l, f32 dt)
                 activate(a, hover);
             a->held = NONE;
         }
-        if (a->editing == EDIT_NICK && top_layer(a) == LAYER_MAIN)
-            edit_text(a, &a->nickname, NICK_LIMIT, nickname_char);
+        if (top_layer(a) == LAYER_ACCOUNT)
+        {
+            // Tab walks the fields of the open tab; Enter anywhere signs in.
+            if (IsKeyPressed(KEY_TAB))
+            {
+                const EditField next[] = {[EDIT_NONE] = EDIT_NICK, [EDIT_NICK] = EDIT_PASSWORD,
+                                          [EDIT_PASSWORD] = a->registering ? EDIT_REPEAT : EDIT_NICK,
+                                          [EDIT_REPEAT] = EDIT_NICK, [EDIT_PATH] = EDIT_NICK};
+                start_editing(a, next[a->editing]);
+            }
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
+                submit_account(a);
+            else if (a->editing == EDIT_NICK)
+                edit_text(a, &a->nickname, NICK_LIMIT, nickname_char);
+            else if (a->editing == EDIT_PASSWORD)
+                edit_text(a, &a->password, PASSWORD_LIMIT, password_char);
+            else if (a->editing == EDIT_REPEAT)
+                edit_text(a, &a->password_repeat, PASSWORD_LIMIT, password_char);
+        }
         if (a->editing == EDIT_PATH && a->modal)
             edit_text(a, &a->draft_path_text, PATH_CAP - 1, path_char);
         update_reader_scroll(a, l, mouse);
     }
-    if (a->state == PREPARING)
-    {
-        const f32 preview_seconds = 2.0f;
-        a->progress = fminf(1, a->progress + dt / preview_seconds);
-        if (a->progress >= 1)
-            a->state = PREPARED;
-    }
+    if (a->state == PREPARING || a->state == PLAYING)
+        follow_game(a);
+    if (a->signing_in)
+        follow_sign_in(a);
 
     // The logo coin only spins while the launcher has focus, so an unfocused
     // window can still fall back to event waiting and stay idle.
@@ -532,6 +847,14 @@ bool app_update(App *a, const Layout *l, f32 dt)
         a->anim.coin = fmodf(a->anim.coin + dt * theme.coin_speed, 2 * PI);
     moving = moving || focused;
 
+    // A player without a session is asked once, as soon as the launcher shows.
+    if (!a->account_offered && top_layer(a) == LAYER_MAIN)
+    {
+        a->account_offered = true;
+        if (!app_signed_in(a))
+            open_account(a, false, NULL);
+    }
+
     const UiLayer layer = top_layer(a);
     for (s32 i = 1; i < CONTROL_COUNT; i++)
     {
@@ -540,7 +863,9 @@ bool app_update(App *a, const Layout *l, f32 dt)
             a->anim.hover[i] = 0;
             continue;
         }
-        bool editing = (i == NICK && a->editing == EDIT_NICK) || (i == PATH && a->editing == EDIT_PATH);
+        bool editing = (i == ACCOUNT_NICK && a->editing == EDIT_NICK) ||
+                       (i == ACCOUNT_PASSWORD && a->editing == EDIT_PASSWORD) ||
+                       (i == ACCOUNT_REPEAT && a->editing == EDIT_REPEAT) || (i == PATH && a->editing == EDIT_PATH);
         f32 target = (hover == (Control)i || editing) ? 1 : 0;
         if (approach(&a->anim.hover[i], target, dt))
             moving = true;
@@ -556,5 +881,5 @@ bool app_update(App *a, const Layout *l, f32 dt)
     if (approach(&a->reader_items.offset, a->reader_items.target, dt))
         moving = true;
     const bool updating = a->update.stage == UPDATE_CHECKING || update_window_visible(a);
-    return moving || updating || a->editing != EDIT_NONE || a->picking || a->state == PREPARING;
+    return moving || updating || a->editing != EDIT_NONE || a->picking || a->state == PREPARING || a->signing_in;
 }

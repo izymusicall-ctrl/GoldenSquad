@@ -14,6 +14,7 @@ const Theme theme = {
     .dock         = 148,
     .input        = 40,
     .nick_width   = 196,
+    .account_width = 120,
     .icon_button  = 40,
     .news         = 80,
     .news_width   = 268,
@@ -23,6 +24,8 @@ const Theme theme = {
     .thumb        = 9,
     .modal_width  = 500,
     .modal_height = 446,
+    .account_window_width  = 460,
+    .account_window_height = 500,
     .reader_width = 1020,
     .reader_list  = 300,
     .reader_item  = 68,
@@ -67,8 +70,12 @@ Layout layout_make(s32 width, s32 height)
     f32 bar_y  = (t->topbar - t->input) / 2;
     l.brand    = (Rectangle){m, bar_y, 280, t->input};
     l.settings = (Rectangle){w - m - t->icon_button, bar_y, t->icon_button, t->input};
-    l.nick     = (Rectangle){l.settings.x - g - t->nick_width, bar_y, t->nick_width, t->input};
+    l.account  = (Rectangle){l.settings.x - g - t->account_width, bar_y, t->account_width, t->input};
+    l.nick     = (Rectangle){l.account.x - t->small - t->nick_width, bar_y, t->nick_width, t->input};
     l.avatar   = (Rectangle){l.nick.x - t->small - t->input, bar_y, t->input, t->input};
+    // The launcher's version and update state, beside the name, never under the account fields.
+    const f32 status_x = l.brand.x + 192;
+    l.brand_status = (Rectangle){status_x, bar_y, fmaxf(0, fminf(360, l.avatar.x - g - status_x)), t->input};
 
     l.dock = (Rectangle){m, h - m - t->dock, w - 2 * m, t->dock};
     f32 inner_y = l.dock.y + p + t->row + g;
@@ -107,6 +114,21 @@ Layout layout_make(s32 width, s32 height)
     l.settings_hint = (Rectangle){mx, l.path_reset.y + l.path_reset.height + g, mw, t->row};
     l.save   = (Rectangle){l.modal.x + l.modal.width - mp - 150,
                            l.modal.y + l.modal.height - mp - t->input, 150, t->input};
+
+    // Account window, top to bottom: title, the two tabs, nickname, password,
+    // the password again (only when creating an account), hint, action.
+    const f32 aw = t->account_window_width, ah = t->account_window_height;
+    l.account_window = (Rectangle){(w - aw) / 2, (h - ah) / 2, aw, ah};
+    const f32 ax = l.account_window.x + mp, aiw = aw - 2 * mp, ay = l.account_window.y;
+    l.account_close = (Rectangle){l.account_window.x + aw - 24 - t->icon_button, ay + 24, t->icon_button,
+                                  t->icon_button};
+    l.account_login_tab    = (Rectangle){ax, ay + 104, (aiw - g) / 2, 36};
+    l.account_register_tab = (Rectangle){ax + (aiw + g) / 2, ay + 104, (aiw - g) / 2, 36};
+    l.account_nick     = (Rectangle){ax, ay + 184, aiw, t->input};
+    l.account_password = (Rectangle){ax, ay + 258, aiw, t->input};
+    l.account_repeat   = (Rectangle){ax, ay + 332, aiw, t->input};
+    l.account_hint     = (Rectangle){ax, ay + 384, aiw, 2 * t->row};
+    l.account_submit   = (Rectangle){ax + aiw - 210, ay + ah - mp - t->input, 210, t->input};
 
     // News reader: list of items on the left, the open item on the right.
     const f32 rw = fminf(t->reader_width, w - 2 * 40), rh = fminf(660, h - 2 * 40);

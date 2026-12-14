@@ -23,6 +23,7 @@ void blade_glow(Rectangle r, f32 cut, Color color, f32 strength);
 
 void pill(Rectangle r, Color fill, Color border);
 
+// A negative `progress` while `busy` means its length is unknown: a spinner.
 void play_button(const Assets *assets, Rectangle r, const char *title, const char *subtitle, f32 progress,
                  f32 hover, f32 press, bool busy, f64 now);
 void action_button(const Assets *assets, Rectangle r, const char *text, f32 hover);
@@ -34,8 +35,12 @@ void build_card(const Assets *assets, Rectangle r, const Build *build, Texture2D
 void news_card(const Assets *assets, Rectangle r, const NewsItem *item, f32 hover);
 void reader_item(const Assets *assets, Rectangle r, const NewsItem *item, bool active, f32 hover, f32 alpha);
 
-void text_input(const App *app, Rectangle r, bool caret);
+// Shows `placeholder` while empty and not being edited; a `secret` shows as bullets.
+void text_field(const Assets *assets, Rectangle r, const char *placeholder, const char *text, bool secret,
+                bool editing, bool caret, f32 hover);
 void path_field(const Assets *assets, Rectangle r, const char *path, bool editing, bool caret, f32 hover);
+void tab_button(const Assets *assets, Rectangle r, const char *text, bool active, f32 hover);
+void account_badge(const Assets *assets, Rectangle r, const char *name, bool signed_in, f32 hover);
 void identicon(Rectangle r, const char *seed, f32 hover);
 
 void block_slider(Rectangle r, s32 steps, f32 value, f32 hover);

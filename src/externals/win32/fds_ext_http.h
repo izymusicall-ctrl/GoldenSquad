@@ -100,6 +100,20 @@ FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_mem(
     size_t *out_size,
     const FdsHttpOptions *options);
 
+/* POST-запит: надсилає body (body_size байт) із заголовком Content-Type і
+   читає відповідь у пам'ять (out_data потрібно звільнити через free()).
+   Тіло відповіді повертається і для HTTP-статусу >= 400, коли result ==
+   FDS_HTTP_HTTP_ERROR: API зазвичай пояснюють помилку саме в ньому. */
+FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_post_mem(
+    FdsHttpContext *ctx,
+    const char *url,
+    const char *content_type,
+    const void *body,
+    size_t body_size,
+    void **out_data,
+    size_t *out_size,
+    const FdsHttpOptions *options);
+
 #ifdef __cplusplus
 }
 #endif
@@ -292,18 +306,29 @@ static int fds_curl_progress_cb(void *userdata, curl_off_t dltotal, curl_off_t d
 }
 #endif
 
+/* Тіло POST-запиту. content_type == NULL означає звичайний GET. */
+typedef struct {
+    const char *content_type;
+    const void *body;
+    size_t body_size;
+    bool keep_error_body;            /* Не звільняти відповідь при HTTP-статусі >= 400 */
+} FdsHttpRequestBody;
+
 static FdsHttpResponse fds_http_download_internal(
     FdsHttpContext *ctx,
     const char *url,
     const char *output_path,
     void **out_data,
     size_t *out_size,
-    const FdsHttpOptions *options) 
+    const FdsHttpOptions *options,
+    const FdsHttpRequestBody *post) 
 {
     FdsHttpResponse response;
     fds_http_clear_response(&response);
 
-    if (!url || url[0] == '\0' || !ctx) {
+    if (!url || url[0] == '\0' || !ctx ||
+        (post && post->body_size > 0 && !post->body) ||
+        (post && post->body_size > (size_t)LONG_MAX)) {
         response.result = FDS_HTTP_INVALID_ARGUMENT;
         snprintf(response.error, sizeof(response.error), "Invalid argument or null context");
         return response;
@@ -354,11 +379,65 @@ static FdsHttpResponse fds_http_download_internal(
         InternetSetOptionA(ctx->hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &rt, sizeof(rt));
     }
 
-    HINTERNET hUrl = InternetOpenUrlA(ctx->hInternet, url, NULL, 0, flags, 0);
-    if (!hUrl) {
-        response.native_error_code = GetLastError();
-        snprintf(response.error, sizeof(response.error), "InternetOpenUrlA failed: %d", response.native_error_code);
-        goto done;
+    HINTERNET hConnect = NULL;
+    HINTERNET hUrl = NULL;
+    if (post && post->content_type) {
+        /* InternetOpenUrlA уміє лише GET: POST іде через з'єднання з хостом. */
+        char host[256];
+        char path[2048];
+        char extra[2048];
+        URL_COMPONENTSA parts;
+        memset(&parts, 0, sizeof(parts));
+        parts.dwStructSize = sizeof(parts);
+        parts.lpszHostName = host;
+        parts.dwHostNameLength = sizeof(host);
+        parts.lpszUrlPath = path;
+        parts.dwUrlPathLength = sizeof(path);
+        parts.lpszExtraInfo = extra;
+        parts.dwExtraInfoLength = sizeof(extra);
+        if (!InternetCrackUrlA(url, 0, 0, &parts)) {
+            response.native_error_code = GetLastError();
+            snprintf(response.error, sizeof(response.error), "InternetCrackUrlA failed: %d", response.native_error_code);
+            goto done;
+        }
+        /* Рядок запиту (?a=b) InternetCrackUrlA повертає окремо від шляху. */
+        if (strlen(path) + strlen(extra) >= sizeof(path)) {
+            response.native_error_code = ERROR_INSUFFICIENT_BUFFER;
+            snprintf(response.error, sizeof(response.error), "URL is too long");
+            goto done;
+        }
+        strcat(path, extra);
+
+        hConnect = InternetConnectA(ctx->hInternet, host, parts.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+        if (!hConnect) {
+            response.native_error_code = GetLastError();
+            snprintf(response.error, sizeof(response.error), "InternetConnectA failed: %d", response.native_error_code);
+            goto done;
+        }
+        DWORD request_flags = flags;
+        if (parts.nScheme == INTERNET_SCHEME_HTTPS) request_flags |= INTERNET_FLAG_SECURE;
+        if (!opt.follow_redirects) request_flags |= INTERNET_FLAG_NO_AUTO_REDIRECT;
+        hUrl = HttpOpenRequestA(hConnect, "POST", path[0] ? path : "/", NULL, NULL, NULL, request_flags, 0);
+        if (!hUrl) {
+            response.native_error_code = GetLastError();
+            snprintf(response.error, sizeof(response.error), "HttpOpenRequestA failed: %d", response.native_error_code);
+            goto done;
+        }
+        char header[256];
+        int header_len = snprintf(header, sizeof(header), "Content-Type: %s\r\n", post->content_type);
+        if (header_len <= 0 || (size_t)header_len >= sizeof(header) ||
+            !HttpSendRequestA(hUrl, header, (DWORD)header_len, (void*)post->body, (DWORD)post->body_size)) {
+            response.native_error_code = GetLastError();
+            snprintf(response.error, sizeof(response.error), "HttpSendRequestA failed: %d", response.native_error_code);
+            goto done;
+        }
+    } else {
+        hUrl = InternetOpenUrlA(ctx->hInternet, url, NULL, 0, flags, 0);
+        if (!hUrl) {
+            response.native_error_code = GetLastError();
+            snprintf(response.error, sizeof(response.error), "InternetOpenUrlA failed: %d", response.native_error_code);
+            goto done;
+        }
     }
 
     DWORD status = 0;
@@ -388,6 +467,7 @@ static FdsHttpResponse fds_http_download_internal(
         }
     }
     InternetCloseHandle(hUrl);
+    hUrl = NULL;
     response.native_error_code = 0;
 
 #else
@@ -404,6 +484,22 @@ static FdsHttpResponse fds_http_download_internal(
     curl_easy_setopt(ctx->curl, CURLOPT_SSL_VERIFYHOST, opt.verify_tls ? 2L : 0L);
     curl_easy_setopt(ctx->curl, CURLOPT_NOSIGNAL, 1L);
 
+    struct curl_slist *headers = NULL;
+    if (post && post->content_type) {
+        char header[256];
+        int header_len = snprintf(header, sizeof(header), "Content-Type: %s", post->content_type);
+        if (header_len > 0 && (size_t)header_len < sizeof(header)) headers = curl_slist_append(NULL, header);
+        if (!headers) {
+            if (wctx.file) fclose(wctx.file);
+            response.result = FDS_HTTP_INVALID_ARGUMENT;
+            snprintf(response.error, sizeof(response.error), "invalid Content-Type");
+            return response;
+        }
+        curl_easy_setopt(ctx->curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(ctx->curl, CURLOPT_POSTFIELDS, post->body ? (const char*)post->body : "");
+        curl_easy_setopt(ctx->curl, CURLOPT_POSTFIELDSIZE, (long)post->body_size);
+    }
+
     if (opt.user_agent) curl_easy_setopt(ctx->curl, CURLOPT_USERAGENT, opt.user_agent);
     if (opt.connect_timeout_ms > 0) curl_easy_setopt(ctx->curl, CURLOPT_CONNECTTIMEOUT_MS, (long)opt.connect_timeout_ms);
     if (opt.timeout_ms > 0) curl_easy_setopt(ctx->curl, CURLOPT_TIMEOUT_MS, (long)opt.timeout_ms);
@@ -417,6 +513,7 @@ static FdsHttpResponse fds_http_download_internal(
     CURLcode code = curl_easy_perform(ctx->curl);
     response.native_error_code = (int)code;
     curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &response.http_status);
+    curl_slist_free_all(headers);
     
     if (code != CURLE_OK && !wctx.cancelled && !wctx.too_large && !wctx.write_error && !wctx.oom_error) {
         snprintf(response.error, sizeof(response.error), "%s", curl_err[0] ? curl_err : curl_easy_strerror(code));
@@ -425,6 +522,8 @@ static FdsHttpResponse fds_http_download_internal(
 
 #ifdef _WIN32
 done: /* only the WinINet path jumps here */
+    if (hUrl) InternetCloseHandle(hUrl);
+    if (hConnect) InternetCloseHandle(hConnect);
 #endif
     if (wctx.file) fclose(wctx.file);
 
@@ -453,7 +552,11 @@ done: /* only the WinINet path jumps here */
         response.error[0] = '\0';
     }
 
-    if (response.result != FDS_HTTP_OK) {
+    /* Тіло відповіді з помилкою потрібне тому, хто про нього просив. */
+    bool keep_body = response.result == FDS_HTTP_OK ||
+                     (response.result == FDS_HTTP_HTTP_ERROR && post && post->keep_error_body);
+
+    if (!keep_body) {
         if (!wctx.is_mem && output_path) remove(output_path);
         if (wctx.is_mem && wctx.buffer) {
             free(wctx.buffer);
@@ -462,7 +565,7 @@ done: /* only the WinINet path jumps here */
         }
     }
 
-    if (wctx.is_mem && response.result == FDS_HTTP_OK) {
+    if (wctx.is_mem && keep_body) {
         if (wctx.buffer) {
             wctx.buffer[wctx.bytes_written] = '\0'; /* Безпечне завершення нулем */
         }
@@ -479,7 +582,7 @@ FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_file(
     const char *output_path,
     const FdsHttpOptions *options) 
 {
-    return fds_http_download_internal(ctx, url, output_path, NULL, NULL, options);
+    return fds_http_download_internal(ctx, url, output_path, NULL, NULL, options, NULL);
 }
 
 FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_mem(
@@ -489,7 +592,32 @@ FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_mem(
     size_t *out_size,
     const FdsHttpOptions *options) 
 {
-    return fds_http_download_internal(ctx, url, NULL, out_data, out_size, options);
+    return fds_http_download_internal(ctx, url, NULL, out_data, out_size, options, NULL);
+}
+
+FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_post_mem(
+    FdsHttpContext *ctx,
+    const char *url,
+    const char *content_type,
+    const void *body,
+    size_t body_size,
+    void **out_data,
+    size_t *out_size,
+    const FdsHttpOptions *options) 
+{
+    FdsHttpRequestBody post;
+    post.content_type = content_type;
+    post.body = body;
+    post.body_size = body_size;
+    post.keep_error_body = true;
+    if (!content_type || content_type[0] == '\0') {
+        FdsHttpResponse response;
+        fds_http_clear_response(&response);
+        response.result = FDS_HTTP_INVALID_ARGUMENT;
+        snprintf(response.error, sizeof(response.error), "POST needs a Content-Type");
+        return response;
+    }
+    return fds_http_download_internal(ctx, url, NULL, out_data, out_size, options, &post);
 }
 
 #endif /* FDS_EXT_HTTP_IMPL */

@@ -454,6 +454,16 @@ int main(int argc, char **argv)
     da_push(&sources, ((Source){SV("src/folder_picker.c"), SV("build/folder_picker.o")}));
     da_push(&sources, ((Source){SV("src/updater.c"), SV("build/updater.o")}));
     da_push(&sources, ((Source){SV("src/net.c"), SV("build/net.o")}));
+    da_push(&sources, ((Source){SV("src/files.c"), SV("build/files.o")}));
+    da_push(&sources, ((Source){SV("src/sha1.c"), SV("build/sha1.o")}));
+    da_push(&sources, ((Source){SV("src/pack.c"), SV("build/pack.o")}));
+    da_push(&sources, ((Source){SV("src/task.c"), SV("build/task.o")}));
+    da_push(&sources, ((Source){SV("src/download.c"), SV("build/download.o")}));
+    da_push(&sources, ((Source){SV("src/md5.c"), SV("build/md5.o")}));
+    da_push(&sources, ((Source){SV("src/minecraft.c"), SV("build/minecraft.o")}));
+    da_push(&sources, ((Source){SV("src/game.c"), SV("build/game.o")}));
+    da_push(&sources, ((Source){SV("src/signin.c"), SV("build/signin.o")}));
+    da_push(&sources, ((Source){SV("src/auth.c"), SV("build/auth.o")}));
 
     da_push(&sources, ((Source){SV(EXTERNALS_DIR "/json/json.c"), SV("build/json.o")}));
 #ifdef _WIN32
@@ -472,6 +482,16 @@ int main(int argc, char **argv)
     da_push(&headers, SV("src/headers/settings.h"));
     da_push(&headers, SV("src/headers/folder_picker.h"));
     da_push(&headers, SV("src/headers/updater.h"));
+    da_push(&headers, SV("src/headers/files.h"));
+    da_push(&headers, SV("src/headers/sha1.h"));
+    da_push(&headers, SV("src/headers/pack.h"));
+    da_push(&headers, SV("src/headers/task.h"));
+    da_push(&headers, SV("src/headers/download.h"));
+    da_push(&headers, SV("src/headers/md5.h"));
+    da_push(&headers, SV("src/headers/minecraft.h"));
+    da_push(&headers, SV("src/headers/game.h"));
+    da_push(&headers, SV("src/headers/signin.h"));
+    da_push(&headers, SV("src/headers/auth.h"));
     da_push(&headers, SV("build/version.h"));
     da_push(&headers, SV("src/platforms/platform.h"));
 #ifndef _WIN32

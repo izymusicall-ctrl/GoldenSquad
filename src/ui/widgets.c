@@ -154,6 +154,7 @@ void play_button(const Assets *a, Rectangle r, const char *title, const char *su
                  f32 hover, f32 press, bool busy, f64 now)
 {
     r.y += press * theme.accent;
+    const bool indeterminate = progress < 0;
     progress = fminf(1, fmaxf(0, progress));
     const f32 cut = theme.cut;
     const f32 side = r.height - 16;
@@ -172,12 +173,19 @@ void play_button(const Assets *a, Rectangle r, const char *title, const char *su
 
         const f32 ring = side / 2 - 8;
         DrawRing(center, ring - 4, ring, 0, 360, 48, Fade(theme.edge, 0.8f));
-        DrawRing(center, ring - 4, ring, -90, -90 + 360 * progress, 48, theme.gold);
-        label(a->bold, TextFormat("%d", (s32)(100 * progress)), (Rectangle){cell.x, cell.y, side, side},
-              theme.caption + 2, 0, theme.ink, ALIGN_CENTER);
-
-        DrawRectangleRec((Rectangle){r.x + cut, r.y + r.height - 3, (r.width - 2 * cut) * progress, 3},
-                         theme.gold);
+        if (indeterminate)
+        {
+            const f32 start = (f32)fmod(now * 300, 360);
+            DrawRing(center, ring - 4, ring, start, start + 90, 24, theme.gold);
+        }
+        else
+        {
+            DrawRing(center, ring - 4, ring, -90, -90 + 360 * progress, 48, theme.gold);
+            label(a->bold, TextFormat("%d", (s32)(100 * progress)), (Rectangle){cell.x, cell.y, side, side},
+                  theme.caption + 2, 0, theme.ink, ALIGN_CENTER);
+            DrawRectangleRec((Rectangle){r.x + cut, r.y + r.height - 3, (r.width - 2 * cut) * progress, 3},
+                             theme.gold);
+        }
         label(a->bold, upper(title), title_row, theme.body + 3, theme.tracking + 1, theme.ink, ALIGN_LEFT);
         label(a->regular, subtitle, subtitle_row, theme.caption + 1, 0, theme.muted, ALIGN_LEFT);
         return;
@@ -319,28 +327,72 @@ void reader_item(const Assets *a, Rectangle r, const NewsItem *item, bool active
           ALIGN_LEFT);
 }
 
-void text_input(const App *app, Rectangle r, bool caret)
+// One bullet per character of a `secret`, never the text itself. As many as
+// fit; the newest characters are the ones that show.
+void text_field(const Assets *a, Rectangle r, const char *placeholder, const char *text, bool secret, bool editing,
+                bool caret, f32 hover)
 {
-    const Assets *a = &app->assets;
-    const f32 hover = app->anim.hover[NICK];
+    FDS_ASSERT(a && placeholder && text, "Invalid arguments to text_field()");
     blade(r, theme.cut * 0.75f, ColorLerp(theme.glass, theme.panel, hover), theme.glass);
     blade_outline(r, theme.cut * 0.75f, theme.line, ColorLerp(theme.edge, theme.gold, hover));
-
     Rectangle box = inset(r, 14);
-    if (!app->nickname.items[0] && app->editing != EDIT_NICK)
+    const f32 size = theme.body - 1;
+    if (!text[0] && !editing)
     {
-        label(a->regular, "Your nickname", box, theme.body - 1, 0, theme.muted, ALIGN_LEFT);
+        label(a->regular, placeholder, box, size, 0, theme.muted, ALIGN_LEFT);
         return;
     }
-    //TODO: fix this 
-    label(a->regular, sb_to_cstr((SB *)&app->nickname), box, theme.body - 1, 0, theme.ink, ALIGN_LEFT);
-    if (caret)
+    f32 end = 0;
+    if (secret)
     {
-        f32 width = MeasureTextEx(a->regular, sb_to_cstr(&app->nickname), theme.body - 1, 0).x;
-        DrawRectangleRec((Rectangle){box.x + fminf(width, box.width) + 2, r.y + (r.height - theme.body) / 2,
-                                     2, theme.body},
-                         theme.gold);
+        static const char bullet[] = "•";
+        const f32 step = MeasureTextEx(a->regular, bullet, size, 0).x + 1;
+        s32 count = 0;
+        for (const char *c = text; *c; c++)
+            if (((u8)*c & 0xC0) != 0x80)
+                count++;
+        const s32 shown = (s32)fminf((f32)count, floorf((box.width - 4) / step));
+        for (s32 i = 0; i < shown; i++)
+            DrawTextEx(a->regular, bullet, (Vector2){roundf(box.x + (f32)i * step), roundf(r.y + (r.height - size) / 2)},
+                       size, 0, theme.ink);
+        end = (f32)shown * step - 1;
     }
+    else
+    {
+        label(a->regular, text, box, size, 0, theme.ink, ALIGN_LEFT);
+        end = fminf(MeasureTextEx(a->regular, text, size, 0).x, box.width - 4);
+    }
+    if (caret)
+        DrawRectangleRec((Rectangle){box.x + end + 2, r.y + (r.height - theme.body) / 2, 2, theme.body}, theme.gold);
+}
+
+void tab_button(const Assets *a, Rectangle r, const char *text, bool active, f32 hover)
+{
+    const f32 cut = theme.cut * 0.6f;
+    if (active)
+        blade(r, cut, ColorLerp(theme.edge, theme.gold, 0.25f), theme.panel);
+    else
+        blade(r, cut, ColorLerp(theme.glass, theme.edge, 0.4f * hover), theme.glass);
+    blade_outline(r, cut, theme.line, active ? theme.gold : ColorLerp(theme.edge, theme.gold, hover));
+    const Color ink = active ? theme.gold : ColorLerp(theme.muted, theme.ink, hover);
+    label(a->bold, upper(text), r, theme.caption, theme.tracking, ink, ALIGN_CENTER);
+}
+
+// The nickname in the top bar, with a green light while a session is saved.
+void account_badge(const Assets *a, Rectangle r, const char *name, bool signed_in, f32 hover)
+{
+    FDS_ASSERT(a && name, "Invalid arguments to account_badge()");
+    blade(r, theme.cut * 0.75f, ColorLerp(theme.glass, theme.panel, hover), theme.glass);
+    blade_outline(r, theme.cut * 0.75f, theme.line, ColorLerp(theme.edge, theme.gold, hover));
+    Rectangle box = inset(r, 14);
+    const Vector2 dot = {box.x + 4, r.y + r.height / 2};
+    const Color light = signed_in ? theme.success : theme.muted;
+    DrawCircleV(dot, 6, Fade(light, 0.25f));
+    DrawCircleV(dot, 3.5f, light);
+    box.x += 16;
+    box.width -= 16;
+    label(a->regular, name[0] ? name : "Not signed in", box, theme.body - 1, 0, name[0] ? theme.ink : theme.muted,
+          ALIGN_LEFT);
 }
 
 // Long paths keep their end visible ("…/share/goldensquad"): that is the part

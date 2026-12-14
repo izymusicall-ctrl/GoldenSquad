@@ -114,11 +114,17 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
     case UPDATE_FAILED:     status = a->update.latest[0] ? "  ·  update available" : "  ·  offline"; break;
     default:                break;
     }
-    eyebrow(&a->assets, TextFormat("launcher v%s%s", LAUNCHER_VERSION, status),
-            (Rectangle){b.x + 192, b.y, 360, b.height}, theme.muted, ALIGN_LEFT);
+    eyebrow(&a->assets, TextFormat("launcher v%s%s", LAUNCHER_VERSION, status), l->brand_status, theme.muted,
+            ALIGN_LEFT);
 
-    identicon(l->avatar, (const char*)sb_to_cstr((SB *)&a->nickname), a->anim.hover[NICK]);
-    text_input(a, l->nick, a->editing == EDIT_NICK && fmod(now - a->caret_epoch, 1.0) < 0.5);
+    fds_unused(now);
+    const bool signed_in = app_signed_in(a);
+    identicon(l->avatar, a->nickname.items, a->anim.hover[NICK]);
+    account_badge(&a->assets, l->nick, signed_in ? a->account.name : "", signed_in, a->anim.hover[NICK]);
+    if (signed_in)
+        ghost_button(&a->assets, l->account, "Sign out", a->anim.hover[ACCOUNT], true);
+    else
+        action_button(&a->assets, l->account, "Sign in", a->anim.hover[ACCOUNT]);
     icon_button(l->settings, a->anim.hover[SETTINGS]);
 
     const f32 y = l->topbar.height - 1;
@@ -175,19 +181,34 @@ static void draw_dock(const App *a, const Layout *l, f64 now)
     DrawRectangleGradientV((s32)divider, (s32)(d.y + theme.pad), 1, (s32)(d.height - 2 * theme.pad),
                            Fade(theme.edge, 0), Fade(theme.edge, 0.9f));
 
+    const bool busy = a->state == PREPARING;
+    const TaskStatus *t = &a->task;
     const char *status = "Ready to launch";
-    if (a->state == PREPARING) status = "Preparing preview";
-    if (a->state == PREPARED)  status = "Preview ready";
-    if (a->state == NEED_NICK) status = "Enter a nickname first";
-    label(a->assets.regular, status, l->status, theme.caption + 1, 0,
-          a->state == NEED_NICK ? theme.error : theme.muted, ALIGN_LEFT);
+    switch (a->state)
+    {
+    case READY:         break;
+    case PREPARING:     status = t->item[0] ? TextFormat("%s: %s", t->stage, t->item) : t->stage; break;
+    case PLAYING:       status = "Minecraft is running"; break;
+    case NEED_PASSWORD: status = t->error; break;
+    case UNAVAILABLE:   status = "This build is not available yet"; break;
+    case LAUNCH_FAILED: status = t->error; break;
+    }
+    const bool problem = a->state == NEED_PASSWORD || a->state == UNAVAILABLE ||
+                         a->state == LAUNCH_FAILED;
+    label(a->assets.regular, status, l->status, theme.caption + 1, 0, problem ? theme.error : theme.muted,
+          ALIGN_LEFT);
     eyebrow(&a->assets, TextFormat("%d MB RAM", a->ram), l->status, theme.ink, ALIGN_RIGHT);
 
     const Build *b = &builds[a->selected];
-    const bool busy = a->state == PREPARING;
+    const f32 mb = 1024 * 1024;
     const char *title = busy ? "Preparing" : "Play";
-    const char *subtitle = busy ? TextFormat("%s  ·  %d%%", b->name, (s32)(100 * a->progress))
-                                : TextFormat("%s  ·  %s", b->name, b->version);
+    const char *subtitle = TextFormat("%s  ·  %s", b->name, b->version);
+    if (busy && t->bytes && t->total > 0)
+        subtitle = TextFormat("%s  ·  %.0f / %.0f MB", b->name, (f64)((f32)t->done / mb), (f64)((f32)t->total / mb));
+    else if (busy && t->total > 0)
+        subtitle = TextFormat("%s  ·  %d%%", b->name, (s32)(100 * a->progress));
+    else if (busy)
+        subtitle = b->name;
     play_button(&a->assets, l->play, title, subtitle, a->progress, a->anim.hover[PLAY], a->anim.press, busy, now);
 }
 
@@ -242,6 +263,76 @@ static void draw_settings_modal(const App *a, const Layout *l, f64 now)
     Rectangle esc = {m.x + p, l->save.y, 200, l->save.height};
     eyebrow(&a->assets, "Esc to cancel", esc, theme.muted, ALIGN_LEFT);
     action_button(&a->assets, l->save, "Save", a->anim.hover[SAVE]);
+}
+
+static void draw_account_window(const App *a, const Layout *l, f64 now)
+{
+    DrawRectangleRec(l->window, Fade(theme.shadow, 0.62f));
+    const Rectangle m = l->account_window;
+    const f32 p = 2 * theme.pad;
+    blade_glow(m, theme.cut * 2, theme.amber, 0.5f);
+    blade(m, theme.cut * 2, theme.panel, theme.bg);
+    blade_outline(m, theme.cut * 2, theme.line, theme.edge);
+    close_button(l->account_close, a->anim.hover[ACCOUNT_CLOSE]);
+
+    Rectangle row = {m.x + p, m.y + p - 4, m.width - 2 * p - theme.icon_button, theme.heading + 4};
+    label(a->assets.bold, a->registering ? "Create an account" : "Sign in", row, theme.heading, 0, theme.ink,
+          ALIGN_LEFT);
+    row.y += row.height + 2;
+    row.height = theme.row;
+    label(a->assets.regular, "Your nickname on the GoldenSquad server is yours alone", row, theme.caption + 2, 0,
+          theme.muted, ALIGN_LEFT);
+
+    tab_button(&a->assets, l->account_login_tab, "Sign in", !a->registering, a->anim.hover[ACCOUNT_LOGIN_TAB]);
+    tab_button(&a->assets, l->account_register_tab, "Create account", a->registering,
+               a->anim.hover[ACCOUNT_REGISTER_TAB]);
+
+    const bool caret = fmod(now - a->caret_epoch, 1.0) < 0.5;
+    const struct
+    {
+        Rectangle r;
+        const char *title, *placeholder, *text;
+        bool secret;
+        EditField field;
+        Control control;
+    } fields[] = {
+        {l->account_nick, "Nickname", "3 to 16 letters, digits or _", a->nickname.items, false, EDIT_NICK,
+         ACCOUNT_NICK},
+        {l->account_password, "Password", "Password", a->password.items, true, EDIT_PASSWORD, ACCOUNT_PASSWORD},
+        {l->account_repeat, "Repeat the password", "The same password again", a->password_repeat.items, true,
+         EDIT_REPEAT, ACCOUNT_REPEAT},
+    };
+    const s32 shown = a->registering ? 3 : 2;
+    for (s32 i = 0; i < shown; i++)
+    {
+        const Rectangle heading = {fields[i].r.x, fields[i].r.y - theme.row - theme.small, fields[i].r.width,
+                                   theme.row};
+        eyebrow(&a->assets, fields[i].title, heading, theme.muted, ALIGN_LEFT);
+        const bool editing = a->editing == fields[i].field;
+        text_field(&a->assets, fields[i].r, fields[i].placeholder, fields[i].text ? fields[i].text : "",
+                   fields[i].secret, editing, editing && caret, a->anim.hover[fields[i].control]);
+    }
+
+    Rectangle hint = l->account_hint;
+    if (!a->registering)
+        hint.y = l->account_repeat.y - theme.row;
+    if (a->signing_in)
+        label(a->assets.regular, "Asking the server...", hint, theme.caption + 1, 0, theme.gold, ALIGN_LEFT);
+    else if (a->account_error[0])
+        label(a->assets.regular, a->account_error, hint, theme.caption + 1, 0, theme.error, ALIGN_LEFT);
+    else
+        label(a->assets.regular,
+              a->registering ? "The first account with a nickname keeps it. Use at least 6 characters."
+                             : "Tab moves between the fields, Enter signs in",
+              hint, theme.caption + 1, 0, theme.muted, ALIGN_LEFT);
+
+    Rectangle esc = {m.x + p, l->account_submit.y, 200, l->account_submit.height};
+    eyebrow(&a->assets, "Esc to cancel", esc, theme.muted, ALIGN_LEFT);
+    if (a->signing_in)
+        ghost_button(&a->assets, l->account_submit, "Please wait", 0, false);
+    else
+        action_button(&a->assets, l->account_submit, a->registering ? "Create account" : "Sign in",
+                      a->anim.hover[ACCOUNT_SUBMIT]);
 }
 
 // News article layout
@@ -723,6 +814,8 @@ void render(const App *a, const Layout *l, f64 now)
 
     if (a->modal)
         draw_settings_modal(a, l, now);
+    if (a->account_window)
+        draw_account_window(a, l, now);
     draw_news_reader(a, l, now);
     draw_update_window(a, l, now);
     draw_splash(a, l, now);

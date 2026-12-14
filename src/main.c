@@ -6,6 +6,9 @@
 #include "settings.h"
 #include "folder_picker.h"
 #include "updater.h"
+#include "game.h"
+#include "auth.h"
+#include "signin.h"
 #include <math.h>
 
 
@@ -13,10 +16,16 @@ bool app_init(App *a)
 {
     assets_locate();
     a->nickname =  sb_from_cstr("GoldenPlayer");
+    // Room for the longest password up front: a buffer that grows would leave
+    // copies of it behind in freed memory.
+    a->password = sb_from_cstr("");
+    sb_reserve(&a->password, PASSWORD_LIMIT + 1);
+    a->password_repeat = sb_from_cstr("");
+    sb_reserve(&a->password_repeat, PASSWORD_LIMIT + 1);
     a->draft_path_text = sb_from_cstr("");
     a->ram =       RAM_DEFAULT;
     a->draft_ram = RAM_DEFAULT;
-    if (!fds_path_user_config_dir(&a->install_dir))
+    if (!settings_default_install_dir(&a->install_dir))
         fds_log(FWARN, "No default install folder, the player has to choose one");
     settings_load(a);
     
@@ -40,10 +49,18 @@ void app_shutdown(App *a)
 {
     DisableEventWaiting();
     settings_save(a);
+    auth_wipe(a->password.items, a->password.capacity);
+    sb_free(&a->password);
+    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
+    sb_free(&a->password_repeat);
+    auth_wipe(&a->account, sizeof(a->account));
     sb_free(&a->draft_path_text);
     fds_path_free(&a->install_dir);
     fds_path_free(&a->draft_dir);
     folder_picker_shutdown();
+    game_shutdown();
+    signin_shutdown();
+    auth_shutdown();
     updater_shutdown();
     news_unload(&a->feed);
     assets_unload(&a->assets);
@@ -60,6 +77,13 @@ int main(void)
     {
         Layout l = layout_make(GetScreenWidth(), GetScreenHeight());
         bool active = app_update(&a, &l, fminf(GetFrameTime(), 0.05f));
+        if (IsWindowHidden())
+        {
+            // Minecraft is running: nothing to draw, only check on it now and then.
+            WaitTime(0.25);
+            PollInputEvents();
+            continue;
+        }
         const bool should_wait = !active;
         if (a.waiting != should_wait)
         {
