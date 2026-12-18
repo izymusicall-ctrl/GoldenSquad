@@ -43,43 +43,17 @@ s32 fds_needs_rebuild_sv(SV output_path, SV input_path) {
   return res;
 }
 
-s32 fds_needs_rebuild_many_sv(SV output_path, const SV *inputs,
-                              usize input_count) {
-  if (!output_path.data || output_path.count == 0 ||
-      (!inputs && input_count > 0))
-    return -1;
-
-  FixedArenaMark mark = temp_mark();
-  const char *out_cstr = sv_to_cstr_arena(output_path, temp_arena_get());
-  time_t out_mtime = fds_get_file_mtime(out_cstr);
-  s32 out_missing = (out_mtime == (time_t)-1);
-  temp_restore(mark);
-
-  for (usize i = 0; i < input_count; ++i) {
-    if (!inputs[i].data || inputs[i].count == 0)
-      return -1;
-
-    FixedArenaMark inner = temp_mark();
-    const char *in_cstr = sv_to_cstr_arena(inputs[i], temp_arena_get());
-    time_t in_mtime = fds_get_file_mtime(in_cstr);
-    temp_restore(inner);
-
-    if (in_mtime == (time_t)-1)
-      return -1;
-    if (out_missing || in_mtime > out_mtime)
-      return 1;
-  }
-  return 0;
-}
-void sb_append_json_string(SB *sb, const char *str) {
-  sb_append_char(sb, '"');
-  for (const char *c = str; *c; c++) {
-    if (*c == '"' || *c == '\\')
-      sb_append_char(sb, '\\');
-    sb_append_char(sb, *c);
-  }
-  sb_append_char(sb, '"');
-}
+// void sb_append_json_string(SB *sb, const char *str)
+// {
+//     sb_append_char(sb, '"');
+//     for (const char *c = str; *c; c++)
+//     {
+//         if (*c == '"' || *c == '\\')
+//             sb_append_char(sb, '\\');
+//         sb_append_char(sb, *c);
+//     }
+//     sb_append_char(sb, '"');
+// }
 
 typedef struct {
   s32 major;
@@ -199,7 +173,7 @@ void write_compile_commands(const Config *config, Sources *sources) {
     make_compile_command(&cmd, config, src, obj);
 
     sb_append(&json, "  {\n    \"directory\": ");
-    sb_append_json_string(&json, cwd);
+    sb_append_json_string(&json, sv_from_cstr(cwd));
     sb_append(&json, ",\n    \"file\": ");
     sb_append(&json, "\"");
     sb_append_sv(&json, src);
@@ -208,7 +182,7 @@ void write_compile_commands(const Config *config, Sources *sources) {
     for (usize j = 0; j < cmd.size; j++) {
       if (j != 0)
         sb_append(&json, ", ");
-      sb_append_json_string(&json, cmd.data[j]);
+      sb_append_json_string(&json, sv_from_cstr(cmd.data[j]));
     }
     sb_append(&json, "]\n  }");
     sb_append(&json, i + 1 < sources->count ? ",\n" : "\n");
@@ -377,6 +351,8 @@ void build_incremental(Config *config, Sources *sources, da_SV *headers) {
 
 int main(int argc, char **argv) {
   FDS_REBUILD_YOURSELF(argc, argv);
+
+  // TODO: add finding compiler before start executing commands!
 
   Config config zeroe;
   Sources sources zeroe;

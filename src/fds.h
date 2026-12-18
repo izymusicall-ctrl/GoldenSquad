@@ -7,9 +7,9 @@
 //      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.2.5
-//
-//
+//	Version: 0.3.1
+//  Experimental changes
+//  be careful
 //
 //
 //
@@ -110,6 +110,11 @@ extern "C"
 // biggest temporary you need.
 #ifndef FDS_THREAD_TEMP_ARENA_SIZE
 #define FDS_THREAD_TEMP_ARENA_SIZE (1 * MB)
+#endif
+
+/* Initial capacity for FDS-owned per-thread scratch memory. */
+#ifndef FDS_INTERNAL_ARENA_INITIAL_CAPACITY
+#define FDS_INTERNAL_ARENA_INITIAL_CAPACITY (64 * KB)
 #endif
 
 #ifndef SV_NPOS
@@ -236,19 +241,11 @@ extern "C"
 #define SA_FOREACH(sa, it) \
     for (char **it = (sa)->data; it != (sa)->data + (sa)->size; ++it)
 
-//   Macro for loging
+// Macro for logging
 #define fds_log(level, ...) \
     fds_log_impl(level, __FILE__, __LINE__, __func__, __VA_ARGS__)
 
-// ANSI colors for logger
-#define CLR_RESET "\x1b[0m"
-#define CLR_RED "\x1b[31m"
-#define CLR_GREEN "\x1b[32m"
-#define CLR_YELLOW "\x1b[33m"
-#define CLR_BLUE "\x1b[34m"
-#define CLR_MAGENTA "\x1b[35m"
-#define CLR_CYAN "\x1b[36m"
-#define CLR_GRAY "\x1b[90m"
+// The logger uses ANSI colors only when the target stream is a terminal.
 
 #ifdef _WIN32
 #define FDS_ISATTY _isatty
@@ -355,6 +352,9 @@ extern "C"
         char **data;    // array of owned strings
         usize size;     // number of strings currently stored
         usize capacity; // allocated slots
+        /* Bound by sa_new()/sa_new_a(); must outlive this container. All strings
+         * and the pointer buffer use this allocator. */
+        fds_allocator *allocator;
     } StringArray;
 
     //=======================================================
@@ -365,6 +365,8 @@ extern "C"
         usize count;
         usize capacity;
         char *items;
+        /* Bound by sb_new()/sb_from_cstr()/their _a variants; must outlive SB. */
+        fds_allocator *allocator;
     } SB;
 
     //=======================================================
@@ -375,6 +377,60 @@ extern "C"
         usize count;
         const char *data;
     } SV;
+
+    //=======================================================
+    //                    String Validator
+    //=======================================================
+
+    typedef enum
+    {
+        FDS_STR_ALLOW,
+        FDS_STR_DENY
+    } FdsStrMode;
+
+    typedef struct
+    {
+        const char *chars;
+        FdsStrMode mode;
+    } FdsStrRule;
+
+    typedef enum
+    {
+        FDS_STR_VALID,
+        FDS_STR_INVALID_ARGUMENT,
+        FDS_STR_UTF8_NOT_ALLOWED,
+        FDS_STR_DISALLOWED_CHAR,
+        FDS_STR_TOO_SHORT,
+        FDS_STR_TOO_LONG,
+        FDS_STR_INVALID_UTF8
+    } FdsStrResult;
+
+    enum
+    {
+        FDS_STR_CHAR_ALLOW = 1 << 0,
+        FDS_STR_CHAR_DENY = 1 << 1
+    };
+
+    typedef struct
+    {
+        u8 chars[256];
+        usize min_length;
+        usize max_length; // 0 = unlimited; lengths are measured in bytes
+        bool has_allow;
+        bool allow_utf8;
+        bool initialized;
+    } FdsStrValidator;
+
+    /* Rules are ASCII character sets. DENY takes precedence over ALLOW.
+     * If at least one ALLOW rule exists, ASCII characters must match one.
+     * Valid UTF-8 bytes are accepted when allow_utf8 is true. */
+    bool fds_str_validator_init(FdsStrValidator *validator,
+                                const FdsStrRule *rules, usize rules_count,
+                                usize min_length, usize max_length,
+                                bool allow_utf8);
+    FdsStrResult fds_str_validate(const char *str,
+                                  const FdsStrValidator *validator);
+    const char *fds_str_result_str(FdsStrResult result);
 
     /* SV_NULL means "no value"; an empty but valid view is created with sv_new().
     Keep this distinct from sv_from_parts(NULL, 0), which normalizes to
@@ -438,7 +494,7 @@ extern "C"
         u8 save_state; // used internally by ini_save
     } IniKV;
 
-    // A structure for a section (eg [Window]) of the INI
+    // A section (for example [Window]). Section and key names are case-sensitive.
     typedef struct
     {
         SV name;
@@ -447,14 +503,36 @@ extern "C"
         usize capacity;
     } IniSection;
 
-    // The main structure of the INI config
+    // The main structure of an INI config. Parsed views and decoded quoted
+    // values are owned by arena; release the whole config with ini_free().
+    // Repeated sections are merged; for a repeated key, the last value wins.
     typedef struct
     {
         IniSection *items; // Dynamic array of sections
         usize count;
         usize capacity;
-        FixedArena arena; // An arena for storing the entire contents of an INI file
+        GrowingArena arena; // Owns parsed text and strings added with ini_set()
     } IniConfig;
+
+    typedef enum
+    {
+        INI_PARSE_OK = 0,
+        INI_PARSE_INVALID_ARGUMENT,
+        INI_PARSE_IO_ERROR,
+        INI_PARSE_OUT_OF_MEMORY,
+        INI_PARSE_EMBEDDED_NUL,
+        INI_PARSE_INVALID_SECTION,
+        INI_PARSE_INVALID_KEY,
+        INI_PARSE_INVALID_VALUE,
+        INI_PARSE_UNEXPECTED_TOKEN
+    } IniParseStatus;
+
+    typedef struct
+    {
+        IniParseStatus status;
+        usize line;   // 1-based; 0 when no line is available
+        usize column; // 1-based; 0 when no column is available
+    } IniParseError;
 
     //=======================================================
     //              FDS folders manipulation struct
@@ -465,6 +543,17 @@ extern "C"
         void *internal_find_data;
         s32 is_first;
     } FdsDirIter;
+
+    // Metadata returned by fds_file_stat(). Timestamps use Unix time;
+    // modified_nsec is always in [0, 1,000,000,000).
+    typedef struct
+    {
+        u64 size;
+        s64 modified_sec;
+        u32 modified_nsec;
+        bool is_file;
+        bool is_directory;
+    } FdsFileInfo;
 
     //=======================================================
     //                  Flag parser
@@ -567,22 +656,6 @@ extern "C"
     /////////////////////////////////////////////
     ////               Compression        ///////
     /////////////////////////////////////////////
-    typedef struct
-    {
-        void (*log)(const char *fmt, ...);
-        void (*info)(const char *fmt, ...);
-        void (*warn)(const char *fmt, ...);
-        void (*error)(const char *fmt, ...);
-        void (*debug)(const char *fmt, ...);
-        void (*newline)(void);
-
-        void (*setLevel)(fds_log_level level);
-        void (*setFile)(const char *path);
-    } FdsConsole;
-
-    /////////////////////////////////////////////
-    ////               Compression        ///////
-    /////////////////////////////////////////////
     typedef enum
     {
         FDS_CMP_ERROR = -1,
@@ -596,6 +669,9 @@ extern "C"
 
 #define FDS_FILE_PTR(f) ((FILE *)(f).handle)
 
+    // READ opens for reading; WRITE opens for writing (truncating unless APPEND).
+    // APPEND can be used on its own. READ|WRITE opens for update; adding CREATE
+    // selects a truncating update open (w+b). Zero flags default to read-only.
     typedef enum
     {
         FDS_FILE_READ = 1 << 0,
@@ -757,40 +833,29 @@ extern "C"
     // should be left
     s32 safe_add(usize a, usize b, usize *res);
 
-    // Logging fuctions Start
+    // Logging functions
     // ================================================================================================================
-    bool fds_should_use_color(FILE *stream);
     const char *fds_shift_args(s32 *argc, char ***argv);
     void fds_log_impl(fds_log_level level, const char *file, s32 line,
                       const char *func, const char *fmt, ...) FDS_PRINTF_FMT(5, 6);
-
-    void print_indent(const char *meta_color, const char *reset);
-    void impl_newline(void);
-    void impl_set_file(const char *path);
-    void impl_set_level(fds_log_level level);
-
-    void impl_debug(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
-    void impl_error(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
-    void impl_warn(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
-    void impl_info(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
-    void impl_log(const char *fmt, ...) FDS_PRINTF_FMT(1, 2);
-
-    void core_log(fds_log_level level, const char *level_str,
-                  const char *base_color, const char *fmt, va_list args) FDS_PRINTF_FMT(4, 0);
-    // Logging fuctions End
+    void fds_log_set_level(fds_log_level level);
+    bool fds_log_set_file(const char *path);
+    // Logging functions End
     // ================================================================================================================
 
-    // Console utils fuctions Start
+    // Console utility functions Start
     // ================================================================================================================
 
     void fds_cli_init(s32 *argc, char ***argv);
 #ifdef _WIN32
+    /* Returned buffers are owned by the current thread's internal scratch arena.
+     * They are valid only during the enclosing FDS operation and must not be freed. */
     char *fds_internal_utf16_to_utf8(const wchar_t *utf16_str);
     wchar_t *fds_internal_utf8_to_utf16(const char *utf8_str);
 #endif
     usize utf8_strlen(const char *s);
 
-    // Console utils fuctions End
+    // Console utility functions End
     // ================================================================================================================
 
     // Flag parser fuctions Start
@@ -860,7 +925,9 @@ extern "C"
     // NULL terminated.
     bool sa_init_from_strings(StringArray *sa, const char *first, ...);
 
+    // Returned strings are FDS allocations; release them with fds_free().
     char *fds_strdup(const char *s);
+    char *fds_strdup_a(fds_allocator *allocator, const char *s);
 
     // Work with many arrays
     bool sa_copy(StringArray *dst, const StringArray *src); // deep copy
@@ -877,7 +944,7 @@ extern "C"
                      const char *str); // is there such a line?
 
     // Combine all lines into one, inserting a delimiter between them.
-    // Returns a new string (release via free()).
+    // Returns a new FDS allocation (release via fds_free()).
     char *sa_join(const StringArray *sa, const char *delimiter);
 
     // Split the str string by the delimiter separator and add all parts to the
@@ -902,13 +969,17 @@ extern "C"
     void sa_fprint(FILE *stream, const StringArray *sa);
 
     // --- Lifecycle ---
+    /* Initialize a fresh or zero-initialized array. Call sa_free() before reusing
+     * an already initialized array; sa_free() is safe on a zero-initialized value.
+     * The selected allocator must outlive the StringArray. */
     bool sa_new(StringArray *sa, usize initial_cap);
+    bool sa_new_a(StringArray *sa, usize initial_cap, fds_allocator *allocator);
     void sa_free(StringArray *sa);
 
     // --- Adding / removing ---
     bool sa_push(StringArray *sa, const char *str); // copies the string
     bool sa_push_many_impl(StringArray *sa, const char *first, ...);
-    char *sa_pop(StringArray *sa); // caller must free() the returned string
+    char *sa_pop(StringArray *sa); // caller must release with fds_free()
     bool sa_insert(StringArray *sa, usize idx, const char *str);
     bool sa_remove(StringArray *sa, usize idx);
 
@@ -927,12 +998,14 @@ extern "C"
 
     // File fuctions
     // Start================================================================================================================
+    // Returned buffers are FDS allocations; release them with fds_free().
     bool fds_file_read_bytes(const char *filepath, void **out_buf, usize *out_size);
 
     bool fds_file_write_bytes(const char *filepath, const void *buf, usize size);
 
     bool fds_file_append_bytes(const char *filepath, const void *buf, usize size);
 
+    // Returns a NUL-terminated FDS allocation; release it with fds_free().
     bool fds_read_entire_file(const char *filepath, char **out_data,
                               usize *out_size);
 
@@ -962,11 +1035,13 @@ extern "C"
     // String builder fuctions
     // Start================================================================================================================
 
-    // Create SB from a regular string
+    // Create SB from a regular string. The allocator must outlive the SB.
     SB sb_from_cstr(const char *str);
+    SB sb_from_cstr_a(const char *str, fds_allocator *allocator);
 
     // Create an empty SB
     SB sb_new(void);
+    SB sb_new_a(fds_allocator *allocator);
 
     // Attach sv to sb
     void sb_append_sv(SB *sb, SV sv);
@@ -995,6 +1070,9 @@ extern "C"
 
     // Appends one character
     void sb_append_char(SB *sb, char c);
+    // Appends a quoted JSON string, escaping quotes, backslashes and controls.
+    // UTF-8 bytes above 0x1F are preserved as-is.
+    void sb_append_json_string(SB *sb, SV value);
     // Creates a full copy of SB
     SB sb_clone(const SB *sb);
 
@@ -1065,6 +1143,7 @@ extern "C"
     SV sb_to_sv(const SB *sb);
 
     SB sv_to_sb(SV sv);
+    SB sv_to_sb_a(SV sv, fds_allocator *allocator);
 
     // String conversation fuctions End
     // ================================================================================================================
@@ -1098,6 +1177,7 @@ extern "C"
     // ==============================================================================================================
     GrowingArena growing_arena_create(size_t initial_capacity);
     void growing_arena_free(GrowingArena *arena);
+    // Resets offsets but retains blocks; subsequent allocations reuse capacity.
     void growing_arena_reset(GrowingArena *arena);
     size_t growing_arena_used(const GrowingArena *arena);
     size_t growing_arena_capacity(const GrowingArena *arena);
@@ -1123,10 +1203,8 @@ extern "C"
     usize fds_get_file_size(const char *filepath);
 
     s32 fds_file_read_to_arena(const char *filepath, FixedArena *arena, SV *out_sv);
-
-    // TODO: Implement this function!
-    // s32 fds_file_read_to_growing_arena(const char *filepath, FixedArena *arena,
-    // SV *out_sv);
+    s32 fds_file_read_to_growing_arena(const char *filepath, GrowingArena *arena,
+                                       SV *out_sv);
 
     s32 fds_file_read_to_sb(const char *filepath, SB *out_sb);
     s32 fds_file_write_sv(const char *filepath, SV content);
@@ -1142,6 +1220,8 @@ extern "C"
     // Deletes a folder and everything inside it.
     s32 fds_dir_delete_force(const char *dirpath);
 
+    // Returns 0 on success, 1 on error. Follows symbolic links on POSIX.
+    s32 fds_file_stat(const char *path, FdsFileInfo *out_info);
     time_t fds_get_file_mtime(const char *path);
 
     s32 fds_dir_create(const char *dirpath);
@@ -1149,8 +1229,9 @@ extern "C"
     s32 fds_file_exists(const char *filepath);
     s32 fds_dir_exists(const char *dirpath);
 
+    // Close an active iterator before reusing this structure; open resets it.
     s32 fds_dir_iter_open(const char *dirpath, FdsDirIter *iter);
-
+    // out_name is iterator-owned and remains valid only until the next call or close.
     s32 fds_dir_iter_next(FdsDirIter *iter, SV *out_name, s32 *out_is_dir);
 
     void fds_dir_iter_close(FdsDirIter *iter);
@@ -1191,9 +1272,24 @@ extern "C"
     // Writes changes to the file, keeping its comments, blank lines and order.
     bool ini_save(IniConfig *config, const char *filepath);
 
+    // Strict parsing APIs. out_config must be zero-initialized or previously
+    // freed. On failure it is reset; error reports the first syntax/I/O error
+    // (line and column are 1-based when available). LF, CRLF, CR and UTF-8 BOM
+    // are supported. Whole-line ;/# comments and whitespace-prefixed inline
+    // comments are supported. Quoted values decode backslash, quote, newline,
+    // carriage-return and tab escape sequences.
+    bool ini_parse_ex(const char *filepath, IniConfig *out_config,
+                      IniParseError *error);
+    bool ini_parse_sv_ex(SV content, IniConfig *out_config,
+                         IniParseError *error);
+    bool ini_parse_sb_ex(const SB *content, IniConfig *out_config,
+                         IniParseError *error);
+    const char *ini_parse_status_str(IniParseStatus status);
+
+    // Compatibility wrappers: return an empty config if parsing fails.
     IniConfig ini_parse(const char *filepath);
     IniConfig ini_parse_sv(SV content);
-    IniConfig ini_parse_sb(SB *content);
+    IniConfig ini_parse_sb(const SB *content);
 
     // INI fuctions End
     // ================================================================================================================
@@ -1207,24 +1303,26 @@ extern "C"
     // Run process and gets pointer to stdout stdin stderr file descryptors
     fds_cmd_result fds_cmd_run_ext(const char *cmd_utf8);
 
-    bool fds_run_cmd(FdsCmd *cmd, fds_cmd_result *out);
+    // Runs an argument array without consuming or modifying it.
+    bool fds_run_cmd(const FdsCmd *cmd, fds_cmd_result *out);
 
     void fds_cmd_result_free(fds_cmd_result *res);
 
-    void fds_append_pipe_data(char **buffer, usize *len, usize *cap,
+    bool fds_append_pipe_data(char **buffer, usize *len, usize *cap,
                               const char *chunk, usize chunk_size);
 
-    char *fds_cmd_render(const StringArray *cmd);
+    // Returns a shell-escaped command string owned by FDS; release with fds_free().
+    char *fds_cmd_render(const FdsCmd *cmd);
 
-    fds_cmd_result fds_cmd_run_sa(const StringArray *cmd);
+    fds_cmd_result fds_cmd_run_sa(const FdsCmd *cmd);
 
     bool fds_cmd_run_detached(const char *cmd_utf8);
 
     // Async / non-blocking process API (FdsProc)
     FdsProc fds_proc_start_ex(const char *cmd_utf8, FdsProcIOMode io_mode);
-    FdsProc fds_proc_start_sa_ex(const StringArray *cmd, FdsProcIOMode io_mode);
+    FdsProc fds_proc_start_sa_ex(const FdsCmd *cmd, FdsProcIOMode io_mode);
     FdsProc fds_proc_start(const char *cmd_utf8);
-    FdsProc fds_proc_start_sa(const StringArray *cmd);
+    FdsProc fds_proc_start_sa(const FdsCmd *cmd);
     bool fds_proc_is_running(FdsProc *proc);
     isize fds_proc_read_stdout(FdsProc *proc, void *buf, usize size);
     isize fds_proc_read_stderr(FdsProc *proc, void *buf, usize size);
@@ -1232,24 +1330,33 @@ extern "C"
     isize fds_proc_write(FdsProc *proc, const void *data, usize size);
     bool fds_proc_write_str(FdsProc *proc, const char *str);
     void fds_proc_close_stdin(FdsProc *proc);
+    // Waits for exit only; in FDS_PROC_PIPE mode the caller must keep draining
+    // stdout/stderr concurrently or the child can block when a pipe fills.
     s32 fds_proc_wait(FdsProc *proc);
+    // Closes stdin (sends EOF), drains stdout/stderr, and waits without pipe deadlock.
     fds_cmd_result fds_proc_wait_result(FdsProc *proc);
     bool fds_proc_kill(FdsProc *proc);
+    // Release pipe/process handles. The child is not implicitly terminated or
+    // detached: wait for it (or kill it and then wait) before closing the FdsProc.
     void fds_proc_close(FdsProc *proc);
 
     // Batch / parallel processes API (FdsProcs)
     bool fds_procs_start_ex(FdsProcs *procs, const char *cmd_utf8,
                             FdsProcIOMode io_mode);
-    bool fds_procs_start_sa_ex(FdsProcs *procs, const StringArray *cmd,
+    bool fds_procs_start_sa_ex(FdsProcs *procs, const FdsCmd *cmd,
                                FdsProcIOMode io_mode);
     bool fds_procs_start(FdsProcs *procs, const char *cmd_utf8);
-    bool fds_procs_start_sa(FdsProcs *procs, const StringArray *cmd);
-    void fds_procs_push(FdsProcs *procs, FdsProc proc);
+    bool fds_procs_start_sa(FdsProcs *procs, const FdsCmd *cmd);
+    bool fds_procs_push(FdsProcs *procs, FdsProc proc);
     usize fds_procs_active_count(FdsProcs *procs);
+    // Closes stdin, drains stdout/stderr concurrently (discarding the data), then waits.
     bool fds_procs_wait(FdsProcs *procs);
     bool fds_procs_wait_results(FdsProcs *procs, fds_cmd_result *out_results);
+    // Like fds_proc_wait(), this does not drain output pipes; keep consuming them
+    // while waiting, or use fds_procs_wait_results() to capture all output.
     isize fds_procs_wait_any(FdsProcs *procs);
     void fds_procs_kill_all(FdsProcs *procs);
+    // Call fds_procs_wait() after kill_all() and before free() to reap children.
     void fds_procs_free(FdsProcs *procs);
 
 #define fds_procs_foreach(it, procs)                                 \
@@ -1263,6 +1370,9 @@ extern "C"
 
     s32 fds_needs_rebuild_many(const char *output_path, const char *const *inputs,
                                usize input_count);
+    // StringView variant; inputs may be NULL only when input_count is zero.
+    s32 fds_needs_rebuild_many_sv(SV output_path, const SV *inputs,
+                                  usize input_count);
 
     s32 fds_mkdir_if_not_exists(const char *dirpath);
     // mkdir -p: creates `dirpath` and every missing parent. Returns 0 if the
@@ -1380,6 +1490,36 @@ extern "C"
     u64 fds_hash_cstr(const FdsHash *hash, const char *str);
 
     //=======================================================
+    //                       Checksum
+    //=======================================================
+    // CRC-32, CRC-32C and Adler-32. These detect accidental corruption; they
+    // are not cryptographic hashes and must not be used for authentication.
+
+    typedef enum
+    {
+        FDS_CHECKSUM_CRC32 = 0,
+        FDS_CHECKSUM_CRC32C,
+        FDS_CHECKSUM_ADLER32
+    } FdsChecksumAlgorithm;
+
+    typedef struct
+    {
+        FdsChecksumAlgorithm algorithm;
+        u32 state;
+        bool initialized;
+    } FdsChecksum;
+
+    bool fds_checksum_init(FdsChecksum *checksum,
+                           FdsChecksumAlgorithm algorithm);
+    bool fds_checksum_update(FdsChecksum *checksum,
+                             const void *data, usize size);
+    bool fds_checksum_finish(const FdsChecksum *checksum,
+                             u32 *out_result);
+    bool fds_checksum_compute(FdsChecksumAlgorithm algorithm,
+                              const void *data, usize size,
+                              u32 *out_result);
+
+    //=======================================================
     //                       Random
     //=======================================================
     // Xorshift32. Small, fast, deterministic for a given seed. Not suitable for
@@ -1479,6 +1619,7 @@ extern "C"
     s32 fds_path_dir_delete_force(const FdsPath *p);
     s32 fds_path_rename(const FdsPath *from, const FdsPath *to);
     time_t fds_path_mtime(const FdsPath *p);
+    s32 fds_path_stat(const FdsPath *p, FdsFileInfo *out_info);
     usize fds_path_file_size(const FdsPath *p);
     bool fds_path_read_bytes(const FdsPath *p, void **out_buf, usize *out_size);
 
@@ -1534,6 +1675,7 @@ extern "C"
 #endif
 
     void temp_arena_destroy(void);
+    void fds_thread_cleanup(void);
     void temp_arena_restore_mark(FixedArenaMark *mark);
     char *temp_arena_sprintf(FixedArena *arena, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
     void temp_arena_reset(void);
@@ -1547,10 +1689,11 @@ extern "C"
     // CONDITION_VARIABLE). No heap allocation inside primitives, so they are safe
     // to create in one thread and use / destroy in another.
     //
-    // IMPORTANT (allocator): the default fds_allocator is THREAD-LOCAL. Memory
-    // from FDS_MALLOC / fds_alloc must be freed by the thread that allocated it.
-    // Pass data to a worker through the `arg` struct that the creator owns, and
-    // let the creator free it after fds_thread_join().
+    // IMPORTANT (allocator): the default fds_allocator is THREAD-LOCAL. Every
+    // allocation is owned by the allocator active when it was created. Non-temp
+    // blocks may be freed from another thread (the free is forwarded to the owner),
+    // but that allocator must remain alive until the owner processes the free.
+    // Temporary blocks remain thread-local and must be released by their owner.
 
     typedef s32 (*FdsThreadFn)(void *arg);
 
@@ -1711,6 +1854,8 @@ typedef struct
 #ifdef FDS_IMPL
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1729,6 +1874,7 @@ typedef struct
 #define DrawTextEx Win32DrawTextEx
 
 #include <windows.h>
+#include <wchar.h>
 #include <process.h>
 
 #undef CloseWindow
@@ -1741,7 +1887,6 @@ typedef struct
 #include <shellapi.h>
 #include <time.h>
 #else
-#include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <poll.h>
@@ -1766,24 +1911,83 @@ typedef struct
     FDS_THREAD_LOCAL s32 temp_arena_initialized = 0;
     FDS_THREAD_LOCAL usize temp_arena_capacity = 0; /* 0 = TEMP_ARENA_SIZE */
 
-    FDS_THREAD_LOCAL __attribute__((unused)) static FdsConsole console = {
-        .log = impl_log,
-        .info = impl_info,
-        .warn = impl_warn,
-        .error = impl_error,
-        .debug = impl_debug,
-        .newline = impl_newline,
-        .setLevel = impl_set_level,
-        .setFile = impl_set_file};
+    /* Private scratch arena: separate from the public, fixed-size temp arena. */
+    static FDS_THREAD_LOCAL GrowingArena fds_internal_arena_instance = zero;
+    static FDS_THREAD_LOCAL fds_allocator *fds_internal_arena_owner = NULL;
+    static FDS_THREAD_LOCAL bool fds_internal_arena_initialized = false;
+
     typedef struct
     {
-        int indent_level;
-        fds_log_level min_level;
+        GrowingArena *arena;
+        GrowingArenaMark mark;
+        bool active;
+    } FdsInternalArenaScope;
 
+    static GrowingArena *fds_internal_arena_get(void)
+    {
+        if (!fds_internal_arena_initialized)
+        {
+            fds_allocator *owner = fds_allocator_current();
+            if (!owner)
+                return NULL;
+
+            GrowingArena arena = growing_arena_create(
+                FDS_INTERNAL_ARENA_INITIAL_CAPACITY);
+            if (!arena.first)
+                return NULL;
+
+            fds_internal_arena_instance = arena;
+            fds_internal_arena_owner = owner;
+            fds_internal_arena_initialized = true;
+        }
+        return &fds_internal_arena_instance;
+    }
+
+    static void fds_internal_arena_destroy(void)
+    {
+        if (fds_internal_arena_initialized)
+        {
+            growing_arena_free(&fds_internal_arena_instance);
+            fds_internal_arena_owner = NULL;
+            fds_internal_arena_initialized = false;
+        }
+    }
+
+    static __attribute__((unused)) FdsInternalArenaScope
+    fds_internal_arena_scope_begin(void)
+    {
+        FdsInternalArenaScope scope = zero;
+        GrowingArena *arena = fds_internal_arena_get();
+        if (!arena)
+            return scope;
+        scope.arena = arena;
+        scope.mark = growing_arena_mark(arena);
+        scope.active = true;
+        return scope;
+    }
+
+    static __attribute__((unused)) void
+    fds_internal_arena_scope_end(FdsInternalArenaScope *scope)
+    {
+        if (!scope || !scope->active || !scope->arena)
+            return;
+        growing_arena_restore(scope->arena, scope->mark);
+        scope->active = false;
+    }
+
+#define FDS_INTERNAL_ARENA_SCOPE() \
+    FdsInternalArenaScope _fds_internal_arena_scope \
+        __attribute__((cleanup(fds_internal_arena_scope_end))) = \
+            fds_internal_arena_scope_begin()
+
+    typedef struct
+    {
+        fds_log_level min_level;
         FILE *log_file;
     } FdsLoggerState;
     FDS_THREAD_LOCAL FdsLoggerState g_state = {
-        .indent_level = 0, .min_level = FINFO, .log_file = NULL};
+        .min_level = FINFO,
+        .log_file = NULL};
 
 #ifndef NO_FAKEMAIN
 
@@ -1810,8 +2014,7 @@ typedef struct
 
         // fds_free(argv);
 
-        if (temp_arena_initialized)
-            temp_arena_destroy();
+        fds_thread_cleanup();
 #ifdef DEBUG_MEM
         fds_allocator_print_stats(fds_allocator_current());
 #endif
@@ -1829,11 +2032,220 @@ typedef struct
 
     s32 safe_add(usize a, usize b, usize *res)
     {
-        if (a > SIZE_MAX - b)
+        if (!res || a > SIZE_MAX - b)
             return 0;
         *res = a + b;
         return 1;
     }
+
+    //=======================================================
+    //                STRING VALIDATOR IMPLEMENTATION
+    //=======================================================
+
+    static bool fds_str_utf8_sequence(const u8 *p, usize *out_size)
+    {
+        if (!p || !out_size)
+            return false;
+
+        u8 c0 = p[0];
+        if (c0 < 0x80)
+        {
+            *out_size = 1;
+            return true;
+        }
+
+        // Reject continuation bytes as leading bytes, overlong encodings,
+        // UTF-16 surrogates, and code points above U+10FFFF.
+        if (c0 >= 0xC2 && c0 <= 0xDF)
+        {
+            if (p[1] == 0 || (p[1] & 0xC0) != 0x80)
+                return false;
+            *out_size = 2;
+            return true;
+        }
+
+        if (c0 >= 0xE0 && c0 <= 0xEF)
+        {
+            u8 c1 = p[1];
+            if (c1 == 0)
+                return false;
+            u8 c2 = p[2];
+            if ((c2 & 0xC0) != 0x80)
+                return false;
+            if (c0 == 0xE0)
+            {
+                if (c1 < 0xA0 || c1 > 0xBF)
+                    return false;
+            }
+            else if (c0 == 0xED)
+            {
+                if (c1 < 0x80 || c1 > 0x9F)
+                    return false;
+            }
+            else if ((c1 & 0xC0) != 0x80)
+            {
+                return false;
+            }
+            *out_size = 3;
+            return true;
+        }
+
+        if (c0 >= 0xF0 && c0 <= 0xF4)
+        {
+            u8 c1 = p[1];
+            if (c1 == 0)
+                return false;
+            u8 c2 = p[2];
+            if (c2 == 0)
+                return false;
+            u8 c3 = p[3];
+            if ((c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80)
+                return false;
+            if (c0 == 0xF0)
+            {
+                if (c1 < 0x90 || c1 > 0xBF)
+                    return false;
+            }
+            else if (c0 == 0xF4)
+            {
+                if (c1 < 0x80 || c1 > 0x8F)
+                    return false;
+            }
+            else if ((c1 & 0xC0) != 0x80)
+            {
+                return false;
+            }
+            *out_size = 4;
+            return true;
+        }
+
+        return false;
+    }
+
+    bool fds_str_validator_init(FdsStrValidator *validator,
+                                const FdsStrRule *rules, usize rules_count,
+                                usize min_length, usize max_length,
+                                bool allow_utf8)
+    {
+        if (!validator)
+            return false;
+
+        validator->initialized = false;
+
+        if ((rules_count != 0 && !rules) ||
+            (max_length != 0 && min_length > max_length))
+        {
+            return false;
+        }
+
+        FdsStrValidator tmp = zero;
+        tmp.min_length = min_length;
+        tmp.max_length = max_length;
+        tmp.allow_utf8 = allow_utf8;
+
+        for (usize i = 0; i < rules_count; ++i)
+        {
+            const FdsStrRule *rule = &rules[i];
+            if (!rule->chars ||
+                (rule->mode != FDS_STR_ALLOW && rule->mode != FDS_STR_DENY))
+            {
+                return false;
+            }
+
+            u8 flag;
+            if (rule->mode == FDS_STR_ALLOW)
+            {
+                flag = FDS_STR_CHAR_ALLOW;
+                tmp.has_allow = true;
+            }
+            else
+            {
+                flag = FDS_STR_CHAR_DENY;
+            }
+
+            const u8 *p = (const u8 *)rule->chars;
+            for (; *p; ++p)
+            {
+                if (*p >= 0x80)
+                    return false;
+                tmp.chars[*p] |= flag;
+            }
+        }
+
+        tmp.initialized = true;
+        *validator = tmp;
+        return true;
+    }
+
+    FdsStrResult fds_str_validate(const char *str,
+                                  const FdsStrValidator *validator)
+    {
+        if (!str || !validator || !validator->initialized ||
+            (validator->max_length != 0 &&
+             validator->min_length > validator->max_length))
+        {
+            return FDS_STR_INVALID_ARGUMENT;
+        }
+
+        const u8 *p = (const u8 *)str;
+        usize length = 0;
+
+        while (*p)
+        {
+            if (validator->max_length != 0 && length >= validator->max_length)
+                return FDS_STR_TOO_LONG;
+
+            usize sequence_size = 1;
+            if (*p >= 0x80)
+            {
+                if (!validator->allow_utf8)
+                    return FDS_STR_UTF8_NOT_ALLOWED;
+                if (!fds_str_utf8_sequence(p, &sequence_size))
+                    return FDS_STR_INVALID_UTF8;
+            }
+            else
+            {
+                u8 flags = validator->chars[*p];
+                if ((flags & FDS_STR_CHAR_DENY) != 0 ||
+                    (validator->has_allow &&
+                     (flags & FDS_STR_CHAR_ALLOW) == 0))
+                {
+                    return FDS_STR_DISALLOWED_CHAR;
+                }
+            }
+
+            if (validator->max_length != 0 &&
+                (length > validator->max_length ||
+                 sequence_size > validator->max_length - length))
+            {
+                return FDS_STR_TOO_LONG;
+            }
+
+            length += sequence_size;
+            p += sequence_size;
+        }
+
+        if (length < validator->min_length)
+            return FDS_STR_TOO_SHORT;
+
+        return FDS_STR_VALID;
+    }
+
+    const char *fds_str_result_str(FdsStrResult result)
+    {
+        switch (result)
+        {
+        case FDS_STR_VALID: return "valid";
+        case FDS_STR_INVALID_ARGUMENT: return "invalid argument";
+        case FDS_STR_UTF8_NOT_ALLOWED: return "UTF-8 is not allowed";
+        case FDS_STR_DISALLOWED_CHAR: return "disallowed character";
+        case FDS_STR_TOO_SHORT: return "string is too short";
+        case FDS_STR_TOO_LONG: return "string is too long";
+        case FDS_STR_INVALID_UTF8: return "invalid UTF-8 sequence";
+        }
+        return "unknown string validation result";
+    }
+
 
     const char *fds_shift_args(s32 *argc, char ***argv)
     {
@@ -1845,196 +2257,175 @@ typedef struct
         return result;
     }
 
-    // Loging functions Start
+    // Logging functions
     // ================================================================================================================
 
-    bool fds_should_use_color(FILE *stream)
+    static bool fds_should_use_color(FILE *stream)
     {
-        return FDS_ISATTY(FDS_FILENO(stream)) != 0;
+        return stream && FDS_ISATTY(FDS_FILENO(stream)) != 0;
+    }
+
+    static const char *fds_log_level_name(fds_log_level level)
+    {
+        switch (level)
+        {
+        case FINFO:  return "INFO";
+        case FWARN:  return "WARN";
+        case FERROR: return "ERROR";
+        case FDEBUG: return "DEBUG";
+        case FFATAL: return "FATAL";
+        default:     return "UNKNOWN";
+        }
+    }
+
+    static const char *fds_log_level_color(fds_log_level level)
+    {
+        switch (level)
+        {
+        case FINFO:  return "\x1b[32m";
+        case FWARN:  return "\x1b[33m";
+        case FERROR: return "\x1b[31m";
+        case FDEBUG: return "\x1b[90m";
+        case FFATAL: return "\x1b[35m";
+        default:     return "";
+        }
+    }
+
+    static s32 fds_log_level_rank(fds_log_level level)
+    {
+        switch (level)
+        {
+        case FDEBUG: return 0;
+        case FINFO:  return 1;
+        case FWARN:  return 2;
+        case FERROR: return 3;
+        case FFATAL: return 4;
+        default:     return -1;
+        }
+    }
+
+    static void fds_log_write(FILE *stream, bool use_color, fds_log_level level,
+                              const char *file, s32 line, const char *func,
+                              const char *fmt, va_list args,
+                              const struct tm *time_info)
+    {
+        if (!stream || !fmt || !time_info)
+            return;
+
+        const char *name = fds_log_level_name(level);
+        const char *color = use_color ? fds_log_level_color(level) : "";
+        const char *reset = use_color ? "\x1b[0m" : "";
+#ifndef SHORT_LOG
+        const char *meta_color = use_color ? "\x1b[90m" : "";
+#endif
+
+        fprintf(stream, "%s[%s]%s [%02d:%02d:%02d] ", color, name, reset,
+                time_info->tm_hour, time_info->tm_min, time_info->tm_sec);
+#ifndef SHORT_LOG
+        fprintf(stream, "%s%s:%d:%s:%s ", meta_color,
+                file ? file : "?", line, func ? func : "?", reset);
+#else
+        (void)file;
+        (void)line;
+        (void)func;
+#endif
+
+        va_list args_copy;
+        va_copy(args_copy, args);
+        vfprintf(stream, fmt, args_copy);
+        va_end(args_copy);
+        fputc('\n', stream);
+        fflush(stream);
     }
 
     void fds_log_impl(fds_log_level level, const char *file, s32 line,
                       const char *func, const char *fmt, ...)
     {
-        const char *prefix = "";
-        const char *color = "";
-        const char *reset = "";
-        const char *meta_color = "";
-        FILE *stream = stdout;
-
-        switch (level)
+        if (level < FINFO || level > FFATAL)
         {
-        case FINFO:
-            prefix = "[INFO] ";
-            color = "\x1b[32m";
-            break;
-        case FWARN:
-            prefix = "[WARN] ";
-            color = "\x1b[33m";
-            break;
-        case FERROR:
-            prefix = "[ERROR]";
-            color = "\x1b[31m";
-            stream = stderr;
-            break;
-        case FFATAL:
-            prefix = "[FATAL]";
-            color = "\x1b[35m";
-            stream = stderr;
-            break;
-        case FDEBUG:
-            prefix = "[DEBUG]";
-            color = "\x1b[38m";
-            stream = stderr;
-            break;
+            fprintf(stderr, "[ERROR] fds_log received an invalid level: %d\n", (int)level);
+            fflush(stderr);
+            return;
+        }
+        if (fds_log_level_rank(level) < fds_log_level_rank(g_state.min_level))
+            return;
+
+        if (!fmt)
+        {
+            fputs("[ERROR] fds_log received a NULL format string\n", stderr);
+            fflush(stderr);
+            if (level == FFATAL)
+                exit(69);
+            return;
         }
 
-        if (fds_should_use_color(stream))
-        {
-            reset = "\x1b[0m";
-            meta_color = "\x1b[90m";
-        }
-        else
-        {
-            color = "";
-            reset = "";
-            meta_color = "";
-        }
-#ifdef SHORT_LOG
-        (void)line;
-        (void)func;
-        (void)file;
-        fprintf(stream, "%s%s%s%s:%s", color, prefix, reset, meta_color, reset);
+        FILE *stream = (level == FERROR || level == FFATAL || level == FDEBUG)
+                           ? stderr
+                           : stdout;
+
+        time_t now = time(NULL);
+        struct tm time_info = {0};
+#ifdef _WIN32
+        (void)localtime_s(&time_info, &now);
 #else
-        fprintf(stream, "%s%s%s %s%s:%d:%s:%s ", color, prefix, reset, meta_color,
-                file, line, func, reset);
+        (void)localtime_r(&now, &time_info);
 #endif
+
         va_list args;
         va_start(args, fmt);
-        vfprintf(stream, fmt, args);
-        va_end(args);
+        fds_log_write(stream, fds_should_use_color(stream), level,
+                      file, line, func, fmt, args, &time_info);
 
-        fprintf(stream, "\n");
-        fflush(stream);
+        if (g_state.log_file)
+        {
+            fds_log_write(g_state.log_file, false, level,
+                          file, line, func, fmt, args, &time_info);
+        }
+        va_end(args);
 
         if (level == FFATAL)
-        {
             exit(69);
-        }
     }
 
-    // Advanced logger functions
-    void core_log(fds_log_level level, const char *level_str,
-                  const char *base_color, const char *fmt, va_list args)
+    void fds_log_set_level(fds_log_level level)
     {
-        if (level < g_state.min_level)
+        if (level < FINFO || level > FFATAL)
             return;
-        const char *color = base_color;
-        const char *reset = "";
-        const char *meta_color = "";
-        FILE *stream = stdout;
+        g_state.min_level = level;
+    }
 
-        if (fds_should_use_color(stream))
-        {
-            reset = "\x1b[0m";
-            meta_color = "\x1b[90m";
-        }
-        else
-        {
-            color = "";
-            reset = "";
-            meta_color = "";
-        }
+    bool fds_log_set_file(const char *path)
+    {
+        if (path && !path[0])
+            return false;
 
-        va_list args_copy;
-        va_copy(args_copy, args);
-        int len = vsnprintf(NULL, 0, fmt, args_copy);
-        va_end(args_copy);
-        FixedArenaMark mark = temp_mark();
-        char *msg = (char *)fixed_arena_alloc(temp_arena_get(), len + 1);
-        vsnprintf(msg, len + 1, fmt, args);
-
-        while (len > 0 && (msg[len - 1] == '\n' || msg[len - 1] == '\r'))
+        if (!path)
         {
-            msg[--len] = '\0';
+            if (g_state.log_file)
+            {
+                fclose(g_state.log_file);
+                g_state.log_file = NULL;
+            }
+            return true;
         }
 
-        time_t t = time(NULL);
-        struct tm tm_info = *localtime(&t);
-
-        print_indent(meta_color, reset);
-        printf("%s[%02d:%02d:%02d] [%s]%s ", meta_color, tm_info.tm_hour,
-               tm_info.tm_min, tm_info.tm_sec, level_str, reset);
-        printf("%s%s%s\n", color, msg, reset);
-
-        if (g_state.log_file)
+        /* Open first so a failed switch does not discard the current log file. */
+        FILE *new_file = fopen(path, "w");
+        if (!new_file)
         {
-            fprintf(g_state.log_file, "[%02d:%02d:%02d] [%s] %s\n", tm_info.tm_hour,
-                    tm_info.tm_min, tm_info.tm_sec, level_str, msg);
-            fflush(g_state.log_file);
+            fds_log(FERROR, "failed to open log file: %s", path);
+            return false;
         }
-        temp_restore(mark);
-    }
 
-    void impl_log(const char *fmt, ...)
-    {
-        va_list args;
-        va_start(args, fmt);
-        core_log(FINFO, "LOG", CLR_CYAN, fmt, args);
-        va_end(args);
-    }
-
-    void impl_info(const char *fmt, ...)
-    {
-        va_list args;
-        va_start(args, fmt);
-        core_log(FINFO, "INFO", CLR_BLUE, fmt, args);
-        va_end(args);
-    }
-
-    void impl_warn(const char *fmt, ...)
-    {
-        va_list args;
-        va_start(args, fmt);
-        core_log(FWARN, "WARN", CLR_YELLOW, fmt, args);
-        va_end(args);
-    }
-
-    void impl_error(const char *fmt, ...)
-    {
-        va_list args;
-        va_start(args, fmt);
-        core_log(FERROR, "ERROR", CLR_RED, fmt, args);
-        va_end(args);
-    }
-
-    void impl_debug(const char *fmt, ...)
-    {
-        va_list args;
-        va_start(args, fmt);
-        core_log(FDEBUG, "DEBUG", CLR_GRAY, fmt, args);
-        va_end(args);
-    }
-
-    void impl_set_level(fds_log_level level) { g_state.min_level = level; }
-    void impl_set_file(const char *path)
-    {
         if (g_state.log_file)
             fclose(g_state.log_file);
-        g_state.log_file = fopen(path, "w");
-    }
-    void impl_newline(void) { printf("\n"); }
-
-    void print_indent(const char *meta_color, const char *reset)
-    {
-        for (int i = 0; i < g_state.indent_level; i++)
-            printf("%s│%s  ", meta_color, reset);
+        g_state.log_file = new_file;
+        return true;
     }
 
-    // Loging functions End
     // ================================================================================================================
 
-    // Console utils functions Start
+    // Console utility functions Start
     // ================================================================================================================
 
 #ifdef _WIN32
@@ -2043,15 +2434,26 @@ typedef struct
         if (!utf8_str)
             return NULL;
 
-        s32 len = MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, NULL, 0);
-        if (len <= 0)
+        GrowingArena *arena = fds_internal_arena_get();
+        if (!arena)
             return NULL;
 
-        wchar_t *wstr = (wchar_t *)FDS_MALLOC(len * sizeof(wchar_t));
+        int len = MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, NULL, 0);
+        if (len <= 0 || (usize)len > SIZE_MAX / sizeof(wchar_t))
+            return NULL;
+
+        GrowingArenaMark mark = growing_arena_mark(arena);
+        wchar_t *wstr = (wchar_t *)growing_arena_alloc_array(
+            arena, (usize)len, sizeof(wchar_t));
         if (!wstr)
             return NULL;
 
-        MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, wstr, len);
+        int converted = MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, wstr, len);
+        if (converted != len)
+        {
+            growing_arena_restore(arena, mark);
+            return NULL;
+        }
         return wstr;
     }
 
@@ -2060,15 +2462,25 @@ typedef struct
         if (!utf16_str)
             return NULL;
 
-        s32 len = WideCharToMultiByte(CP_UTF8, 0, utf16_str, -1, NULL, 0, NULL, NULL);
+        GrowingArena *arena = fds_internal_arena_get();
+        if (!arena)
+            return NULL;
+
+        int len = WideCharToMultiByte(CP_UTF8, 0, utf16_str, -1, NULL, 0, NULL, NULL);
         if (len <= 0)
             return NULL;
 
-        char *str = (char *)FDS_MALLOC(len);
+        GrowingArenaMark mark = growing_arena_mark(arena);
+        char *str = (char *)growing_arena_alloc(arena, (usize)len);
         if (!str)
             return NULL;
 
-        WideCharToMultiByte(CP_UTF8, 0, utf16_str, -1, str, len, NULL, NULL);
+        int converted = WideCharToMultiByte(CP_UTF8, 0, utf16_str, -1, str, len, NULL, NULL);
+        if (converted != len)
+        {
+            growing_arena_restore(arena, mark);
+            return NULL;
+        }
         return str;
     }
 #endif
@@ -2129,29 +2541,141 @@ typedef struct
     // Procs functions Start
     // ================================================================================================================
 
-    void fds_append_pipe_data(char **buffer, usize *len, usize *cap,
-                              const char *chunk, usize chunk_size)
+#ifndef _WIN32
+    /* Serialize FDS fork/pipe setup so a concurrently spawned FDS child does not
+     * inherit another FDS process' pipe ends before FD_CLOEXEC takes effect. */
+    static pthread_mutex_t fds_spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+    static bool fds_pipe_cloexec_posix(s32 pipe_fds[2])
     {
-        if (*len + chunk_size + 1 > *cap)
+        if (pipe(pipe_fds) != 0)
+            return false;
+
+        for (s32 i = 0; i < 2; ++i)
         {
-            *cap = (*cap == 0) ? 1024 : (*cap * 2) + chunk_size;
-            char *new_buf = (char *)FDS_REALLOC(*buffer, *cap);
-            if (new_buf)
+            s32 flags = fcntl(pipe_fds[i], F_GETFD, 0);
+            if (flags == -1 || fcntl(pipe_fds[i], F_SETFD, flags | FD_CLOEXEC) == -1)
             {
-                *buffer = new_buf;
-            }
-            else
-            {
-                fds_log(FFATAL, "Out of memory! By more memory!!!");
+                close(pipe_fds[0]);
+                close(pipe_fds[1]);
+                pipe_fds[0] = -1;
+                pipe_fds[1] = -1;
+                return false;
             }
         }
+        return true;
+    }
+
+    static bool fds_proc_set_nonblock_posix(s32 fd)
+    {
+        s32 flags = fcntl(fd, F_GETFL, 0);
+        return flags != -1 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
+    }
+
+    /* write(2) to a closed pipe raises SIGPIPE. Keep that signal local to this
+     * write and consume only the newly generated pending signal on EPIPE. */
+    static ssize_t fds_write_no_sigpipe_posix(s32 fd, const void *data, usize size)
+    {
+        sigset_t set, old_set, pending;
+        sigemptyset(&set);
+        sigaddset(&set, SIGPIPE);
+
+        s32 mask_rc = pthread_sigmask(SIG_BLOCK, &set, &old_set);
+        if (mask_rc != 0)
+        {
+            errno = mask_rc;
+            return -1;
+        }
+
+        bool was_pending = false;
+        if (sigpending(&pending) == 0)
+            was_pending = sigismember(&pending, SIGPIPE) == 1;
+
+        ssize_t result;
+        do
+        {
+            result = write(fd, data, size);
+        } while (result == -1 && errno == EINTR);
+
+        s32 saved_errno = errno;
+        if (result == -1 && saved_errno == EPIPE && !was_pending)
+        {
+            struct timespec zero_timeout = {0, 0};
+            while (sigtimedwait(&set, NULL, &zero_timeout) == -1 && errno == EINTR)
+            {
+            }
+        }
+
+        s32 restore_rc = pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+        if (restore_rc != 0 && result >= 0)
+        {
+            errno = restore_rc;
+            return -1;
+        }
+        errno = saved_errno;
+        return result;
+    }
+#endif // !_WIN32: POSIX process helpers
+
+
+    bool fds_append_pipe_data(char **buffer, usize *len, usize *cap,
+                              const char *chunk, usize chunk_size)
+    {
+        if (!buffer || !len || !cap || (chunk_size > 0 && !chunk) ||
+            (*cap > 0 && !*buffer) ||
+            (*buffer && (*cap == 0 || *len >= *cap)) || *len > *cap)
+        {
+            fds_log(FERROR, "Invalid process pipe buffer state");
+            return false;
+        }
+        if (chunk_size == 0)
+        {
+            if (*buffer)
+                (*buffer)[*len] = '\0';
+            return true;
+        }
+
+        usize needed;
+        if (!safe_add(*len, chunk_size, &needed) ||
+            !safe_add(needed, 1, &needed))
+        {
+            fds_log(FERROR, "Process pipe output size overflow");
+            return false;
+        }
+
+        if (*cap < needed)
+        {
+            usize new_cap = *cap ? *cap : 1024;
+            while (new_cap < needed)
+            {
+                if (new_cap > SIZE_MAX / 2)
+                {
+                    new_cap = needed;
+                    break;
+                }
+                new_cap *= 2;
+            }
+
+            char *new_buf = (char *)FDS_REALLOC(*buffer, new_cap);
+            if (!new_buf)
+            {
+                fds_log(FERROR, "Out of memory while collecting process output");
+                return false;
+            }
+            *buffer = new_buf;
+            *cap = new_cap;
+        }
+
         memcpy(*buffer + *len, chunk, chunk_size);
         *len += chunk_size;
         (*buffer)[*len] = '\0';
+        return true;
     }
 
     void fds_cmd_result_free(fds_cmd_result *res)
     {
+        if (!res)
+            return;
         if (res->stdout_data)
             FDS_FREE(res->stdout_data);
         if (res->stderr_data)
@@ -2161,18 +2685,26 @@ typedef struct
         res->stderr_len = 0;
         res->stdout_len = 0;
         res->exit_code = -1;
+        res->success = false;
     }
 
     fds_cmd_result fds_cmd_run_ext(const char *cmd_utf8)
     {
         fds_cmd_result res = zero;
+        res.exit_code = -1;
+        if (!cmd_utf8)
+            return res;
         // Initialize the buffers with empty strings so printf calls are always safe.
         res.stdout_data = (char *)FDS_CALLOC(1, 1);
         res.stderr_data = (char *)FDS_CALLOC(1, 1);
 
-        usize out_cap = 1, err_cap = 1;
+        usize out_cap = res.stdout_data ? 1 : 0;
+        usize err_cap = res.stderr_data ? 1 : 0;
+        bool out_capture_ok = true;
+        bool err_capture_ok = true;
 
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         SECURITY_ATTRIBUTES sa = zero;
         sa.nLength = sizeof(SECURITY_ATTRIBUTES);
         sa.bInheritHandle = TRUE;
@@ -2182,20 +2714,34 @@ typedef struct
         // Create pipes for stdout and stderr
         if (!CreatePipe(&out_rd, &out_wr, &sa, 0))
             return res;
-        SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT,
-                             0); // read end of the pipe should not be inherited by the child process
-
         if (!CreatePipe(&err_rd, &err_wr, &sa, 0))
         {
             CloseHandle(out_rd);
             CloseHandle(out_wr);
             return res;
         }
-        SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0);
+        if (!SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0))
+        {
+            CloseHandle(out_rd);
+            CloseHandle(out_wr);
+            CloseHandle(err_rd);
+            CloseHandle(err_wr);
+            return res;
+        }
+
+        if (!SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0))
+        {
+            CloseHandle(out_rd);
+            CloseHandle(out_wr);
+            CloseHandle(err_rd);
+            CloseHandle(err_wr);
+            return res;
+        }
 
         STARTUPINFOW si = zero;
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
         si.hStdOutput = out_wr;
         si.hStdError = err_wr;
         si.wShowWindow = SW_HIDE;
@@ -2213,14 +2759,12 @@ typedef struct
 
         if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
         {
-            FDS_FREE(wcmd);
             CloseHandle(out_rd);
             CloseHandle(out_wr);
             CloseHandle(err_rd);
             CloseHandle(err_wr);
             return res;
         }
-        FDS_FREE(wcmd);
 
         CloseHandle(out_wr);
         CloseHandle(err_wr);
@@ -2241,8 +2785,10 @@ typedef struct
                 if (ReadFile(out_rd, chunk, sizeof(chunk), &bytes_read, NULL) &&
                     bytes_read > 0)
                 {
-                    fds_append_pipe_data(&res.stdout_data, &res.stdout_len, &out_cap, chunk,
-                                         bytes_read);
+                    if (out_capture_ok &&
+                        !fds_append_pipe_data(&res.stdout_data, &res.stdout_len,
+                                              &out_cap, chunk, bytes_read))
+                        out_capture_ok = false;
                     data_read = true;
                 }
                 else
@@ -2263,8 +2809,10 @@ typedef struct
                 if (ReadFile(err_rd, chunk, sizeof(chunk), &bytes_read, NULL) &&
                     bytes_read > 0)
                 {
-                    fds_append_pipe_data(&res.stderr_data, &res.stderr_len, &err_cap, chunk,
-                                         bytes_read);
+                    if (err_capture_ok &&
+                        !fds_append_pipe_data(&res.stderr_data, &res.stderr_len,
+                                              &err_cap, chunk, bytes_read))
+                        err_capture_ok = false;
                     data_read = true;
                 }
                 else
@@ -2295,78 +2843,148 @@ typedef struct
 
 #else
         // POSIX
-        s32 out_pipe[2], err_pipe[2];
-        if (pipe(out_pipe) == -1 || pipe(err_pipe) == -1)
+        s32 out_pipe[2] = {-1, -1};
+        s32 err_pipe[2] = {-1, -1};
+        pthread_mutex_lock(&fds_spawn_mutex);
+        if (!fds_pipe_cloexec_posix(out_pipe) || !fds_pipe_cloexec_posix(err_pipe))
+        {
+            pthread_mutex_unlock(&fds_spawn_mutex);
+            if (out_pipe[0] >= 0) close(out_pipe[0]);
+            if (out_pipe[1] >= 0) close(out_pipe[1]);
+            if (err_pipe[0] >= 0) close(err_pipe[0]);
+            if (err_pipe[1] >= 0) close(err_pipe[1]);
             return res;
+        }
 
         pid_t pid = fork();
         if (pid < 0)
-            return res;
-
-        if (pid == 0)
-        { // Child
-            dup2(out_pipe[1], STDOUT_FILENO);
-            dup2(err_pipe[1], STDERR_FILENO);
+        {
+            pthread_mutex_unlock(&fds_spawn_mutex);
             close(out_pipe[0]);
             close(out_pipe[1]);
             close(err_pipe[0]);
             close(err_pipe[1]);
+            return res;
+        }
 
+        if (pid == 0)
+        {
+            if (dup2(out_pipe[1], STDOUT_FILENO) == -1 ||
+                dup2(err_pipe[1], STDERR_FILENO) == -1)
+                _exit(126);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            close(err_pipe[0]);
+            close(err_pipe[1]);
             execl("/bin/sh", "sh", "-c", cmd_utf8, (char *)NULL);
             _exit(127);
         }
 
-        // Parent
+        pthread_mutex_unlock(&fds_spawn_mutex);
         close(out_pipe[1]);
         close(err_pipe[1]);
         res.success = true;
+        if (!fds_proc_set_nonblock_posix(out_pipe[0]) ||
+            !fds_proc_set_nonblock_posix(err_pipe[0]))
+        {
+            kill(pid, SIGKILL);
+            close(out_pipe[0]);
+            close(err_pipe[0]);
+            s32 status = 0;
+            while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
+            {
+            }
+            res.success = false;
+            return res;
+        }
 
         struct pollfd pfd[2];
         pfd[0].fd = out_pipe[0];
         pfd[0].events = POLLIN;
+        pfd[0].revents = 0;
         pfd[1].fd = err_pipe[0];
         pfd[1].events = POLLIN;
+        pfd[1].revents = 0;
 
         while (pfd[0].fd != -1 || pfd[1].fd != -1)
         {
-            if (poll(pfd, 2, -1) < 0)
+            s32 poll_rc = poll(pfd, 2, -1);
+            if (poll_rc < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                kill(pid, SIGKILL);
                 break;
+            }
 
             char chunk[4096];
-
-            for (s32 i = 0; i < 2; i++)
+            for (s32 i = 0; i < 2; ++i)
             {
-                if (pfd[i].fd != -1 && (pfd[i].revents & POLLIN))
+                if (pfd[i].fd == -1 ||
+                    !(pfd[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))
+                    continue;
+
+                for (;;)
                 {
                     ssize_t bytes = read(pfd[i].fd, chunk, sizeof(chunk));
                     if (bytes > 0)
                     {
                         if (i == 0)
-                            fds_append_pipe_data(&res.stdout_data, &res.stdout_len, &out_cap,
-                                                 chunk, bytes);
-                        else
-                            fds_append_pipe_data(&res.stderr_data, &res.stderr_len, &err_cap,
-                                                 chunk, bytes);
+                        {
+                            if (out_capture_ok &&
+                                !fds_append_pipe_data(&res.stdout_data, &res.stdout_len,
+                                                      &out_cap, chunk, (usize)bytes))
+                                out_capture_ok = false;
+                        }
+                        else if (err_capture_ok &&
+                                 !fds_append_pipe_data(&res.stderr_data, &res.stderr_len,
+                                                       &err_cap, chunk, (usize)bytes))
+                        {
+                            err_capture_ok = false;
+                        }
+                        continue;
                     }
-                    else
+                    if (bytes == 0)
                     {
                         close(pfd[i].fd);
-                        pfd[i].fd = -1; // EOF
+                        pfd[i].fd = -1;
+                        break;
                     }
-                }
-                else if (pfd[i].fd != -1 && (pfd[i].revents & (POLLHUP | POLLERR)))
-                {
+                    if (errno == EINTR)
+                        continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    {
+                        if (pfd[i].revents & (POLLHUP | POLLERR | POLLNVAL))
+                        {
+                            close(pfd[i].fd);
+                            pfd[i].fd = -1;
+                        }
+                        break;
+                    }
                     close(pfd[i].fd);
                     pfd[i].fd = -1;
+                    break;
                 }
             }
         }
 
-        s32 status;
-        waitpid(pid, &status, 0);
-        if (WIFEXITED(status))
+        if (pfd[0].fd != -1) close(pfd[0].fd);
+        if (pfd[1].fd != -1) close(pfd[1].fd);
+
+        s32 status = 0;
+        pid_t waited;
+        do
         {
-            res.exit_code = WEXITSTATUS(status);
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        if (waited == pid)
+        {
+            if (WIFEXITED(status))
+                res.exit_code = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status))
+                res.exit_code = -WTERMSIG(status);
+            else
+                res.exit_code = -1;
         }
         else
         {
@@ -2374,23 +2992,38 @@ typedef struct
         }
 #endif
 
+        if (!res.stdout_data)
+            res.stdout_data = (char *)FDS_CALLOC(1, 1);
+        if (!res.stderr_data)
+            res.stderr_data = (char *)FDS_CALLOC(1, 1);
+        if (!out_capture_ok || !err_capture_ok || !res.stdout_data || !res.stderr_data)
+            res.success = false;
+
         return res;
     }
-    bool fds_run_cmd(FdsCmd *cmd, fds_cmd_result *out)
+    bool fds_run_cmd(const FdsCmd *cmd, fds_cmd_result *out)
     {
+        if (!cmd || !out)
+            return false;
+
         char *line = fds_cmd_render(cmd);
-        sa_free(cmd);
         if (!line)
             return false;
+
         *out = fds_cmd_run_ext(line);
         FDS_FREE(line);
         return true;
     }
     s32 fds_cmd_run_Simp(const char *cmd_utf8, char **out_output)
     {
+        if (out_output)
+            *out_output = NULL;
+        if (!cmd_utf8)
+            return -1;
         FILE *pipe = NULL;
 
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         wchar_t *wcmd = fds_internal_utf8_to_utf16(cmd_utf8);
         if (!wcmd)
             return -1;
@@ -2398,15 +3031,15 @@ typedef struct
         // "rt" - read text mode ( \r\n у \n)
         pipe = _wpopen(wcmd, L"rt");
 #else
-        // Works native on POSIX systems, but does not support UTF-8 commands on Windows.
+        // Coordinate with the other FDS fork paths so an in-progress FDS pipe
+        // setup cannot be inherited by this popen child.
+        pthread_mutex_lock(&fds_spawn_mutex);
         pipe = popen(cmd_utf8, "r");
+        pthread_mutex_unlock(&fds_spawn_mutex);
 #endif
 
         if (!pipe)
         {
-#ifdef _WIN32
-            FDS_FREE(wcmd);
-#endif
             if (out_output)
                 *out_output = NULL;
             return -1;
@@ -2418,32 +3051,58 @@ typedef struct
             usize capacity = 1024;
             usize size = 0;
             char *buffer = (char *)FDS_MALLOC(capacity);
-
+            bool capture_ok = buffer != NULL;
             if (buffer)
-            {
                 buffer[0] = '\0';
-                char chunk[256];
 
-                // Read by chunks to avoid buffer overflow and to handle large outputs.
-                while (fgets(chunk, sizeof(chunk), pipe) != NULL)
+            char chunk[256];
+            // Always drain the pipe, even if output allocation fails, otherwise
+            // pclose() can deadlock while the child is blocked on a full pipe.
+            while (fgets(chunk, sizeof(chunk), pipe) != NULL)
+            {
+                if (!capture_ok)
+                    continue;
+
+                usize chunk_len = strlen(chunk);
+                usize needed;
+                if (!safe_add(size, chunk_len, &needed) ||
+                    !safe_add(needed, 1, &needed))
                 {
-                    usize chunk_len = strlen(chunk);
-
-                    // Extend buffer if needed
-                    if (size + chunk_len + 1 > capacity)
-                    {
-                        capacity = capacity * 2 + chunk_len;
-                        char *new_buf = (char *)FDS_REALLOC(buffer, capacity);
-                        if (!new_buf)
-                            break; // Handle memory allocation failure gracefully
-                        buffer = new_buf;
-                    }
-
-                    strcpy(buffer + size, chunk);
-                    size += chunk_len;
+                    capture_ok = false;
+                    continue;
                 }
+
+                if (needed > capacity)
+                {
+                    usize new_capacity = capacity;
+                    while (new_capacity < needed)
+                    {
+                        if (new_capacity > SIZE_MAX / 2)
+                        {
+                            new_capacity = needed;
+                            break;
+                        }
+                        new_capacity *= 2;
+                    }
+                    char *new_buf = (char *)FDS_REALLOC(buffer, new_capacity);
+                    if (!new_buf)
+                    {
+                        capture_ok = false;
+                        continue;
+                    }
+                    buffer = new_buf;
+                    capacity = new_capacity;
+                }
+
+                memcpy(buffer + size, chunk, chunk_len);
+                size += chunk_len;
+                buffer[size] = '\0';
             }
-            *out_output = buffer;
+
+            if (capture_ok)
+                *out_output = buffer;
+            else
+                FDS_FREE(buffer);
         }
         else
         {
@@ -2452,15 +3111,14 @@ typedef struct
             {
             }
         }
-#ifdef _WIN32
-        FDS_FREE(wcmd);
-#endif
 // Close pipe and return the exit code of the command. On Windows, _pclose returns the exit code directly. On POSIX, pclose returns a status that needs to be unpacked using WEXITSTATUS.
 #ifdef _WIN32
         return _pclose(pipe);
 #else
         // pclose на POSIX
         s32 status = pclose(pipe);
+        if (status == -1)
+            return -1;
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
     }
@@ -2470,15 +3128,6 @@ typedef struct
     // ============================================================================
 
 #ifndef _WIN32
-    static void fds_proc_set_nonblock_posix(s32 fd)
-    {
-        s32 flags = fcntl(fd, F_GETFL, 0);
-        if (flags != -1)
-        {
-            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    }
-
     static isize fds_proc_read_pipe_posix(uptr *fd_ptr, bool *is_open, void *buf,
                                           usize size)
     {
@@ -2549,10 +3198,12 @@ typedef struct
     {
         FdsProc proc = zero;
         proc.exit_code = -1;
-        if (!cmd_utf8 || !cmd_utf8[0])
+        if (!cmd_utf8 || !cmd_utf8[0] ||
+            (io_mode != FDS_PROC_PIPE && io_mode != FDS_PROC_INHERIT))
             return proc;
 
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         wchar_t *wcmd = fds_internal_utf8_to_utf16(cmd_utf8);
         if (!wcmd)
             return proc;
@@ -2564,7 +3215,6 @@ typedef struct
             PROCESS_INFORMATION pi = zero;
             BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL,
                                      &si, &pi);
-            FDS_FREE(wcmd);
             if (!ok)
                 return proc;
 
@@ -2585,30 +3235,48 @@ typedef struct
 
         if (!CreatePipe(&in_rd, &in_wr, &sa, 0))
         {
-            FDS_FREE(wcmd);
             return proc;
         }
-        SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
-
-        if (!CreatePipe(&out_rd, &out_wr, &sa, 0))
+        if (!SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0))
         {
-            FDS_FREE(wcmd);
             CloseHandle(in_rd);
             CloseHandle(in_wr);
             return proc;
         }
-        SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
 
-        if (!CreatePipe(&err_rd, &err_wr, &sa, 0))
+        if (!CreatePipe(&out_rd, &out_wr, &sa, 0))
         {
-            FDS_FREE(wcmd);
+            CloseHandle(in_rd);
+            CloseHandle(in_wr);
+            return proc;
+        }
+        if (!SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0))
+        {
             CloseHandle(in_rd);
             CloseHandle(in_wr);
             CloseHandle(out_rd);
             CloseHandle(out_wr);
             return proc;
         }
-        SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0);
+
+        if (!CreatePipe(&err_rd, &err_wr, &sa, 0))
+        {
+            CloseHandle(in_rd);
+            CloseHandle(in_wr);
+            CloseHandle(out_rd);
+            CloseHandle(out_wr);
+            return proc;
+        }
+        if (!SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0))
+        {
+            CloseHandle(in_rd);
+            CloseHandle(in_wr);
+            CloseHandle(out_rd);
+            CloseHandle(out_wr);
+            CloseHandle(err_rd);
+            CloseHandle(err_wr);
+            return proc;
+        }
 
         STARTUPINFOW si = zero;
         si.cb = sizeof(si);
@@ -2621,7 +3289,6 @@ typedef struct
         PROCESS_INFORMATION pi = zero;
         BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si,
                                  &pi);
-        FDS_FREE(wcmd);
 
         CloseHandle(in_rd);
         CloseHandle(out_wr);
@@ -2647,7 +3314,10 @@ typedef struct
 #else
         if (io_mode == FDS_PROC_INHERIT)
         {
+            pthread_mutex_lock(&fds_spawn_mutex);
             pid_t pid = fork();
+            if (pid != 0)
+                pthread_mutex_unlock(&fds_spawn_mutex);
             if (pid < 0)
                 return proc;
             if (pid == 0)
@@ -2660,51 +3330,46 @@ typedef struct
             return proc;
         }
 
-        s32 in_pipe[2], out_pipe[2], err_pipe[2];
-        if (pipe(in_pipe) == -1)
-            return proc;
-
-        if (pipe(out_pipe) == -1)
+        s32 in_pipe[2] = {-1, -1};
+        s32 out_pipe[2] = {-1, -1};
+        s32 err_pipe[2] = {-1, -1};
+        pthread_mutex_lock(&fds_spawn_mutex);
+        bool pipes_ok = fds_pipe_cloexec_posix(in_pipe) &&
+                        fds_pipe_cloexec_posix(out_pipe) &&
+                        fds_pipe_cloexec_posix(err_pipe);
+        if (!pipes_ok)
         {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-            return proc;
-        }
-
-        if (pipe(err_pipe) == -1)
-        {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-            close(out_pipe[0]);
-            close(out_pipe[1]);
+            pthread_mutex_unlock(&fds_spawn_mutex);
+            if (in_pipe[0] >= 0) close(in_pipe[0]);
+            if (in_pipe[1] >= 0) close(in_pipe[1]);
+            if (out_pipe[0] >= 0) close(out_pipe[0]);
+            if (out_pipe[1] >= 0) close(out_pipe[1]);
+            if (err_pipe[0] >= 0) close(err_pipe[0]);
+            if (err_pipe[1] >= 0) close(err_pipe[1]);
             return proc;
         }
 
         pid_t pid = fork();
+        if (pid != 0)
+            pthread_mutex_unlock(&fds_spawn_mutex);
         if (pid < 0)
         {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-            close(out_pipe[0]);
-            close(out_pipe[1]);
-            close(err_pipe[0]);
-            close(err_pipe[1]);
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
             return proc;
         }
 
         if (pid == 0)
         {
-            dup2(in_pipe[0], STDIN_FILENO);
-            dup2(out_pipe[1], STDOUT_FILENO);
-            dup2(err_pipe[1], STDERR_FILENO);
+            if (dup2(in_pipe[0], STDIN_FILENO) == -1 ||
+                dup2(out_pipe[1], STDOUT_FILENO) == -1 ||
+                dup2(err_pipe[1], STDERR_FILENO) == -1)
+                _exit(126);
 
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-            close(out_pipe[0]);
-            close(out_pipe[1]);
-            close(err_pipe[0]);
-            close(err_pipe[1]);
-
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
             execl("/bin/sh", "sh", "-c", cmd_utf8, (char *)NULL);
             _exit(127);
         }
@@ -2713,9 +3378,20 @@ typedef struct
         close(out_pipe[1]);
         close(err_pipe[1]);
 
-        fds_proc_set_nonblock_posix(in_pipe[1]);
-        fds_proc_set_nonblock_posix(out_pipe[0]);
-        fds_proc_set_nonblock_posix(err_pipe[0]);
+        if (!fds_proc_set_nonblock_posix(in_pipe[1]) ||
+            !fds_proc_set_nonblock_posix(out_pipe[0]) ||
+            !fds_proc_set_nonblock_posix(err_pipe[0]))
+        {
+            kill(pid, SIGKILL);
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(err_pipe[0]);
+            s32 status = 0;
+            while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
+            {
+            }
+            return proc;
+        }
 
         proc.process_handle = (uptr)pid;
         proc.thread_handle = 0;
@@ -2731,7 +3407,7 @@ typedef struct
         return proc;
     }
 
-    FdsProc fds_proc_start_sa_ex(const StringArray *cmd, FdsProcIOMode io_mode)
+    FdsProc fds_proc_start_sa_ex(const FdsCmd *cmd, FdsProcIOMode io_mode)
     {
         FdsProc proc = zero;
         proc.exit_code = -1;
@@ -2748,7 +3424,7 @@ typedef struct
         return fds_proc_start_ex(cmd_utf8, FDS_PROC_PIPE);
     }
 
-    FdsProc fds_proc_start_sa(const StringArray *cmd)
+    FdsProc fds_proc_start_sa(const FdsCmd *cmd)
     {
         return fds_proc_start_sa_ex(cmd, FDS_PROC_PIPE);
     }
@@ -2762,6 +3438,12 @@ typedef struct
         DWORD wait_res = WaitForSingleObject((HANDLE)proc->process_handle, 0);
         if (wait_res == WAIT_TIMEOUT)
             return true;
+        if (wait_res != WAIT_OBJECT_0)
+        {
+            proc->exit_code = -1;
+            proc->exited = true;
+            return false;
+        }
 
         DWORD code = 0;
         if (GetExitCodeProcess((HANDLE)proc->process_handle, &code))
@@ -2912,11 +3594,12 @@ typedef struct
             return -1;
         }
 
-        ssize_t n;
-        do
-        {
-            n = write(fd, data, size);
-        } while (n == -1 && errno == EINTR);
+        usize write_size = size;
+#ifdef SSIZE_MAX
+        if (write_size > (usize)SSIZE_MAX)
+            write_size = (usize)SSIZE_MAX;
+#endif
+        ssize_t n = fds_write_no_sigpipe_posix(fd, data, write_size);
 
         if (n >= 0)
             return (isize)n;
@@ -2950,8 +3633,14 @@ typedef struct
                 pfd.fd = (s32)proc->stdin_wr;
                 pfd.events = POLLOUT;
                 pfd.revents = 0;
-                if (poll(&pfd, 1, 50) < 0 && errno != EINTR)
+                s32 poll_rc = poll(&pfd, 1, 50);
+                if (poll_rc < 0 && errno != EINTR)
                     return false;
+                if (poll_rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                {
+                    fds_proc_close_stdin(proc);
+                    return false;
+                }
 #endif
                 continue;
             }
@@ -2968,7 +3657,11 @@ typedef struct
             return proc->exit_code;
 
 #ifdef _WIN32
-        WaitForSingleObject((HANDLE)proc->process_handle, INFINITE);
+        if (WaitForSingleObject((HANDLE)proc->process_handle, INFINITE) != WAIT_OBJECT_0)
+        {
+            proc->exit_code = -1;
+            return -1;
+        }
         DWORD code = 0;
         if (GetExitCodeProcess((HANDLE)proc->process_handle, &code))
             proc->exit_code = (s32)code;
@@ -3076,44 +3769,89 @@ typedef struct
     // Batch / Parallel FdsProcs implementation
     // ============================================================================
 
-    void fds_procs_push(FdsProcs *procs, FdsProc proc)
+    static bool fds_procs_reserve(FdsProcs *procs, usize needed)
     {
-        if (!procs)
-            return;
-        if (procs->count >= procs->capacity)
+        if (!procs || procs->count > procs->capacity ||
+            (procs->capacity == 0 && procs->items) ||
+            (procs->capacity > 0 && !procs->items))
         {
-            usize new_cap = procs->capacity ? procs->capacity * 2 : 4;
-            FdsProc *new_items =
-                (FdsProc *)FDS_REALLOC(procs->items, new_cap * sizeof(FdsProc));
-            if (!new_items)
-                fds_log(FFATAL, "Out of memory");
-            procs->items = new_items;
-            procs->capacity = new_cap;
+            fds_log(FERROR, "Invalid FdsProcs storage");
+            return false;
         }
+        if (needed <= procs->capacity)
+            return true;
+        if (needed > SIZE_MAX / sizeof(FdsProc))
+        {
+            fds_log(FERROR, "FdsProcs allocation size overflow");
+            return false;
+        }
+
+        usize new_cap = procs->capacity ? procs->capacity : 4;
+        while (new_cap < needed)
+        {
+            if (new_cap > SIZE_MAX / 2)
+            {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        if (new_cap > SIZE_MAX / sizeof(FdsProc))
+        {
+            fds_log(FERROR, "FdsProcs allocation size overflow");
+            return false;
+        }
+
+        FdsProc *new_items =
+            (FdsProc *)FDS_REALLOC(procs->items, new_cap * sizeof(FdsProc));
+        if (!new_items)
+        {
+            fds_log(FERROR, "Out of memory while growing FdsProcs");
+            return false;
+        }
+        procs->items = new_items;
+        procs->capacity = new_cap;
+        return true;
+    }
+
+    bool fds_procs_push(FdsProcs *procs, FdsProc proc)
+    {
+        if (!procs || !proc.is_valid || procs->count == SIZE_MAX)
+            return false;
+        if (!fds_procs_reserve(procs, procs->count + 1))
+            return false;
+
         procs->items[procs->count++] = proc;
+        return true;
     }
 
     bool fds_procs_start_ex(FdsProcs *procs, const char *cmd_utf8,
                             FdsProcIOMode io_mode)
     {
-        if (!procs)
+        if (!procs || procs->count == SIZE_MAX ||
+            !fds_procs_reserve(procs, procs->count + 1))
             return false;
+
         FdsProc proc = fds_proc_start_ex(cmd_utf8, io_mode);
         if (!proc.is_valid)
             return false;
-        fds_procs_push(procs, proc);
+
+        procs->items[procs->count++] = proc;
         return true;
     }
 
-    bool fds_procs_start_sa_ex(FdsProcs *procs, const StringArray *cmd,
+    bool fds_procs_start_sa_ex(FdsProcs *procs, const FdsCmd *cmd,
                                FdsProcIOMode io_mode)
     {
-        if (!procs)
+        if (!procs || !cmd || procs->count == SIZE_MAX ||
+            !fds_procs_reserve(procs, procs->count + 1))
             return false;
+
         FdsProc proc = fds_proc_start_sa_ex(cmd, io_mode);
         if (!proc.is_valid)
             return false;
-        fds_procs_push(procs, proc);
+
+        procs->items[procs->count++] = proc;
         return true;
     }
 
@@ -3122,14 +3860,15 @@ typedef struct
         return fds_procs_start_ex(procs, cmd_utf8, FDS_PROC_PIPE);
     }
 
-    bool fds_procs_start_sa(FdsProcs *procs, const StringArray *cmd)
+    bool fds_procs_start_sa(FdsProcs *procs, const FdsCmd *cmd)
     {
         return fds_procs_start_sa_ex(procs, cmd, FDS_PROC_PIPE);
     }
 
     usize fds_procs_active_count(FdsProcs *procs)
     {
-        if (!procs)
+        if (!procs || (procs->count > 0 && !procs->items) ||
+            procs->count > procs->capacity)
             return 0;
         usize active = 0;
         for (usize i = 0; i < procs->count; i++)
@@ -3142,13 +3881,65 @@ typedef struct
 
     bool fds_procs_wait(FdsProcs *procs)
     {
-        if (!procs)
+        if (!procs || (procs->count > 0 && !procs->items) ||
+            procs->count > procs->capacity)
             return false;
+        if (procs->count == 0)
+            return true;
+
+        for (usize i = 0; i < procs->count; i++)
+        {
+            if (procs->items[i].is_valid)
+                fds_proc_close_stdin(&procs->items[i]);
+        }
+
+        char chunk[4096];
+        for (;;)
+        {
+            bool any_active = false;
+            bool any_data = false;
+
+            for (usize i = 0; i < procs->count; i++)
+            {
+                FdsProc *proc = &procs->items[i];
+                if (!proc->is_valid)
+                    continue;
+
+                if (proc->stdout_open)
+                {
+                    for (;;)
+                    {
+                        isize n = fds_proc_read_stdout(proc, chunk, sizeof(chunk));
+                        if (n <= 0)
+                            break;
+                        any_data = true;
+                    }
+                }
+                if (proc->stderr_open)
+                {
+                    for (;;)
+                    {
+                        isize n = fds_proc_read_stderr(proc, chunk, sizeof(chunk));
+                        if (n <= 0)
+                            break;
+                        any_data = true;
+                    }
+                }
+
+                if (fds_proc_is_running(proc) || proc->stdout_open || proc->stderr_open)
+                    any_active = true;
+            }
+
+            if (!any_active)
+                break;
+            if (!any_data)
+                fds_sleep_ms(1);
+        }
+
         bool all_ok = true;
         for (usize i = 0; i < procs->count; i++)
         {
-            s32 code = fds_proc_wait(&procs->items[i]);
-            if (!procs->items[i].is_valid || code != 0)
+            if (!procs->items[i].is_valid || fds_proc_wait(&procs->items[i]) != 0)
                 all_ok = false;
         }
         return all_ok;
@@ -3156,7 +3947,8 @@ typedef struct
 
     isize fds_procs_wait_any(FdsProcs *procs)
     {
-        if (!procs || procs->count == 0)
+        if (!procs || procs->count == 0 || !procs->items ||
+            procs->count > procs->capacity)
             return -1;
 
         for (;;)
@@ -3179,7 +3971,8 @@ typedef struct
 
     void fds_procs_kill_all(FdsProcs *procs)
     {
-        if (!procs)
+        if (!procs || (procs->count > 0 && !procs->items) ||
+            procs->count > procs->capacity)
             return;
         for (usize i = 0; i < procs->count; i++)
         {
@@ -3191,9 +3984,10 @@ typedef struct
     {
         if (!procs)
             return;
-        for (usize i = 0; i < procs->count; i++)
+        if (procs->items && procs->count <= procs->capacity)
         {
-            fds_proc_close(&procs->items[i]);
+            for (usize i = 0; i < procs->count; i++)
+                fds_proc_close(&procs->items[i]);
         }
         FDS_FREE(procs->items);
         procs->items = NULL;
@@ -3205,13 +3999,19 @@ typedef struct
     {
         fds_cmd_result res = zero;
         res.exit_code = -1;
-        res.stdout_data = (char *)FDS_CALLOC(1, 1);
-        res.stderr_data = (char *)FDS_CALLOC(1, 1);
         if (!proc || !proc->is_valid)
             return res;
 
+        res.stdout_data = (char *)FDS_CALLOC(1, 1);
+        res.stderr_data = (char *)FDS_CALLOC(1, 1);
+        usize out_cap = res.stdout_data ? 1 : 0;
+        usize err_cap = res.stderr_data ? 1 : 0;
+        bool out_capture_ok = true;
+        bool err_capture_ok = true;
         res.success = true;
-        usize out_cap = 1, err_cap = 1;
+
+        /* A child may wait for EOF on stdin (for example, `cat`). */
+        fds_proc_close_stdin(proc);
         char chunk[4096];
 
         while (fds_proc_is_running(proc) || proc->stdout_open || proc->stderr_open)
@@ -3224,8 +4024,10 @@ typedef struct
                     isize n = fds_proc_read_stdout(proc, chunk, sizeof(chunk));
                     if (n > 0)
                     {
-                        fds_append_pipe_data(&res.stdout_data, &res.stdout_len, &out_cap,
-                                             chunk, (usize)n);
+                        if (out_capture_ok &&
+                            !fds_append_pipe_data(&res.stdout_data, &res.stdout_len,
+                                                  &out_cap, chunk, (usize)n))
+                            out_capture_ok = false;
                         got_data = true;
                     }
                     else
@@ -3241,8 +4043,10 @@ typedef struct
                     isize n = fds_proc_read_stderr(proc, chunk, sizeof(chunk));
                     if (n > 0)
                     {
-                        fds_append_pipe_data(&res.stderr_data, &res.stderr_len, &err_cap,
-                                             chunk, (usize)n);
+                        if (err_capture_ok &&
+                            !fds_append_pipe_data(&res.stderr_data, &res.stderr_len,
+                                                  &err_cap, chunk, (usize)n))
+                            err_capture_ok = false;
                         got_data = true;
                     }
                     else
@@ -3259,37 +4063,67 @@ typedef struct
         }
 
         res.exit_code = fds_proc_wait(proc);
+        if (!res.stdout_data)
+            res.stdout_data = (char *)FDS_CALLOC(1, 1);
+        if (!res.stderr_data)
+            res.stderr_data = (char *)FDS_CALLOC(1, 1);
+        res.success = out_capture_ok && err_capture_ok &&
+                      res.stdout_data && res.stderr_data;
         return res;
     }
 
     bool fds_procs_wait_results(FdsProcs *procs, fds_cmd_result *out_results)
     {
-        if (!procs)
+        if (!procs || (procs->count > 0 && !procs->items) ||
+            procs->count > procs->capacity)
             return false;
         if (procs->count == 0)
             return true;
         if (!out_results)
             return fds_procs_wait(procs);
 
-        usize *out_caps = (usize *)FDS_MALLOC(procs->count * sizeof(usize));
-        usize *err_caps = (usize *)FDS_MALLOC(procs->count * sizeof(usize));
-        if (!out_caps || !err_caps)
+        if (procs->count > SIZE_MAX / (2 * sizeof(usize)) ||
+            procs->count > SIZE_MAX / sizeof(*out_results))
         {
-            FDS_FREE(out_caps);
-            FDS_FREE(err_caps);
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "FdsProcs result array size overflow");
             return false;
+        }
+
+        usize caps_count = procs->count * 2;
+        usize *caps = (usize *)FDS_MALLOC(caps_count * sizeof(usize));
+        if (!caps)
+        {
+            fds_log(FERROR, "Out of memory while allocating process result capacities");
+            return false;
+        }
+        usize *out_caps = caps;
+        usize *err_caps = caps + procs->count;
+
+        memset(out_results, 0, procs->count * sizeof(*out_results));
+        for (usize i = 0; i < procs->count; i++)
+            out_results[i].exit_code = -1;
+
+        for (usize i = 0; i < procs->count; i++)
+        {
+            out_results[i].stdout_data = (char *)FDS_CALLOC(1, 1);
+            out_results[i].stderr_data = (char *)FDS_CALLOC(1, 1);
+            if (!out_results[i].stdout_data || !out_results[i].stderr_data)
+            {
+                for (usize j = 0; j < procs->count; j++)
+                    fds_cmd_result_free(&out_results[j]);
+                FDS_FREE(caps);
+                fds_log(FERROR, "Out of memory while initializing process results");
+                return false;
+            }
+            out_results[i].success = procs->items[i].is_valid;
+            out_caps[i] = 1;
+            err_caps[i] = 1;
         }
 
         for (usize i = 0; i < procs->count; i++)
         {
-            out_results[i] = (fds_cmd_result)zero;
-            out_results[i].exit_code = -1;
-            out_results[i].stdout_data = (char *)FDS_CALLOC(1, 1);
-            out_results[i].stderr_data = (char *)FDS_CALLOC(1, 1);
-            out_results[i].success = procs->items[i].is_valid;
-            out_caps[i] = 1;
-            err_caps[i] = 1;
+            if (procs->items[i].is_valid)
+                fds_proc_close_stdin(&procs->items[i]);
         }
 
         char chunk[4096];
@@ -3300,49 +4134,49 @@ typedef struct
 
             for (usize i = 0; i < procs->count; i++)
             {
-                FdsProc *p = &procs->items[i];
-                if (!p->is_valid)
+                FdsProc *proc = &procs->items[i];
+                if (!proc->is_valid)
                     continue;
 
-                if (p->stdout_open)
+                if (proc->stdout_open)
                 {
                     for (;;)
                     {
-                        isize n = fds_proc_read_stdout(p, chunk, sizeof(chunk));
-                        if (n > 0)
-                        {
-                            fds_append_pipe_data(&out_results[i].stdout_data,
-                                                 &out_results[i].stdout_len, &out_caps[i],
-                                                 chunk, (usize)n);
-                            any_data = true;
-                        }
-                        else
-                        {
+                        isize n = fds_proc_read_stdout(proc, chunk, sizeof(chunk));
+                        if (n <= 0)
                             break;
+                        if (out_caps[i] &&
+                            !fds_append_pipe_data(&out_results[i].stdout_data,
+                                                  &out_results[i].stdout_len,
+                                                  &out_caps[i], chunk, (usize)n))
+                        {
+                            out_caps[i] = 0;
+                            out_results[i].success = false;
                         }
+                        any_data = true;
                     }
                 }
 
-                if (p->stderr_open)
+                if (proc->stderr_open)
                 {
                     for (;;)
                     {
-                        isize n = fds_proc_read_stderr(p, chunk, sizeof(chunk));
-                        if (n > 0)
-                        {
-                            fds_append_pipe_data(&out_results[i].stderr_data,
-                                                 &out_results[i].stderr_len, &err_caps[i],
-                                                 chunk, (usize)n);
-                            any_data = true;
-                        }
-                        else
-                        {
+                        isize n = fds_proc_read_stderr(proc, chunk, sizeof(chunk));
+                        if (n <= 0)
                             break;
+                        if (err_caps[i] &&
+                            !fds_append_pipe_data(&out_results[i].stderr_data,
+                                                  &out_results[i].stderr_len,
+                                                  &err_caps[i], chunk, (usize)n))
+                        {
+                            err_caps[i] = 0;
+                            out_results[i].success = false;
                         }
+                        any_data = true;
                     }
                 }
 
-                if (fds_proc_is_running(p) || p->stdout_open || p->stderr_open)
+                if (fds_proc_is_running(proc) || proc->stdout_open || proc->stderr_open)
                     any_active = true;
             }
 
@@ -3361,12 +4195,11 @@ typedef struct
                 continue;
             }
             out_results[i].exit_code = fds_proc_wait(&procs->items[i]);
-            if (out_results[i].exit_code != 0)
+            if (!out_results[i].success || out_results[i].exit_code != 0)
                 all_ok = false;
         }
 
-        FDS_FREE(out_caps);
-        FDS_FREE(err_caps);
+        FDS_FREE(caps);
         return all_ok;
     }
 
@@ -3463,218 +4296,219 @@ typedef struct
 
     SV sv_trim_ext(SV sv) { return sv_trim_right_ext(sv_trim_left_ext(sv)); }
 
-    bool fds_file_read_bytes(const char *filepath, void **out_buf,
-                             usize *out_size)
+    /* Shared file reader. Returned data is owned by FDS and uses fds_free(). */
+    static bool fds_file_read_alloc(const char *filepath, char **out_data,
+                                    usize *out_size, bool terminate)
     {
-        if (!filepath || !out_buf || !out_size)
+        if (!out_data)
             return false;
 
-        *out_buf = NULL;
-        *out_size = 0;
-
-        FILE *f = fopen(filepath, "rb");
-        if (!f)
+        *out_data = NULL;
+        if (out_size)
+            *out_size = 0;
+        if (!filepath)
             return false;
 
-        // Get the file size by seeking to the end and using ftell/ftello
-        if (fseek(f, 0, SEEK_END) != 0)
+        FdsFile file = fds_file_open(filepath, FDS_FILE_READ);
+        if (!file.is_valid)
+            return false;
+
+        s64 signed_size = fds_file_size(file);
+        usize extra = terminate ? 1u : 0u;
+        if (signed_size < 0 || (u64)signed_size > (u64)SIZE_MAX - extra)
         {
-            fclose(f);
+            fds_file_close(&file);
             return false;
         }
 
-#if defined(_WIN32)
-        long long size = _ftelli64(f);
-#else
-        long long size = ftello(f);
-#endif
-        if (size < 0)
+        usize size = (usize)signed_size;
+        usize allocation_size = size + extra;
+        char *buffer = allocation_size ? (char *)FDS_MALLOC(allocation_size) : NULL;
+        if (allocation_size && !buffer)
         {
-            fclose(f);
+            fds_file_close(&file);
             return false;
         }
 
-        if (fseek(f, 0, SEEK_SET) != 0)
+        usize total_read = 0;
+        while (total_read < size)
         {
-            fclose(f);
-            return false;
+            usize n = fds_file_read(file, buffer + total_read, size - total_read);
+            if (n == 0)
+                break;
+            total_read += n;
         }
+        fds_file_close(&file);
 
-        if (size == 0)
-        {
-            fclose(f);
-            return true;
-        }
-
-        void *buffer = FDS_MALLOC((usize)size);
-        if (!buffer)
-        {
-            fclose(f);
-            return false;
-        }
-
-        usize bytes_read = fread(buffer, 1, (usize)size, f);
-        fclose(f);
-
-        if (bytes_read != (usize)size)
+        if (total_read != size)
         {
             FDS_FREE(buffer);
             return false;
         }
 
-        *out_buf = buffer;
-        *out_size = (usize)size;
+        if (terminate)
+            buffer[size] = '\0';
+        *out_data = buffer;
+        if (out_size)
+            *out_size = size;
+        return true;
+    }
+
+    bool fds_file_read_bytes(const char *filepath, void **out_buf,
+                             usize *out_size)
+    {
+        if (out_buf)
+            *out_buf = NULL;
+        if (out_size)
+            *out_size = 0;
+        if (!filepath || !out_buf || !out_size)
+            return false;
+
+        char *data = NULL;
+        usize size = 0;
+        if (!fds_file_read_alloc(filepath, &data, &size, false))
+            return false;
+        *out_buf = data;
+        *out_size = size;
         return true;
     }
 
     bool fds_file_write_bytes(const char *filepath, const void *buf, usize size)
     {
-        if (!filepath)
-            return false;
-        if (size > 0 && !buf)
+        if (!filepath || (size > 0 && !buf))
             return false;
 
-        FILE *f = fopen(filepath, "wb");
-        if (!f)
+        FdsFile file = fds_file_open(filepath, FDS_FILE_WRITE | FDS_FILE_CREATE);
+        if (!file.is_valid)
             return false;
 
-        if (size > 0)
+        usize total_written = 0;
+        while (total_written < size)
         {
-            usize bytes_written = fwrite(buf, 1, size, f);
-            if (bytes_written != size)
-            {
-                fclose(f);
-                return false;
-            }
+            usize n = fds_file_write(file,
+                                     (const unsigned char *)buf + total_written,
+                                     size - total_written);
+            if (n == 0)
+                break;
+            total_written += n;
         }
-
-        fclose(f);
-        return true;
+        fds_file_close(&file);
+        return total_written == size;
     }
 
     bool fds_file_append_bytes(const char *filepath, const void *buf, usize size)
     {
-        if (!filepath)
+        if (!filepath || (size > 0 && !buf))
             return false;
         if (size == 0)
             return true;
-        if (!buf)
+
+        FdsFile file = fds_file_open(filepath, FDS_FILE_WRITE | FDS_FILE_APPEND);
+        if (!file.is_valid)
             return false;
 
-        FILE *f = fopen(filepath, "ab");
-        if (!f)
-            return false;
-
-        usize bytes_written = fwrite(buf, 1, size, f);
-        fclose(f);
-
-        return bytes_written == size;
+        usize total_written = 0;
+        while (total_written < size)
+        {
+            usize n = fds_file_write(file,
+                                     (const unsigned char *)buf + total_written,
+                                     size - total_written);
+            if (n == 0)
+                break;
+            total_written += n;
+        }
+        fds_file_close(&file);
+        return total_written == size;
     }
 
     bool fds_read_entire_file(const char *filepath, char **out_data,
                               usize *out_size)
     {
-        FILE *file = NULL;
-        char *buffer = NULL;
-        long long size = 0;
-
-        FDS_ASSERT(filepath != NULL, "filepath must not be NULL");
-        FDS_ASSERT(out_data != NULL, "out_data must not be NULL");
-
-        if (out_size)
-            *out_size = 0;
-        *out_data = NULL;
-
-#ifdef _WIN32
-        wchar_t wpath[1024];
-        if (MultiByteToWideChar(CP_UTF8, 0, filepath, -1, wpath, 1024) > 0)
-        {
-            file = _wfopen(wpath, L"rb");
-        }
-        else
-        {
-            file = fopen(filepath, "rb");
-        }
-#else
-        file = fopen(filepath, "rb");
-#endif
-
-        if (!file)
+        if (!out_data)
             return false;
-
-        if (fseek(file, 0, SEEK_END) != 0)
-            goto fail;
-#if defined(_WIN32)
-        size = _ftelli64(file);
-#else
-        size = ftello(file);
-#endif
-        if (size < 0)
-            goto fail;
-        if (fseek(file, 0, SEEK_SET) != 0)
-            goto fail;
-
-        buffer = (char *)FDS_MALLOC((usize)size + 1);
-        if (!buffer)
-            goto fail;
-
-        if (fread(buffer, 1, (usize)size, file) != (usize)size)
-        {
-            FDS_FREE(buffer);
-            goto fail;
-        }
-
-        buffer[size] = '\0';
-        fclose(file);
-
-        *out_data = buffer;
-        if (out_size)
-            *out_size = (usize)size;
-        return true;
-
-    fail:
-        fclose(file);
-        return false;
+        return fds_file_read_alloc(filepath, out_data, out_size, true);
     }
 
     FdsFile fds_file_open(const char *path, u32 flags)
     {
-        FdsFile file zeroe;
-        file.handle = 0;
-        file.is_valid = false;
-        if (!path)
+        FdsFile file = {0};
+        if (!path || !*path)
             return file;
 
+        const u32 valid_flags = FDS_FILE_READ | FDS_FILE_WRITE |
+                               FDS_FILE_CREATE | FDS_FILE_APPEND;
+        if ((flags & ~valid_flags) != 0)
+            return file;
+
+        const bool read = (flags & FDS_FILE_READ) != 0;
+        const bool write = (flags & FDS_FILE_WRITE) != 0;
+        const bool create = (flags & FDS_FILE_CREATE) != 0;
+        const bool append = (flags & FDS_FILE_APPEND) != 0;
+
+#ifdef _WIN32
+        const wchar_t *mode = L"rb";
+#else
         const char *mode = "rb";
-
-        if ((flags & FDS_FILE_READ) && (flags & FDS_FILE_WRITE))
+#endif
+        if (read && write)
         {
-            if (flags & FDS_FILE_CREATE)
+            if (create)
+#ifdef _WIN32
+                mode = L"w+b";
+#else
                 mode = "w+b";
-            else if (flags & FDS_FILE_APPEND)
+#endif
+            else if (append)
+#ifdef _WIN32
+                mode = L"a+b";
+#else
                 mode = "a+b";
+#endif
             else
+#ifdef _WIN32
+                mode = L"r+b";
+#else
                 mode = "r+b";
+#endif
         }
-        else if (flags & FDS_FILE_WRITE)
+        else if (write)
         {
-            if (flags & FDS_FILE_APPEND)
+            if (append)
+#ifdef _WIN32
+                mode = L"ab";
+#else
                 mode = "ab";
+#endif
             else
+#ifdef _WIN32
+                mode = L"wb";
+#else
                 mode = "wb";
+#endif
         }
-        else if (flags & FDS_FILE_APPEND)
+        else if (append)
         {
+#ifdef _WIN32
+            mode = L"ab";
+#else
             mode = "ab";
+#endif
         }
 
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(path);
+        if (!wide_path)
+            return file;
+        FILE *f = _wfopen(wide_path, mode);
+#else
         FILE *f = fopen(path, mode);
+#endif
         if (f)
         {
             file.handle = (uptr)f;
             file.is_valid = true;
         }
-
         return file;
     }
 
@@ -3710,11 +4544,21 @@ typedef struct
         if (!file.is_valid)
             return false;
 
-        s32 std_origin = SEEK_SET;
-        if (origin == FDS_SEEK_CUR)
+        s32 std_origin;
+        switch (origin)
+        {
+        case FDS_SEEK_SET:
+            std_origin = SEEK_SET;
+            break;
+        case FDS_SEEK_CUR:
             std_origin = SEEK_CUR;
-        if (origin == FDS_SEEK_END)
+            break;
+        case FDS_SEEK_END:
             std_origin = SEEK_END;
+            break;
+        default:
+            return false;
+        }
 
 #if defined(_WIN32)
         return _fseeki64(FDS_FILE_PTR(file), offset, std_origin) == 0;
@@ -3740,15 +4584,12 @@ typedef struct
             return -1;
 
         s64 current = fds_file_tell(file);
-        if (current < 0)
-            return -1;
-
-        if (!fds_file_seek(file, 0, FDS_SEEK_END))
+        if (current < 0 || !fds_file_seek(file, 0, FDS_SEEK_END))
             return -1;
 
         s64 size = fds_file_tell(file);
-        fds_file_seek(file, current, FDS_SEEK_SET);
-
+        if (!fds_file_seek(file, current, FDS_SEEK_SET))
+            return -1;
         return size;
     }
 
@@ -3761,7 +4602,7 @@ typedef struct
 
     bool fds_file_write_magic(FdsFile *file, const char magic[4], u32 version)
     {
-        if (!file || !file->is_valid)
+        if (!file || !file->is_valid || !magic)
             return false;
 
         FdsFileHeader header;
@@ -3774,13 +4615,10 @@ typedef struct
 
     bool fds_file_skip(FdsFile file, s64 bytes_to_skip)
     {
-        // if bytes_to_skip is zero, we don't need to do anything
+        if (!file.is_valid || bytes_to_skip < 0)
+            return false;
         if (bytes_to_skip == 0)
             return true;
-
-        // disallow negative values for bytes_to_skip, as it would require seeking backwards
-        if (bytes_to_skip < 0)
-            return false;
 
         return fds_file_seek(file, bytes_to_skip, FDS_SEEK_CUR);
     }
@@ -3788,7 +4626,7 @@ typedef struct
     bool fds_file_check_magic(FdsFile *file, const char expected_magic[4],
                               u32 min_version)
     {
-        if (!file || !file->is_valid)
+        if (!file || !file->is_valid || !expected_magic)
             return false;
 
         FdsFileHeader header zeroe;
@@ -3816,25 +4654,55 @@ typedef struct
     {
         if (!str)
             return false;
-        u32 len = (u32)strlen(str);
+        usize string_len = strlen(str);
+        if (string_len > UINT32_MAX)
+            return false;
+        u32 len = (u32)string_len;
         if (fds_file_write(file, &len, sizeof(len)) != sizeof(len))
             return false;
         return fds_file_write(file, str, len) == len;
     }
 
-    // returns a null-terminated string allocated with the provided allocator, or NULL on failure
+    // Returns a NUL-terminated string allocated with alloc_fn, or NULL on failure.
+    // Read into a temporary FDS buffer first: alloc_fn may return arena memory that
+    // cannot be freed when a short read or later allocation failure occurs.
     char *fds_file_read_str(FdsFile file, void *(*alloc_fn)(usize))
     {
+        if (!alloc_fn)
+            return NULL;
+
         u32 len = 0;
         if (fds_file_read(file, &len, sizeof(len)) != sizeof(len))
             return NULL;
-        char *buf = (char *)alloc_fn(len + 1);
-        if (!buf)
+
+        usize allocation_size;
+        if (!safe_add((usize)len, 1, &allocation_size))
             return NULL;
-        if (fds_file_read(file, buf, len) != len)
+
+        char *temporary = NULL;
+        if (len > 0)
+        {
+            temporary = (char *)FDS_MALLOC((usize)len);
+            if (!temporary)
+                return NULL;
+            if (fds_file_read(file, temporary, len) != len)
+            {
+                FDS_FREE(temporary);
+                return NULL;
+            }
+        }
+
+        char *result = (char *)alloc_fn(allocation_size);
+        if (!result)
+        {
+            FDS_FREE(temporary);
             return NULL;
-        buf[len] = '\0';
-        return buf;
+        }
+        if (len > 0)
+            memcpy(result, temporary, len);
+        result[len] = '\0';
+        FDS_FREE(temporary);
+        return result;
     }
 
     // FIleIO functions End
@@ -3843,13 +4711,25 @@ typedef struct
     // String Array functions Start
     // ================================================================================================================
 
+    static fds_allocator *sa_get_allocator(StringArray *sa);
+
+    static bool sa_state_valid(const StringArray *sa)
+    {
+        return sa && sa->size <= sa->capacity &&
+               ((sa->capacity == 0 && sa->data == NULL) ||
+                (sa->capacity > 0 && sa->data != NULL));
+    }
+
     bool sa_pushf(StringArray *sa, const char *fmt, ...)
     {
+        if (!sa_state_valid(sa) || !fmt)
+            return false;
+
         va_list args, args_copy;
         va_start(args, fmt);
         va_copy(args_copy, args);
 
-        s32 len = vsnprintf(NULL, 0, fmt, args);
+        int len = vsnprintf(NULL, 0, fmt, args);
         va_end(args);
         if (len < 0)
         {
@@ -3857,15 +4737,32 @@ typedef struct
             return false;
         }
 
-        char *buf = (char *)FDS_MALLOC(len + 1);
+        usize capacity;
+        if (!safe_add((usize)len, 1, &capacity))
+        {
+            va_end(args_copy);
+            return false;
+        }
+        fds_allocator *allocator = sa_get_allocator(sa);
+        if (!allocator)
+        {
+            va_end(args_copy);
+            return false;
+        }
+        char *buf = (char *)fds_alloc_a(allocator, capacity);
         if (!buf)
         {
             va_end(args_copy);
             return false;
         }
 
-        vsnprintf(buf, len + 1, fmt, args_copy);
+        int written = vsnprintf(buf, capacity, fmt, args_copy);
         va_end(args_copy);
+        if (written != len)
+        {
+            FDS_FREE(buf);
+            return false;
+        }
 
         // We add buf directly (without repeated strdup)
         if (sa->size == sa->capacity && !sa_grow(sa))
@@ -3878,11 +4775,23 @@ typedef struct
     }
     bool sa_push_sv(StringArray *sa, SV sv)
     {
-        if (sa->size == sa->capacity && !sa_grow(sa))
+        if (!sa_state_valid(sa) || (sv.count > 0 && !sv.data))
             return false;
-        char *copy = (char *)FDS_MALLOC(sv.count + 1);
+
+        usize allocation_size;
+        if (!safe_add(sv.count, 1, &allocation_size))
+            return false;
+        fds_allocator *allocator = sa_get_allocator(sa);
+        if (!allocator)
+            return false;
+        char *copy = (char *)fds_alloc_a(allocator, allocation_size);
         if (!copy)
             return false;
+        if (sa->size == sa->capacity && !sa_grow(sa))
+        {
+            FDS_FREE(copy);
+            return false;
+        }
         if (sv.count)
             memcpy(copy, sv.data, sv.count);
         copy[sv.count] = '\0';
@@ -3892,7 +4801,7 @@ typedef struct
     // Reverse array of pointers in place
     void sa_reverse(StringArray *sa)
     {
-        if (!sa || sa->size < 2)
+        if (!sa_state_valid(sa) || sa->size < 2)
             return;
         for (usize i = 0; i < sa->size / 2; i++)
         {
@@ -3905,8 +4814,12 @@ typedef struct
     // Transfer to registers
     void sa_to_upper(StringArray *sa)
     {
+        if (!sa_state_valid(sa))
+            return;
         for (usize i = 0; i < sa->size; i++)
         {
+            if (!sa->data[i])
+                continue;
             for (char *p = sa->data[i]; *p; ++p)
                 *p = (char)toupper((unsigned char)*p);
         }
@@ -3914,8 +4827,12 @@ typedef struct
 
     void sa_to_lower(StringArray *sa)
     {
+        if (!sa_state_valid(sa))
+            return;
         for (usize i = 0; i < sa->size; i++)
         {
+            if (!sa->data[i])
+                continue;
             for (char *p = sa->data[i]; *p; ++p)
                 *p = (char)tolower((unsigned char)*p);
         }
@@ -3925,11 +4842,13 @@ typedef struct
     usize sa_find_custom(const StringArray *sa, const char *needle,
                          s32 (*cmp)(const char *, const char *))
     {
+        if (!sa_state_valid(sa) || !needle)
+            return SIZE_MAX;
         if (!cmp)
             cmp = strcmp;
         for (usize i = 0; i < sa->size; i++)
         {
-            if (cmp(sa->data[i], needle) == 0)
+            if (sa->data[i] && cmp(sa->data[i], needle) == 0)
                 return i;
         }
         return (usize)-1; // or SIZE_MAX
@@ -3937,21 +4856,31 @@ typedef struct
 
     bool sa_copy(StringArray *dst, const StringArray *src)
     {
+        if (!sa_state_valid(dst) || !sa_state_valid(src))
+            return false;
+        if (dst == src)
+            return true;
+
         // The initial capacity is the same as that of the source, but at least 1
         usize cap = src->size > 0 ? src->size : 1;
-        if (!sa_new(dst, cap))
+        StringArray copy = {0};
+        fds_allocator *allocator = dst->allocator ? dst->allocator : fds_allocator_current();
+        if (!sa_new_a(&copy, cap, allocator))
             return false;
 
         for (usize i = 0; i < src->size; i++)
         {
-            if (!sa_push(dst, src->data[i]))
+            if (!sa_push(&copy, src->data[i]))
             {
-                // If it was not possible to add, we release everything and return an
-                // error
-                sa_free(dst);
+                sa_free(&copy);
                 return false;
             }
         }
+
+        /* dst must be zero-initialized or a valid StringArray. Build the copy first,
+         * then replace dst atomically with respect to allocation failures. */
+        sa_free(dst);
+        *dst = copy;
         return true;
     }
 
@@ -3960,10 +4889,20 @@ typedef struct
     // ------------------------------------------------------------
     bool sa_append_array(StringArray *dst, const StringArray *src)
     {
-        for (usize i = 0; i < src->size; i++)
+        if (!sa_state_valid(dst) || !sa_state_valid(src))
+            return false;
+
+        /* Capture the original count: dst == src is a valid self-append. */
+        usize src_count = src->size;
+        usize old_size = dst->size;
+        for (usize i = 0; i < src_count; i++)
         {
             if (!sa_push(dst, src->data[i]))
+            {
+                while (dst->size > old_size)
+                    FDS_FREE(dst->data[--dst->size]);
                 return false;
+            }
         }
         return true;
     }
@@ -3971,7 +4910,7 @@ typedef struct
     // ------------------------------------------------------------
     // Internal function: Creates a new string without trailing spaces
     // ------------------------------------------------------------
-    static char *trim_whitespace(const char *s)
+    static char *trim_whitespace(fds_allocator *allocator, const char *s)
     {
         if (!s)
             return NULL;
@@ -3987,7 +4926,10 @@ typedef struct
             end--;
 
         usize len = (usize)(end - start);
-        char *trimmed = (char *)FDS_MALLOC(len + 1);
+        usize allocation_size;
+        if (!safe_add(len, 1, &allocation_size))
+            return NULL;
+        char *trimmed = (char *)fds_alloc_a(allocator, allocation_size);
         if (!trimmed)
             return NULL;
 
@@ -4001,10 +4943,10 @@ typedef struct
     // ------------------------------------------------------------
     bool sa_trim_at(StringArray *sa, usize idx)
     {
-        if (idx >= sa->size)
+        if (!sa_state_valid(sa) || idx >= sa->size || !sa->data[idx])
             return false;
 
-        char *trimmed = trim_whitespace(sa->data[idx]);
+        char *trimmed = trim_whitespace(sa_get_allocator(sa), sa->data[idx]);
         if (!trimmed)
             return false; // it was not possible to allocate memory, we leave the old
         // line
@@ -4019,6 +4961,8 @@ typedef struct
     // ------------------------------------------------------------
     void sa_trim(StringArray *sa)
     {
+        if (!sa_state_valid(sa))
+            return;
         for (usize i = 0; i < sa->size; i++)
         {
             // Ignore possible errors - it is better to leave the original
@@ -4031,11 +4975,12 @@ typedef struct
     // ------------------------------------------------------------
     bool sa_contains(const StringArray *sa, const char *str)
     {
-        return sa_find(sa, str) != (usize)-1;
+        return sa_find(sa, str) != SIZE_MAX;
     }
     bool sa_init_from_strings(StringArray *sa, const char *first, ...)
     {
-        sa_new(sa, 4); // the initial capacity is common sense
+        if (!sa || !sa_new(sa, 4))
+            return false;
 
         if (!first)
             return true; // empty list
@@ -4061,8 +5006,12 @@ typedef struct
     }
     bool sa_push_many_impl(StringArray *sa, const char *first, ...)
     {
+        if (!sa_state_valid(sa))
+            return false;
         if (!first)
             return true; // empty list
+
+        usize old_size = sa->size;
 
         va_list args;
         va_start(args, first);
@@ -4073,7 +5022,10 @@ typedef struct
             if (!sa_push(sa, s))
             {
                 va_end(args);
-                sa_free(sa);
+                /* Roll back only elements added by this call. Existing entries
+                 * belong to the caller and must survive an append failure. */
+                while (sa->size > old_size)
+                    FDS_FREE(sa->data[--sa->size]);
                 return false;
             }
             // FIXED: Read pointer to char, not char itself
@@ -4085,17 +5037,20 @@ typedef struct
     }
     char *sa_join(const StringArray *sa, const char *delim)
     {
+        if (!sa_state_valid(sa))
+            return NULL;
         if (sa->size == 0)
-            return fds_strdup("");
+            return fds_strdup_a(sa->allocator, "");
         usize delim_len = delim ? strlen(delim) : 0;
         usize total = 1; // for '\0'
         for (usize i = 0; i < sa->size; i++)
         {
-            total += strlen(sa->data[i]);
-            if (i < sa->size - 1)
-                total += delim_len;
+            if (!sa->data[i] ||
+                !safe_add(total, strlen(sa->data[i]), &total) ||
+                (i < sa->size - 1 && !safe_add(total, delim_len, &total)))
+                return NULL;
         }
-        char *result = (char *)FDS_MALLOC(total);
+        char *result = (char *)fds_alloc_a(sa->allocator, total);
         if (!result)
             return NULL;
         char *ptr = result;
@@ -4117,24 +5072,40 @@ typedef struct
     bool sa_split(StringArray *sa, const char *str, const char *delim,
                   bool skip_empty)
     {
-        // strategy: we look for occurrences of delim and select substrings
-        char *copy = fds_strdup(str);
-        if (!copy)
+        if (!sa_state_valid(sa) || !str || !delim)
             return false;
-        char *token = strtok(copy, delim);
-        while (token)
+
+        usize old_size = sa->size;
+        usize delim_len = strlen(delim);
+        if (delim_len == 0)
         {
-            if (!skip_empty || *token != '\0')
+            if (!skip_empty || *str != '\0')
+                return sa_push(sa, str);
+            return true;
+        }
+
+        /* Match strtok-style delimiter semantics: `delim` is a set of delimiter
+         * characters, not one literal substring. Empty fields are controlled by
+         * skip_empty. Avoid strtok's process-global state. */
+        const char *part = str;
+        const char *cursor = str;
+        for (;; ++cursor)
+        {
+            if (*cursor == '\0' || strchr(delim, (unsigned char)*cursor))
             {
-                if (!sa_push(sa, token))
+                usize part_len = (usize)(cursor - part);
+                if ((!skip_empty || part_len > 0) &&
+                    !sa_push_sv(sa, sv_from_parts(part, part_len)))
                 {
-                    FDS_FREE(copy);
+                    while (sa->size > old_size)
+                        FDS_FREE(sa->data[--sa->size]);
                     return false;
                 }
+                if (*cursor == '\0')
+                    break;
+                part = cursor + 1;
             }
-            token = strtok(NULL, delim);
         }
-        FDS_FREE(copy);
         return true;
     }
 
@@ -4148,6 +5119,8 @@ typedef struct
 
     void sa_sort(StringArray *sa, s32 (*cmp)(const void *, const void *))
     {
+        if (!sa_state_valid(sa) || sa->size < 2)
+            return;
         if (!cmp)
         {
             // We use a safe comparator
@@ -4163,9 +5136,11 @@ typedef struct
 
     usize sa_find(const StringArray *sa, const char *str)
     {
+        if (!sa_state_valid(sa) || !str)
+            return SIZE_MAX;
         for (usize i = 0; i < sa->size; i++)
         {
-            if (strcmp(sa->data[i], str) == 0)
+            if (sa->data[i] && strcmp(sa->data[i], str) == 0)
                 return i;
         }
         return (usize)-1;
@@ -4173,6 +5148,8 @@ typedef struct
     // Just print each line on a new line
     void sa_print(const StringArray *sa)
     {
+        if (!sa_state_valid(sa))
+            return;
         for (usize i = 0; i < sa->size; i++)
         {
             printf("%s\n", sa->data[i]);
@@ -4182,6 +5159,8 @@ typedef struct
     // Print each line with the index in square brackets
     void sa_print_lines(const StringArray *sa)
     {
+        if (!sa_state_valid(sa))
+            return;
         for (usize i = 0; i < sa->size; i++)
         {
             printf("  [%zu] %s\n", i, sa->data[i]);
@@ -4191,28 +5170,68 @@ typedef struct
     // If output to a file is required
     void sa_fprint(FILE *stream, const StringArray *sa)
     {
+        if (!stream || !sa_state_valid(sa))
+            return;
         for (usize i = 0; i < sa->size; i++)
         {
             fprintf(stream, "%s\n", sa->data[i]);
         }
     }
     // --- Internal: duplicate a string safely ---
-    char *fds_strdup(const char *s)
+    char *fds_strdup_a(fds_allocator *allocator, const char *s)
     {
         if (!s)
             return NULL;
         usize len = strlen(s);
-        char *copy = (char *)FDS_MALLOC(len + 1);
+        usize size;
+        if (!safe_add(len, 1, &size))
+            return NULL;
+        char *copy = (char *)fds_alloc_a(allocator, size);
         if (copy)
             memcpy(copy, s, len + 1);
         return copy;
     }
 
+    char *fds_strdup(const char *s)
+    {
+        return fds_strdup_a(NULL, s);
+    }
+
+    static fds_allocator *sa_get_allocator(StringArray *sa)
+    {
+        if (!sa)
+            return NULL;
+        if (!sa->allocator)
+            sa->allocator = fds_allocator_current();
+        return sa->allocator;
+    }
+
     // --- Internal: grow the data array ---
     bool sa_grow(StringArray *sa)
     {
-        usize new_cap = sa->capacity == 0 ? 4 : sa->capacity * 2;
-        char **tmp = (char **)FDS_REALLOC(sa->data, new_cap * sizeof(char *));
+        if (!sa_state_valid(sa))
+            return false;
+
+        usize new_cap;
+        if (sa->capacity == 0)
+        {
+            new_cap = 4;
+        }
+        else
+        {
+            if (sa->capacity > SIZE_MAX / 2)
+                return false;
+            new_cap = sa->capacity * 2;
+        }
+
+        if (new_cap > SIZE_MAX / sizeof(*sa->data))
+            return false;
+
+        fds_allocator *allocator = sa_get_allocator(sa);
+        if (!allocator)
+            return false;
+        char **tmp = (char **)fds_realloc_a(allocator, sa->data,
+                                            new_cap * sizeof(*sa->data));
         if (!tmp)
             return false;
         sa->data = tmp;
@@ -4220,32 +5239,65 @@ typedef struct
         return true;
     }
 
-    bool sa_new(StringArray *sa, usize initial_cap)
+    bool sa_new_a(StringArray *sa, usize initial_cap, fds_allocator *allocator)
     {
+        if (!sa)
+            return false;
+
         sa->data = NULL;
         sa->size = 0;
         sa->capacity = 0;
+        sa->allocator = allocator ? allocator : fds_allocator_current();
+        if (!sa->allocator)
+            return false;
+
         if (initial_cap > 0)
         {
-            sa->data = (char **)FDS_MALLOC(initial_cap * sizeof(char *));
-            if (!sa->data)
+            if (initial_cap > SIZE_MAX / sizeof(*sa->data))
+            {
+                sa->allocator = NULL;
                 return false;
+            }
+
+            char **data = (char **)fds_alloc_a(sa->allocator,
+                                               initial_cap * sizeof(*sa->data));
+            if (!data)
+            {
+                sa->allocator = NULL;
+                return false;
+            }
+
+            sa->data = data;
             sa->capacity = initial_cap;
         }
         return true;
     }
 
+    bool sa_new(StringArray *sa, usize initial_cap)
+    {
+        return sa_new_a(sa, initial_cap, fds_allocator_current());
+    }
+
     void sa_free(StringArray *sa)
     {
+        if (!sa)
+            return;
         sa_clear(sa);
         FDS_FREE(sa->data);
         sa->data = NULL;
         sa->capacity = 0;
+        sa->allocator = NULL;
     }
 
     bool sa_push(StringArray *sa, const char *str)
     {
-        char *copy = fds_strdup(str);
+        if (!sa_state_valid(sa) || !str)
+            return false;
+
+        fds_allocator *allocator = sa_get_allocator(sa);
+        if (!allocator)
+            return false;
+        char *copy = fds_strdup_a(allocator, str);
         if (!copy)
             return false;
         if (sa->size == sa->capacity && !sa_grow(sa))
@@ -4259,18 +5311,23 @@ typedef struct
 
     char *sa_pop(StringArray *sa)
     {
-        if (sa->size == 0)
+        if (!sa_state_valid(sa) || sa->size == 0)
             return NULL;
         return sa->data[--sa->size];
     }
 
     bool sa_insert(StringArray *sa, usize idx, const char *str)
     {
+        if (!sa_state_valid(sa) || !str)
+            return false;
         if (idx > sa->size)
             return false;
         if (sa->size == sa->capacity && !sa_grow(sa))
             return false;
-        char *copy = fds_strdup(str);
+        fds_allocator *allocator = sa_get_allocator(sa);
+        if (!allocator)
+            return false;
+        char *copy = fds_strdup_a(allocator, str);
         if (!copy)
             return false;
         // shift elements to the right
@@ -4283,7 +5340,7 @@ typedef struct
 
     bool sa_remove(StringArray *sa, usize idx)
     {
-        if (idx >= sa->size)
+        if (!sa_state_valid(sa) || idx >= sa->size)
             return false;
         FDS_FREE(sa->data[idx]);
         // shift remaining elements left
@@ -4295,14 +5352,19 @@ typedef struct
 
     char *sa_get(StringArray *sa, usize idx)
     {
-        return (idx < sa->size) ? sa->data[idx] : NULL;
+        return (sa_state_valid(sa) && idx < sa->size) ? sa->data[idx] : NULL;
     }
 
     bool sa_set(StringArray *sa, usize idx, const char *str)
     {
+        if (!sa_state_valid(sa) || !str)
+            return false;
         if (idx >= sa->size)
             return false;
-        char *copy = fds_strdup(str);
+        fds_allocator *allocator = sa_get_allocator(sa);
+        if (!allocator)
+            return false;
+        char *copy = fds_strdup_a(allocator, str);
         if (!copy)
             return false;
         FDS_FREE(sa->data[idx]);
@@ -4310,12 +5372,21 @@ typedef struct
         return true;
     }
 
-    usize sa_len(StringArray *sa) { return sa->size; }
+    usize sa_len(StringArray *sa) { return sa_state_valid(sa) ? sa->size : 0; }
 
     void sa_clear(StringArray *sa)
     {
-        for (usize i = 0; i < sa->size; i++)
-            FDS_FREE(sa->data[i]);
+        if (!sa_state_valid(sa))
+        {
+            if (sa)
+                fds_log(FERROR, "Invalid StringArray state in sa_clear");
+            return;
+        }
+        if (sa->data)
+        {
+            for (usize i = 0; i < sa->size; i++)
+                FDS_FREE(sa->data[i]);
+        }
         sa->size = 0;
     }
 
@@ -4327,73 +5398,89 @@ typedef struct
 
     s32 sv_next_line(SV *text, SV *out_line)
     {
-        if (!text || !out_line || text->count == 0)
-        {
-            return 1; /* No more strings or false arguments */
-        }
+        if (!text || !out_line || text->count == 0 || !text->data)
+            return 1;
 
         usize i = 0;
         while (i < text->count && text->data[i] != '\n')
-        {
-            i++;
-        }
+            ++i;
 
-        /* We form SV for the current line */
         *out_line = sv_from_parts(text->data, i);
-
-        /* Windows format processing: if the line ends with \r, we discard it */
         if (out_line->count > 0 && out_line->data[out_line->count - 1] == '\r')
-        {
-            out_line->count--;
-        }
+            --out_line->count;
 
-        /* We move the original text forward, skipping the \n itself */
         usize advance = (i < text->count) ? i + 1 : i;
         sv_remove_prefix(text, advance);
-
         return 0;
     }
+
     void sv_remove_prefix(SV *sv, usize count)
     {
+        if (!sv)
+            return;
+        if (sv->count > 0 && !sv->data)
+        {
+            *sv = sv_new();
+            return;
+        }
         if (count > sv->count)
             count = sv->count;
-        sv->data += count;
+        if (count > 0)
+            sv->data += count;
         sv->count -= count;
+        if (sv->count == 0)
+            sv->data = EMPTY_STR;
     }
 
     char *sv_to_cstr(SV sv)
     {
-        char *cstr = (char *)FDS_MALLOC(sv.count + 1);
-        if (cstr == NULL)
+        usize size;
+        if (!safe_add(sv.count, 1, &size) || (sv.count > 0 && !sv.data))
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Invalid or oversized StringView");
+            return NULL;
+        }
+
+        char *cstr = (char *)FDS_MALLOC(size);
+        if (!cstr)
+        {
+            fds_log(FERROR, "Out of memory while converting StringView");
+            return NULL;
         }
         if (sv.count > 0)
-        {
             memcpy(cstr, sv.data, sv.count);
-        }
         cstr[sv.count] = '\0';
         return cstr;
     }
 
     char *sv_to_cstr_arena(SV sv, FixedArena *arena)
     {
-        char *cstr = (char *)fixed_arena_alloc(arena, sv.count + 1);
-        if (cstr == NULL)
+        usize size;
+        if (!safe_add(sv.count, 1, &size) || (sv.count > 0 && !sv.data) || !arena)
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Invalid StringView or FixedArena");
+            return NULL;
+        }
+
+        char *cstr = (char *)fixed_arena_alloc(arena, size);
+        if (!cstr)
+        {
+            fds_log(FERROR, "Out of memory while converting StringView in arena");
+            return NULL;
         }
         if (sv.count > 0)
-        {
             memcpy(cstr, sv.data, sv.count);
-        }
         cstr[sv.count] = '\0';
         return cstr;
     }
 
     char sv_at(SV sv, usize index)
     {
-        FDS_ASSERT(index < sv.count, "index < sv.count");
+        if (index >= sv.count || !sv.data)
+        {
+            fds_log(FERROR, "StringView index out of range");
+            return '\0';
+        }
         return sv.data[index];
     }
 
@@ -4401,13 +5488,14 @@ typedef struct
     {
         SV sv;
         sv.count = 0;
-        sv.data = EMPTY_STR; /* safe empty string */
+        sv.data = EMPTY_STR;
         return sv;
     }
 
     SV sv_from_cstr(const char *str)
     {
-        FDS_ASSERT(str != NULL, "str != NULL");
+        if (!str)
+            return sv_new();
         SV sv;
         sv.count = strlen(str);
         sv.data = sv.count ? str : EMPTY_STR;
@@ -4416,6 +5504,8 @@ typedef struct
 
     SV sv_from_sb(const SB *sb)
     {
+        if (!sb || (sb->count > 0 && !sb->items))
+            return sv_new();
         SV sv;
         sv.count = sb->count;
         sv.data = sb->count ? sb->items : EMPTY_STR;
@@ -4424,10 +5514,11 @@ typedef struct
 
     SV sv_from_parts(const char *str, usize len)
     {
-        FDS_ASSERT(str != NULL || len == 0, "str != NULL || len == 0");
+        if (len > 0 && !str)
+            return sv_new();
         SV sv;
         sv.count = len;
-        sv.data = (len > 0) ? str : EMPTY_STR;
+        sv.data = len > 0 ? str : EMPTY_STR;
         return sv;
     }
 
@@ -4436,13 +5527,16 @@ typedef struct
         if (sv1.count != sv2.count)
             return 0;
         if (sv1.count == 0)
-            return 1; /* both are empty - equal */
+            return 1;
+        if (!sv1.data || !sv2.data)
+            return 0;
         return memcmp(sv1.data, sv2.data, sv1.count) == 0;
     }
 
     s32 sv_eq_cstr(SV sv1, const char *str)
     {
-        FDS_ASSERT(str != NULL, "str != NULL");
+        if (!str || (sv1.count > 0 && !sv1.data))
+            return 0;
         usize len = strlen(str);
         if (sv1.count != len)
             return 0;
@@ -4453,19 +5547,35 @@ typedef struct
 
     void sv_trim_left(SV *sv)
     {
+        if (!sv)
+            return;
+        if (sv->count > 0 && !sv->data)
+        {
+            *sv = sv_new();
+            return;
+        }
         while (sv->count && isspace((unsigned char)*sv->data))
         {
-            sv->data++;
-            sv->count--;
+            ++sv->data;
+            --sv->count;
         }
+        if (sv->count == 0)
+            sv->data = EMPTY_STR;
     }
 
     void sv_trim_right(SV *sv)
     {
-        while (sv->count && isspace((unsigned char)sv->data[sv->count - 1]))
+        if (!sv)
+            return;
+        if (sv->count > 0 && !sv->data)
         {
-            sv->count--;
+            *sv = sv_new();
+            return;
         }
+        while (sv->count && isspace((unsigned char)sv->data[sv->count - 1]))
+            --sv->count;
+        if (sv->count == 0)
+            sv->data = EMPTY_STR;
     }
 
     void sv_trim(SV *sv)
@@ -4476,11 +5586,19 @@ typedef struct
 
     void sv_slice(SV *sv, usize begin, usize end)
     {
-        if (begin > end)
-            begin = end;
+        if (!sv)
+            return;
+        if (sv->count > 0 && !sv->data)
+        {
+            *sv = sv_new();
+            return;
+        }
         if (end > sv->count)
             end = sv->count;
-        sv->data += begin;
+        if (begin > end)
+            begin = end;
+        if (begin > 0)
+            sv->data += begin;
         sv->count = end - begin;
         if (sv->count == 0)
             sv->data = EMPTY_STR;
@@ -4488,6 +5606,13 @@ typedef struct
 
     void sv_remove_suffix(SV *sv, usize count)
     {
+        if (!sv)
+            return;
+        if (sv->count > 0 && !sv->data)
+        {
+            *sv = sv_new();
+            return;
+        }
         if (count > sv->count)
             count = sv->count;
         sv->count -= count;
@@ -4499,39 +5624,39 @@ typedef struct
     {
         if (suffix.count == 0)
             return 1;
-        if (suffix.count > sv.count)
+        if (suffix.count > sv.count || !sv.data || !suffix.data)
             return 0;
-        return memcmp(sv.data + sv.count - suffix.count, suffix.data, suffix.count) ==
-               0;
+        return memcmp(sv.data + sv.count - suffix.count, suffix.data, suffix.count) == 0;
     }
 
     s32 sv_starts_with(SV sv, SV prefix)
     {
         if (prefix.count == 0)
             return 1;
-        if (prefix.count > sv.count)
+        if (prefix.count > sv.count || !sv.data || !prefix.data)
             return 0;
         return memcmp(sv.data, prefix.data, prefix.count) == 0;
     }
 
     s32 sv_starts_with_char(SV sv, char c)
     {
-        return sv.count > 0 && sv.data[0] == c;
+        return sv.count > 0 && sv.data && sv.data[0] == c;
     }
 
     s32 sv_ends_with_char(SV sv, char c)
     {
-        return sv.count > 0 && sv.data[sv.count - 1] == c;
+        return sv.count > 0 && sv.data && sv.data[sv.count - 1] == c;
     }
 
     SV sv_split_left(SV *sv, char c)
     {
+        if (!sv || (sv->count > 0 && !sv->data))
+            return sv_new();
         usize pos = sv_find_char(*sv, c);
         if (pos == SIZE_MAX)
         {
             SV out = *sv;
-            sv->count = 0;
-            sv->data = EMPTY_STR; /* the right remainder is empty */
+            *sv = sv_new();
             return out;
         }
         SV out = sv_from_parts(sv->data, pos);
@@ -4541,13 +5666,11 @@ typedef struct
 
     SV sv_split_right(SV *sv, char c)
     {
+        if (!sv || (sv->count > 0 && !sv->data))
+            return sv_new();
         usize pos = sv_rfind_char(*sv, c);
         if (pos == SIZE_MAX)
-        {
-            /* no separator: left part = entire *sv, right = empty */
-            SV out = sv_new();
-            return out;
-        }
+            return sv_new();
         SV out = sv_from_parts(sv->data + pos + 1, sv->count - pos - 1);
         sv->count = pos;
         if (sv->count == 0)
@@ -4557,7 +5680,9 @@ typedef struct
 
     usize sv_find_char(SV sv, char c)
     {
-        for (usize i = 0; i < sv.count; i++)
+        if (sv.count > 0 && !sv.data)
+            return SIZE_MAX;
+        for (usize i = 0; i < sv.count; ++i)
             if (sv.data[i] == c)
                 return i;
         return SIZE_MAX;
@@ -4565,7 +5690,9 @@ typedef struct
 
     usize sv_rfind_char(SV sv, char c)
     {
-        for (usize i = sv.count; i > 0; i--)
+        if (sv.count > 0 && !sv.data)
+            return SIZE_MAX;
+        for (usize i = sv.count; i > 0; --i)
             if (sv.data[i - 1] == c)
                 return i - 1;
         return SIZE_MAX;
@@ -4573,7 +5700,7 @@ typedef struct
 
     s32 sv_consume_char(SV *sv, char c)
     {
-        if (sv->count == 0 || sv->data[0] != c)
+        if (!sv || (sv->count > 0 && !sv->data) || sv->count == 0 || sv->data[0] != c)
             return 0;
         sv_remove_prefix(sv, 1);
         return 1;
@@ -4581,7 +5708,7 @@ typedef struct
 
     s32 sv_consume(SV *sv, SV prefix)
     {
-        if (!sv_starts_with(*sv, prefix))
+        if (!sv || !sv_starts_with(*sv, prefix))
             return 0;
         sv_remove_prefix(sv, prefix.count);
         return 1;
@@ -4603,217 +5730,454 @@ typedef struct
         return sv;
     }
 
-    /* SV -> SB deep copy (memory allocation) */
-    SB sv_to_sb(SV sv)
+    /* Returns true when src points into initialized SB storage (including the NUL
+     * terminator). The offset remains valid if a later realloc moves the buffer. */
+    static bool sb_source_offset(const SB *sb, const char *src, usize len,
+                                 usize *out_offset)
     {
-        SB sb zeroe;
-        /* We choose the capacity: either by default SB_INITIAL_CAPACITY, or under the
-         * size of SV + NUL */
-        usize needed = sv.count + 1;
-        sb.capacity = (needed > SB_INITIAL_CAPACITY) ? needed : SB_INITIAL_CAPACITY;
+        if (!sb || !sb->items || !src || !out_offset || sb->count >= sb->capacity)
+            return false;
 
-        sb.items = (char *)FDS_MALLOC(sb.capacity);
-        if (sb.items == NULL)
+        uintptr_t base = (uintptr_t)sb->items;
+        uintptr_t address = (uintptr_t)src;
+        if (address < base)
+            return false;
+
+        uintptr_t diff = address - base;
+        usize initialized = sb->count + 1; /* includes the NUL at items[count] */
+        if (diff > initialized || len > initialized - (usize)diff)
+            return false;
+
+        *out_offset = (usize)diff;
+        return true;
+    }
+
+    static fds_allocator *sb_get_allocator(SB *sb)
+    {
+        if (!sb)
+            return NULL;
+        if (!sb->allocator)
+            sb->allocator = fds_allocator_current();
+        return sb->allocator;
+    }
+
+    /* Reserve at least `capacity` bytes without losing the old buffer on failure. */
+    static bool sb_reserve_capacity(SB *sb, usize capacity)
+    {
+        if (!sb)
+            return false;
+        if (capacity <= sb->capacity)
+            return sb->items != NULL || capacity == 0;
+
+        fds_allocator *allocator = sb_get_allocator(sb);
+        if (!allocator)
+            return false;
+        char *new_items = (char *)fds_realloc_a(allocator, sb->items, capacity);
+        if (!new_items)
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Out of memory while growing StringBuilder");
+            return false;
+        }
+        sb->items = new_items;
+        sb->capacity = capacity;
+        return true;
+    }
+
+    /* SV -> SB deep copy (memory allocation). */
+    SB sv_to_sb_a(SV sv, fds_allocator *allocator)
+    {
+        SB sb = zero;
+        usize needed;
+        if (!safe_add(sv.count, 1, &needed) || (sv.count > 0 && !sv.data))
+        {
+            fds_log(FERROR, "Invalid or oversized StringView");
+            return sb;
         }
 
-        sb.count = sv.count;
-        if (sv.count > 0 && sv.data != NULL)
+        sb.allocator = allocator ? allocator : fds_allocator_current();
+        if (!sb.allocator)
+            return (SB)zero;
+        sb.capacity = needed > SB_INITIAL_CAPACITY ? needed : SB_INITIAL_CAPACITY;
+        sb.items = (char *)fds_alloc_a(sb.allocator, sb.capacity);
+        if (!sb.items)
         {
+            fds_log(FERROR, "Out of memory while creating StringBuilder");
+            return (SB)zero;
+        }
+
+        if (sv.count > 0)
             memcpy(sb.items, sv.data, sv.count);
-        }
+        sb.count = sv.count;
         sb.items[sb.count] = '\0';
         return sb;
     }
-    static void sb_grow(SB *sb, usize size)
+
+    SB sv_to_sb(SV sv)
     {
-        /* Checking for overflow when calculating the required volume */
+        return sv_to_sb_a(sv, fds_allocator_current());
+    }
+
+    /* Ensure capacity for `size` appended bytes plus a trailing NUL. */
+    static bool sb_grow(SB *sb, usize size)
+    {
+        if (!sb || sb->count > sb->capacity || (sb->capacity > 0 && !sb->items))
+        {
+            fds_log(FERROR, "Invalid StringBuilder state");
+            return false;
+        }
+
         usize needed;
         if (!safe_add(sb->count, size, &needed) || !safe_add(needed, 1, &needed))
         {
-            fds_log(FERROR, "Requested size too large");
+            fds_log(FERROR, "StringBuilder size overflow");
+            return false;
         }
+        if (needed <= sb->capacity && sb->items)
+            return true;
 
-        /* If the current capacity is sufficient, we do nothing */
-        if (needed <= sb->capacity)
-            return;
-
-        /* We calculate the new capacity */
-        usize new_cap = sb->capacity;
+        usize new_cap = sb->capacity ? sb->capacity : SB_INITIAL_CAPACITY;
         if (new_cap == 0)
-        {
-            new_cap = SB_INITIAL_CAPACITY;
-        }
+            new_cap = 1;
         while (new_cap < needed)
         {
-            /* Multiplication overflow check */
             if (new_cap > SIZE_MAX / 2)
             {
-                new_cap =
-                    needed; /* have reached the maximum, we just take the right one */
+                new_cap = needed;
                 break;
             }
             new_cap *= 2;
         }
-
-        /* Allocation of memory */
-        char *new_items = (char *)FDS_REALLOC(sb->items, new_cap);
-        if (new_items == NULL)
-        {
-            fds_log(FFATAL, "Out of memory");
-        }
-        sb->items = new_items;
-        sb->capacity = new_cap;
+        return sb_reserve_capacity(sb, new_cap);
     }
 
     void sb_append_sv(SB *sb, SV sv)
     {
-        sb_grow(sb, sv.count);
-        memcpy(sb->items + sb->count, sv.data, sv.count);
+        if (!sb || sv.count == 0)
+            return;
+        if (!sv.data)
+        {
+            fds_log(FERROR, "Invalid StringView passed to sb_append_sv");
+            return;
+        }
+
+        usize source_offset = 0;
+        bool source_is_internal = sb_source_offset(sb, sv.data, sv.count,
+                                                   &source_offset);
+        if (!sb_grow(sb, sv.count))
+            return;
+
+        const char *source = source_is_internal ? sb->items + source_offset : sv.data;
+        memmove(sb->items + sb->count, source, sv.count);
         sb->count += sv.count;
         sb->items[sb->count] = '\0';
     }
 
-    SB sb_from_cstr(const char *str)
+    SB sb_from_cstr_a(const char *str, fds_allocator *allocator)
     {
-        FDS_ASSERT(str != NULL, "std != NULL");
-        SB sb zeroe;
+        if (!str)
+            return (SB)zero;
         usize len = strlen(str);
-        sb.count = len;
-        sb.capacity = len + 1;
-        sb.items = (char *)FDS_MALLOC(sb.capacity);
-        if (sb.items == NULL)
+        usize capacity;
+        if (!safe_add(len, 1, &capacity))
+            return (SB)zero;
+
+        SB sb = zero;
+        sb.allocator = allocator ? allocator : fds_allocator_current();
+        if (!sb.allocator)
+            return (SB)zero;
+        sb.items = (char *)fds_alloc_a(sb.allocator, capacity);
+        if (!sb.items)
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Out of memory while creating StringBuilder");
+            return (SB)zero;
         }
-        memcpy(sb.items, str, len + 1);
+        memcpy(sb.items, str, capacity);
+        sb.count = len;
+        sb.capacity = capacity;
         return sb;
     }
 
-    SB sb_new(void)
+    SB sb_from_cstr(const char *str)
+    {
+        return sb_from_cstr_a(str, fds_allocator_current());
+    }
+
+    SB sb_new_a(fds_allocator *allocator)
     {
         SB sb = zero;
-        sb.capacity = SB_INITIAL_CAPACITY;
-        sb.items = (char *)FDS_MALLOC(sb.capacity);
-        if (sb.items == NULL)
+        sb.allocator = allocator ? allocator : fds_allocator_current();
+        if (!sb.allocator)
+            return (SB)zero;
+        sb.capacity = SB_INITIAL_CAPACITY ? SB_INITIAL_CAPACITY : 1;
+        sb.items = (char *)fds_alloc_a(sb.allocator, sb.capacity);
+        if (!sb.items)
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Out of memory while creating StringBuilder");
+            return (SB)zero;
         }
         sb.items[0] = '\0';
         return sb;
     }
 
+    SB sb_new(void)
+    {
+        return sb_new_a(fds_allocator_current());
+    }
+
     void sb_free(SB *sb)
     {
+        if (!sb)
+            return;
         FDS_FREE(sb->items);
         sb->items = NULL;
         sb->count = 0;
         sb->capacity = 0;
+        sb->allocator = NULL;
     }
 
     void sb_append(SB *sb, const char *str)
     {
-        FDS_ASSERT(str != NULL, "str != NULL");
+        if (!sb || !str)
+            return;
         usize len = strlen(str);
-        sb_grow(sb, len);
-        memcpy(sb->items + sb->count, str, len);
+        usize source_offset = 0;
+        bool source_is_internal = sb_source_offset(sb, str, len, &source_offset);
+        if (!sb_grow(sb, len))
+            return;
+
+        const char *source = source_is_internal ? sb->items + source_offset : str;
+        memmove(sb->items + sb->count, source, len);
         sb->count += len;
         sb->items[sb->count] = '\0';
     }
 
     void sb_append_n(SB *sb, const char *str, usize len)
     {
-        FDS_ASSERT(str != NULL || len == 0, "str != NULL || len == 0");
-        if (len == 0)
+        if (!sb || len == 0)
             return;
-        sb_grow(sb, len);
-        memcpy(sb->items + sb->count, str, len);
+        if (!str)
+        {
+            fds_log(FERROR, "NULL source passed to sb_append_n");
+            return;
+        }
+
+        usize source_offset = 0;
+        bool source_is_internal = sb_source_offset(sb, str, len, &source_offset);
+        if (!sb_grow(sb, len))
+            return;
+
+        const char *source = source_is_internal ? sb->items + source_offset : str;
+        memmove(sb->items + sb->count, source, len);
         sb->count += len;
         sb->items[sb->count] = '\0';
     }
 
     void sb_reserve(SB *sb, usize capacity)
     {
-        if (capacity <= sb->capacity)
+        if (!sb || capacity <= sb->capacity)
             return;
-        char *new_items = (char *)FDS_REALLOC(sb->items, capacity);
-        if (new_items == NULL)
+        if (capacity <= sb->count)
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "StringBuilder reserve must include space for NUL");
+            return;
         }
-        sb->items = new_items;
-        sb->capacity = capacity;
+        (void)sb_reserve_capacity(sb, capacity);
     }
 
     void sb_reserve_extra(SB *sb, usize extra)
     {
-        if (extra == 0)
+        if (!sb || extra == 0)
             return;
         usize new_cap;
         if (!safe_add(sb->capacity, extra, &new_cap))
         {
-            fds_log(FFATAL, "Capacity overflow");
+            fds_log(FERROR, "StringBuilder capacity overflow");
+            return;
         }
-        char *new_items = (char *)FDS_REALLOC(sb->items, new_cap);
-        if (new_items == NULL)
+        usize min_capacity;
+        if (!safe_add(sb->count, 1, &min_capacity))
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "StringBuilder size overflow");
+            return;
         }
-        sb->items = new_items;
-        sb->capacity = new_cap;
+        if (new_cap < min_capacity)
+            new_cap = min_capacity;
+        (void)sb_reserve_capacity(sb, new_cap);
     }
 
     char *sb_to_cstr(SB *sb)
     {
+        if (!sb || !sb_grow(sb, 0))
+            return NULL;
         sb->items[sb->count] = '\0';
         return sb->items;
     }
 
     void sb_append_null(SB *sb)
     {
-        sb_grow(sb, 0);
+        if (!sb || !sb_grow(sb, 0))
+            return;
         sb->items[sb->count] = '\0';
     }
 
     void sb_append_char(SB *sb, char c)
     {
-        sb_grow(sb, 1);
+        if (!sb || !sb_grow(sb, 1))
+            return;
         sb->items[sb->count++] = c;
         sb->items[sb->count] = '\0';
     }
 
+    void sb_append_json_string(SB *sb, SV value)
+    {
+        if (!sb || (value.count > 0 && !value.data))
+            return;
+
+        static const char hex[] = "0123456789abcdef";
+        usize source_offset = 0;
+        bool source_is_internal = sb_source_offset(sb, value.data, value.count,
+                                                   &source_offset);
+
+        /* Calculate the exact output size so the append needs at most one growth. */
+        usize output_size = 2; /* opening and closing quotes */
+        for (usize i = 0; i < value.count; ++i)
+        {
+            u8 c = (u8)value.data[i];
+            usize encoded_size = 1;
+            switch (c)
+            {
+            case '"': case '\\': case '\b': case '\f':
+            case '\n': case '\r': case '\t':
+                encoded_size = 2;
+                break;
+            default:
+                if (c < 0x20)
+                    encoded_size = 6;
+                break;
+            }
+            if (!safe_add(output_size, encoded_size, &output_size))
+            {
+                fds_log(FERROR, "JSON string output size overflow");
+                return;
+            }
+        }
+
+        if (!sb_grow(sb, output_size))
+            return;
+
+        const char *source = source_is_internal ? sb->items + source_offset : value.data;
+        char *dst = sb->items + sb->count;
+        *dst++ = '"';
+
+        for (usize i = 0; i < value.count; ++i)
+        {
+            u8 c = (u8)source[i];
+            switch (c)
+            {
+            case '"': *dst++ = '\\'; *dst++ = '"'; break;
+            case '\\': *dst++ = '\\'; *dst++ = '\\'; break;
+            case '\b': *dst++ = '\\'; *dst++ = 'b'; break;
+            case '\f': *dst++ = '\\'; *dst++ = 'f'; break;
+            case '\n': *dst++ = '\\'; *dst++ = 'n'; break;
+            case '\r': *dst++ = '\\'; *dst++ = 'r'; break;
+            case '\t': *dst++ = '\\'; *dst++ = 't'; break;
+            default:
+                if (c < 0x20)
+                {
+                    *dst++ = '\\';
+                    *dst++ = 'u';
+                    *dst++ = '0';
+                    *dst++ = '0';
+                    *dst++ = hex[c >> 4];
+                    *dst++ = hex[c & 0x0f];
+                }
+                else
+                {
+                    *dst++ = (char)c;
+                }
+                break;
+            }
+        }
+
+        *dst++ = '"';
+        sb->count = (usize)(dst - sb->items);
+        *dst = '\0';
+    }
+
     SB sb_clone(const SB *sb)
     {
+        if (!sb || sb->count > sb->capacity || (sb->count > 0 && !sb->items))
+            return (SB)zero;
+        usize capacity;
+        if (!safe_add(sb->count, 1, &capacity))
+            return (SB)zero;
+
         SB copy = zero;
-        copy.count = sb->count;
-        copy.capacity = sb->count + 1;
-        copy.items = (char *)FDS_MALLOC(copy.capacity);
-        if (copy.items == NULL)
+        copy.allocator = sb->allocator ? sb->allocator : fds_allocator_current();
+        if (!copy.allocator)
+            return (SB)zero;
+        copy.items = (char *)fds_alloc_a(copy.allocator, capacity);
+        if (!copy.items)
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Out of memory while cloning StringBuilder");
+            return (SB)zero;
         }
-        memcpy(copy.items, sb->items, sb->count + 1);
+        if (sb->count > 0)
+            memcpy(copy.items, sb->items, sb->count);
+        copy.count = sb->count;
+        copy.capacity = capacity;
+        copy.items[copy.count] = '\0';
         return copy;
     }
 
     void sb_appendf(SB *sb, const char *fmt, ...)
     {
+        if (!sb || !fmt)
+            return;
+
         va_list args;
         va_start(args, fmt);
         va_list copy;
         va_copy(copy, args);
-        s32 len = vsnprintf(NULL, 0, fmt, copy);
+        int len = vsnprintf(NULL, 0, fmt, copy);
         va_end(copy);
-        if (len <= 0)
+        if (len < 0)
         {
             va_end(args);
             return;
         }
-        sb_grow(sb, (usize)len);
-        vsnprintf(sb->items + sb->count, (usize)len + 1, fmt, args);
-        sb->count += (usize)len;
+        if (len == 0)
+        {
+            va_end(args);
+            return;
+        }
+
+        usize capacity;
+        if (!safe_add((usize)len, 1, &capacity))
+        {
+            va_end(args);
+            fds_log(FERROR, "StringBuilder format size overflow");
+            return;
+        }
+        fds_allocator *allocator = sb_get_allocator(sb);
+        if (!allocator)
+        {
+            va_end(args);
+            return;
+        }
+        char *formatted = (char *)fds_alloc_a(allocator, capacity);
+        if (!formatted)
+        {
+            va_end(args);
+            fds_log(FERROR, "Out of memory while formatting StringBuilder");
+            return;
+        }
+
+        int written = vsnprintf(formatted, capacity, fmt, args);
         va_end(args);
+        if (written == len)
+            sb_append_n(sb, formatted, (usize)len);
+        FDS_FREE(formatted);
     }
 
     // String builder functions End
@@ -4822,163 +6186,419 @@ typedef struct
     // Dynamic arrays macros Start
     // ================================================================================================================
 
-#define da_realloc(da, new_cap)                                                \
-    do                                                                         \
-    {                                                                          \
-        void *_p = FDS_REALLOC((da)->items, (new_cap) * sizeof(*(da)->items)); \
-        if (!_p)                                                               \
-        {                                                                      \
-            fds_log(FFATAL, "Out of memory");                                  \
-        }                                                                      \
-        (da)->items = (typeof((da)->items))_p;                                 \
-        (da)->capacity = (new_cap);                                            \
+#define da_realloc(da, new_cap)                                                   \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_realloc_target = (da);                                \
+        usize _new_cap = (usize)(new_cap);                                        \
+        if (!FDS_DA_VALID(_da_realloc_target))                                     \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_realloc");        \
+            break;                                                                \
+        }                                                                         \
+        if (_new_cap < _da_realloc_target->count)                                  \
+        {                                                                         \
+            fds_log(FFATAL, "Cannot shrink dynamic array below its count");      \
+            break;                                                                \
+        }                                                                         \
+        if (_new_cap == _da_realloc_target->capacity)                              \
+            break;                                                                \
+        if (_new_cap == 0)                                                        \
+        {                                                                         \
+            if (_da_realloc_target->count != 0)                                                  \
+            {                                                                     \
+                fds_log(FFATAL, "Cannot clear capacity of a nonempty array");    \
+                break;                                                            \
+            }                                                                     \
+            FDS_FREE(_da_realloc_target->items);                                                 \
+            _da_realloc_target->items = NULL;                                                    \
+            _da_realloc_target->capacity = 0;                                                   \
+        }                                                                         \
+        else if (_new_cap > SIZE_MAX / sizeof(*_da_realloc_target->items))                       \
+        {                                                                         \
+            fds_log(FFATAL, "Dynamic array size overflow");                      \
+            break;                                                                \
+        }                                                                         \
+        else                                                                      \
+        {                                                                         \
+            void *_p = FDS_REALLOC(_da_realloc_target->items, _new_cap * sizeof(*_da_realloc_target->items));    \
+            if (!_p)                                                              \
+            {                                                                     \
+                fds_log(FFATAL, "Out of memory");                                \
+                break;                                                            \
+            }                                                                     \
+            else                                                                  \
+            {                                                                     \
+                _da_realloc_target->items = (__typeof__(_da_realloc_target->items))_p;                          \
+                _da_realloc_target->capacity = _new_cap;                                        \
+            }                                                                     \
+        }                                                                         \
     } while (0)
 
 // ============================================================
 // Iterative macros
 // ============================================================
 
-// Direct pass: safe even for an empty array (the loop will not execute)
-#define da_foreach(Type, it, da) \
-    for (Type *it = (da)->items; it < (da)->items + (da)->count; ++it)
+// Direct pass: also safe when an empty array has items == NULL.
+#define da_foreach(Type, it, da)                                                  \
+    for (Type *it = (FDS_DA_VALID(da) && (da)->count > 0) ? (da)->items : NULL;   \
+         it != NULL && it < (da)->items + (da)->count; ++it)
 
-// Reverse pass: to avoid an invalid pointer when count == 0,
-// wrapped in if ((da)->count > 0). The initial iterator is then computed
-// only if there are elements.
-#define da_foreach_reverse(Type, it, da) \
-    if ((da)->count > 0)                 \
-        for (Type *it = (da)->items + (da)->count - 1; it >= (da)->items; --it)
+// Start at one-past-the-end and decrement before the body. This never forms
+// a pointer before the array (unlike the common `it >= items; --it` idiom).
+#define da_foreach_reverse(Type, it, da)                                          \
+    if (FDS_DA_VALID(da) && (da)->count > 0)                                     \
+        for (Type *it = (da)->items + (da)->count;                                \
+             it > (da)->items && ((it)--, 1); )
 
 // ============================================================
 // Basic array operations
 // ============================================================
 
-// Free all memory and reset fields
-#define da_free(da)            \
-    do                         \
-    {                          \
-        FDS_FREE((da)->items); \
-        (da)->items = NULL;    \
-        (da)->count = 0;       \
-        (da)->capacity = 0;    \
+/* The generic array layout is {items, count, capacity}. */
+#define FDS_DA_VALID(da)                                                         \
+    ((da) != NULL && (da)->count <= (da)->capacity &&                            \
+     (((da)->capacity == 0 && (da)->items == NULL) ||                             \
+      ((da)->capacity > 0 && (da)->items != NULL)))
+
+/* Returns a pointer to an existing element, or NULL for an invalid index/array.
+ * GNU/Clang statement expression keeps both arguments single-evaluation. */
+#define da_at(da, index)                                                        \
+    ({                                                                          \
+        __typeof__(da) _da_at_array = (da);                                     \
+        usize _da_at_index = (usize)(index);                                    \
+        (_da_at_array &&                                                       \
+         _da_at_array->count <= _da_at_array->capacity &&                      \
+         ((_da_at_array->capacity == 0 && _da_at_array->items == NULL) ||       \
+          (_da_at_array->capacity > 0 && _da_at_array->items != NULL)) &&      \
+         _da_at_index < _da_at_array->count)                                   \
+            ? &_da_at_array->items[_da_at_index]                                \
+            : NULL;                                                             \
+    })
+
+#define da_free(da)                                                               \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        FDS_FREE(_da->items);                                                     \
+        _da->items = NULL;                                                        \
+        _da->count = 0;                                                           \
+        _da->capacity = 0;                                                        \
     } while (0)
 
-// Clear the array without reducing capacity
-#define da_clear(da)     \
-    do                   \
-    {                    \
-        (da)->count = 0; \
+#define da_clear(da)                                                              \
+    do                                                                            \
+    {                                                                             \
+        (da)->count = 0;                                                          \
     } while (0)
 
 #define da_empty(da) ((da)->count == 0)
+#define da_back(da) (assert(FDS_DA_VALID(da) && (da)->count > 0),               \
+                     (da)->items[(da)->count - 1])
+#define da_front(da) (assert(FDS_DA_VALID(da) && (da)->count > 0),              \
+                      (da)->items[0])
 
-// Get the last item; there must be at least one element
-#define da_back(da) (assert((da)->count > 0), (da)->items[(da)->count - 1])
-
-// Get the first element; there must be at least one element
-#define da_front(da) (assert((da)->count > 0), (da)->items[0])
-
-// Reserve a capacity of at least cap; does not reduce capacity if cap <
-// capacity
-#define da_reserve(da, cap)          \
-    do                               \
-    {                                \
-        if ((cap) > (da)->capacity)  \
-        {                            \
-            da_realloc((da), (cap)); \
-        }                            \
+#define da_reserve(da, cap)                                                       \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_reserve_target = (da);                                \
+        usize _reserve_capacity = (usize)(cap);                                  \
+        if (!FDS_DA_VALID(_da_reserve_target))                                    \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_reserve");       \
+            break;                                                                \
+        }                                                                         \
+        if (_reserve_capacity > _da_reserve_target->capacity)                     \
+        {                                                                         \
+            da_realloc(_da_reserve_target, _reserve_capacity);                                                \
+            if (_da_reserve_target->capacity < _reserve_capacity)                                             \
+                break;                                                            \
+        }                                                                         \
     } while (0)
 
-// Delete the last element and return it; there must be at least one element
-#define da_pop(da) (assert((da)->count > 0), (da)->items[--(da)->count])
-
-// Insert value at index position (0 <= index <= count)
-#define da_insert(da, index, value)                                  \
-    do                                                               \
-    {                                                                \
-        assert((index) <= (da)->count);                              \
-        da_push((da), (value));                                      \
-        memmove(&(da)->items[(index) + 1], &(da)->items[(index)],    \
-                ((da)->count - (index) - 1) * sizeof(*(da)->items)); \
-        (da)->items[(index)] = (value);                              \
+/* Reserve storage from an explicit allocator. Existing elements are copied
+ * when this call changes the array's allocator; subsequent da_* operations
+ * keep using the allocator recorded in the allocation header. */
+#define da_reserve_a(da, cap, allocator)                                          \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_reserve_a_target = (da);                                \
+        usize _da_reserve_a_capacity = (usize)(cap);                               \
+        fds_allocator *_da_reserve_a_allocator = (allocator);                     \
+        if (!FDS_DA_VALID(_da_reserve_a_target))                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_reserve_a");      \
+            break;                                                                \
+        }                                                                         \
+        if (_da_reserve_a_capacity > _da_reserve_a_target->capacity)               \
+        {                                                                         \
+            if (_da_reserve_a_capacity > SIZE_MAX / sizeof(*_da_reserve_a_target->items)) \
+            {                                                                     \
+                fds_log(FERROR, "Dynamic array reserve size overflow");           \
+                break;                                                            \
+            }                                                                     \
+            usize _da_reserve_a_bytes =                                            \
+                _da_reserve_a_capacity * sizeof(*_da_reserve_a_target->items);     \
+            void *_da_reserve_a_ptr = fds_alloc_a(                                 \
+                _da_reserve_a_allocator, _da_reserve_a_bytes);                     \
+            if (!_da_reserve_a_ptr)                                                \
+            {                                                                     \
+                fds_log(FERROR, "Out of memory reserving dynamic array");         \
+                break;                                                            \
+            }                                                                     \
+            if (_da_reserve_a_target->count > 0)                                   \
+                memcpy(_da_reserve_a_ptr, _da_reserve_a_target->items,             \
+                       _da_reserve_a_target->count * sizeof(*_da_reserve_a_target->items)); \
+            FDS_FREE(_da_reserve_a_target->items);                                 \
+            _da_reserve_a_target->items =                                          \
+                (__typeof__(_da_reserve_a_target->items))_da_reserve_a_ptr;        \
+            _da_reserve_a_target->capacity = _da_reserve_a_capacity;               \
+        }                                                                         \
     } while (0)
 
-// Delete element at position index (0 <= index < count)
-#define da_remove(da, index)                                         \
-    do                                                               \
-    {                                                                \
-        assert((index) < (da)->count);                               \
-        memmove(&(da)->items[(index)], &(da)->items[(index) + 1],    \
-                ((da)->count - (index) - 1) * sizeof(*(da)->items)); \
-        --(da)->count;                                               \
+#define da_pop(da) (assert(FDS_DA_VALID(da) && (da)->count > 0),                \
+                    (da)->items[--(da)->count])
+
+#define da_insert(da, index, value)                                               \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _index = (usize)(index);                                            \
+        __typeof__(*_da->items) _value = (value);                                 \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_insert");         \
+            break;                                                                \
+        }                                                                         \
+        if (_index > _da->count || _da->count == SIZE_MAX)                       \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array insert");                      \
+            break;                                                                \
+        }                                                                         \
+        if (_da->count == _da->capacity)                                           \
+        {                                                                         \
+            usize _cap = _da->capacity ? _da->capacity : 4;                       \
+            if (_cap < _da->count + 1)                                            \
+                _cap = _da->count + 1;                                            \
+            else if (_cap <= SIZE_MAX / 2)                                        \
+                _cap *= 2;                                                        \
+            else                                                                  \
+                _cap = _da->count + 1;                                            \
+            da_realloc(_da, _cap);                                                \
+            if (_da->capacity < _da->count + 1)                                   \
+                break;                                                            \
+        }                                                                         \
+        memmove(&_da->items[_index + 1], &_da->items[_index],                     \
+                (_da->count - _index) * sizeof(*_da->items));                     \
+        _da->items[_index] = _value;                                              \
+        ++_da->count;                                                             \
     } while (0)
 
-// Quick delete: replace the index element with the last one and decrement count
-#define da_swap_remove(da, index)                          \
-    do                                                     \
-    {                                                      \
-        assert((index) < (da)->count);                     \
-        (da)->items[index] = (da)->items[(da)->count - 1]; \
-        --(da)->count;                                     \
+#define da_remove(da, index)                                                      \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _index = (usize)(index);                                            \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_remove");         \
+            break;                                                                \
+        }                                                                         \
+        if (_index >= _da->count)                                                 \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array remove");                     \
+            break;                                                                \
+        }                                                                         \
+        memmove(&_da->items[_index], &_da->items[_index + 1],                     \
+                (_da->count - _index - 1) * sizeof(*_da->items));                 \
+        --_da->count;                                                             \
     } while (0)
 
-// Deep copy: dst gets a copy of src's data
+#define da_swap_remove(da, index)                                                 \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _index = (usize)(index);                                            \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_swap_remove");    \
+            break;                                                                \
+        }                                                                         \
+        if (_index >= _da->count)                                                 \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array swap-remove");                \
+            break;                                                                \
+        }                                                                         \
+        _da->items[_index] = _da->items[_da->count - 1];                          \
+        --_da->count;                                                             \
+    } while (0)
+
 #define da_clone(dst, src)                                                        \
     do                                                                            \
     {                                                                             \
-        da_reserve((dst), (src)->count);                                          \
-        memcpy((dst)->items, (src)->items, (src)->count * sizeof(*(src)->items)); \
-        (dst)->count = (src)->count;                                              \
+        __typeof__(dst) _dst = (dst);                                             \
+        __typeof__(src) _src = (src);                                             \
+        if (!FDS_DA_VALID(_dst) || !FDS_DA_VALID(_src))                            \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_clone");          \
+            break;                                                                \
+        }                                                                         \
+        if (_dst != _src)                                                         \
+        {                                                                         \
+            usize _count = _src->count;                                           \
+            da_reserve(_dst, _count);                                             \
+            if (_dst->capacity < _count)                                          \
+                break;                                                            \
+            if (_count > 0)                                                       \
+                memmove(_dst->items, _src->items,                                \
+                        _count * sizeof(*_src->items));                          \
+            _dst->count = _count;                                                 \
+        }                                                                         \
     } while (0)
 
-// Add cnt elements from the ptr array
-#define da_append(da, ptr, cnt)                                                 \
-    do                                                                          \
-    {                                                                           \
-        da_reserve((da), (da)->count + (cnt));                                  \
-        memcpy((da)->items + (da)->count, (ptr), (cnt) * sizeof(*(da)->items)); \
-        (da)->count += (cnt);                                                   \
+#define da_append(da, ptr, cnt)                                                   \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        const __typeof__(*_da->items) *_src = (ptr);                              \
+        usize _cnt = (usize)(cnt);                                                \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_append");         \
+            break;                                                                \
+        }                                                                         \
+        if (_cnt > 0)                                                             \
+        {                                                                         \
+            usize _new_count;                                                     \
+            if (!_src || _cnt > SIZE_MAX / sizeof(*_da->items) ||                \
+                _da->count > SIZE_MAX / sizeof(*_da->items) ||                    \
+                !safe_add(_da->count, _cnt, &_new_count))                         \
+            {                                                                     \
+                fds_log(FFATAL, "Invalid or oversized dynamic array append");    \
+                break;                                                            \
+            }                                                                     \
+            bool _self = false;                                                   \
+            usize _offset = 0;                                                    \
+            if (_da->items)                                                       \
+            {                                                                     \
+                uintptr_t _base = (uintptr_t)_da->items;                          \
+                uintptr_t _address = (uintptr_t)_src;                            \
+                if (_address >= _base &&                                          \
+                    _address - _base <= _da->count * sizeof(*_da->items))        \
+                {                                                                 \
+                    uintptr_t _diff = _address - _base;                          \
+                    if (_diff % sizeof(*_da->items) != 0)                        \
+                    {                                                             \
+                        fds_log(FFATAL, "Misaligned dynamic array append source"); \
+                        break;                                                    \
+                    }                                                             \
+                    _offset = (usize)(_diff / sizeof(*_da->items));               \
+                    if (_offset > _da->count || _cnt > _da->count - _offset)      \
+                    {                                                             \
+                        fds_log(FFATAL, "Invalid dynamic array append range");   \
+                        break;                                                    \
+                    }                                                             \
+                    _self = true;                                                 \
+                }                                                                 \
+            }                                                                     \
+            da_reserve(_da, _new_count);                                          \
+            if (_da->capacity < _new_count)                                       \
+                break;                                                            \
+            if (_self)                                                            \
+                _src = _da->items + _offset;                                      \
+            memmove(_da->items + _da->count, _src,                                \
+                    _cnt * sizeof(*_da->items));                                  \
+            _da->count = _new_count;                                              \
+        }                                                                         \
     } while (0)
 
-// Add one element to the end (with auto-expansion)
-#define da_push(da, value)                                           \
-    do                                                               \
-    {                                                                \
-        if ((da)->count >= (da)->capacity)                           \
-        {                                                            \
-            usize new_cap = (da)->capacity ? (da)->capacity * 2 : 4; \
-            da_realloc((da), new_cap);                               \
-        }                                                            \
-        (da)->items[(da)->count++] = (value);                        \
+#define da_push(da, value)                                                        \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        __typeof__(*_da->items) _value = (value);                                 \
+        usize _need;                                                              \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_push");           \
+            break;                                                                \
+        }                                                                         \
+        if (!safe_add(_da->count, 1, &_need))                                    \
+        {                                                                         \
+            fds_log(FFATAL, "Dynamic array count overflow");                     \
+            break;                                                                \
+        }                                                                         \
+        if (_need > _da->capacity)                                                \
+        {                                                                         \
+            usize _cap = _da->capacity ? _da->capacity : 4;                       \
+            while (_cap < _need)                                                  \
+            {                                                                     \
+                if (_cap > SIZE_MAX / 2)                                          \
+                {                                                                 \
+                    _cap = _need;                                                 \
+                    break;                                                        \
+                }                                                                 \
+                _cap *= 2;                                                        \
+            }                                                                     \
+            da_realloc(_da, _cap);                                                \
+            if (_da->capacity < _need)                                            \
+                break;                                                            \
+        }                                                                         \
+        _da->items[_da->count++] = _value;                                        \
     } while (0)
 
-// Guarantee that you can add extra elements without redistribution
-#define da_grow(da, extra)                                       \
-    do                                                           \
-    {                                                            \
-        usize need = (da)->count + (extra);                      \
-        if (need > (da)->capacity)                               \
-        {                                                        \
-            usize cap = (da)->capacity ? (da)->capacity * 2 : 4; \
-            while (cap < need)                                   \
-                cap *= 2;                                        \
-            da_realloc((da), cap);                               \
-        }                                                        \
+#define da_grow(da, extra)                                                        \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _extra = (usize)(extra);                                            \
+        usize _need;                                                              \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_grow");           \
+            break;                                                                \
+        }                                                                         \
+        if (!safe_add(_da->count, _extra, &_need))                               \
+        {                                                                         \
+            fds_log(FFATAL, "Dynamic array count overflow");                     \
+            break;                                                                \
+        }                                                                         \
+        if (_need > _da->capacity)                                                \
+        {                                                                         \
+            usize _cap = _da->capacity ? _da->capacity : 4;                       \
+            while (_cap < _need)                                                  \
+            {                                                                     \
+                if (_cap > SIZE_MAX / 2)                                          \
+                {                                                                 \
+                    _cap = _need;                                                 \
+                    break;                                                        \
+                }                                                                 \
+                _cap *= 2;                                                        \
+            }                                                                     \
+            da_realloc(_da, _cap);                                                \
+            if (_da->capacity < _need)                                            \
+                break;                                                            \
+        }                                                                         \
     } while (0)
 
-// Change the size of the array. New elements (if the size is increased) are
-// filled with zeros. This fixes a previous bug with uninitialized data.
-#define da_resize(da, size)                                     \
-    do                                                          \
-    {                                                           \
-        usize _old_cnt = (da)->count;                           \
-        da_reserve((da), (size));                               \
-        (da)->count = (size);                                   \
-        if ((size) > _old_cnt)                                  \
-        {                                                       \
-            memset((da)->items + _old_cnt, 0,                   \
-                   ((size) - _old_cnt) * sizeof(*(da)->items)); \
-        }                                                       \
+#define da_resize(da, size)                                                      \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _new_size = (usize)(size);                                          \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_resize");         \
+            break;                                                                \
+        }                                                                         \
+        usize _old_count = _da->count;                                            \
+        da_reserve(_da, _new_size);                                               \
+        if (_da->capacity < _new_size)                                            \
+            break;                                                                \
+        _da->count = _new_size;                                                   \
+        if (_new_size > _old_count)                                               \
+            memset(_da->items + _old_count, 0,                                    \
+                   (_new_size - _old_count) * sizeof(*_da->items));               \
     } while (0)
 
     // Dynamic arrays macros End
@@ -5227,13 +6847,33 @@ typedef struct
 
     void flagset_parse(FlagSet *fs, s32 argc, char **argv)
     {
-        fs->name = argv[0];
-
-        usize args_max = argc;
-        fs->args = (SV *)FDS_MALLOC(args_max * sizeof(SV));
-        if (!fs->args)
+        if (!fs || argc < 0 || (argc > 0 && !argv))
         {
-            fds_log(FFATAL, "Out of memory");
+            fds_log(FERROR, "Invalid arguments passed to flagset_parse");
+            return;
+        }
+        fs->name = argc > 0 ? argv[0] : NULL;
+
+        /* Re-parsing replaces the previous positional-argument buffer. */
+        FDS_FREE(fs->args);
+        fs->args = NULL;
+        fs->args_count = 0;
+        fs->args_cap = 0;
+
+        usize args_max = (usize)argc;
+        if (args_max > SIZE_MAX / sizeof(SV))
+        {
+            fds_log(FFATAL, "FlagSet argument array size overflow");
+            return;
+        }
+        if (args_max > 0)
+        {
+            fs->args = (SV *)FDS_MALLOC(args_max * sizeof(SV));
+            if (!fs->args)
+            {
+                fds_log(FFATAL, "Out of memory while allocating FlagSet arguments");
+                return;
+            }
         }
         fs->args_cap = args_max;
         fs->args_count = 0;
@@ -5313,11 +6953,25 @@ typedef struct
             {
                 if (fs->args_count >= fs->args_cap)
                 {
-                    usize new_cap = fs->args_cap * 2;
-                    SV *new_args = (SV *)FDS_REALLOC(fs->args, new_cap * sizeof(SV));
+                    usize new_cap = fs->args_cap ? fs->args_cap : 4;
+                    if (fs->args_cap && fs->args_cap > SIZE_MAX / 2)
+                    {
+                        fds_log(FFATAL, "FlagSet argument capacity overflow");
+                        return;
+                    }
+                    if (fs->args_cap)
+                        new_cap *= 2;
+                    if (new_cap > SIZE_MAX / sizeof(SV))
+                    {
+                        fds_log(FFATAL, "FlagSet argument allocation size overflow");
+                        return;
+                    }
+                    SV *new_args =
+                        (SV *)FDS_REALLOC(fs->args, new_cap * sizeof(SV));
                     if (!new_args)
                     {
-                        fds_log(FFATAL, "Out of memory");
+                        fds_log(FFATAL, "Out of memory while growing FlagSet arguments");
+                        return;
                     }
                     fs->args = new_args;
                     fs->args_cap = new_cap;
@@ -5384,10 +7038,15 @@ typedef struct
     FixedArena fixed_arena_create(usize capacity)
     {
         FixedArena arena = zero;
+        if (capacity == 0)
+            return arena;
+
         arena.data = (unsigned char *)FDS_MALLOC(capacity);
-        FDS_ASSERT(
-            arena.data,
-            "arena.data"); // malloc returned NULL – programmer error (out of memory)
+        if (!arena.data)
+        {
+            fds_log(FERROR, "Failed to create FixedArena (%zu bytes)", capacity);
+            return (FixedArena)zero;
+        }
         arena.capacity = capacity;
         return arena;
     }
@@ -5395,17 +7054,23 @@ typedef struct
     FixedArena fixed_arena_create_zero(usize capacity)
     {
         FixedArena arena = zero;
+        if (capacity == 0)
+            return arena;
+
         arena.data = (unsigned char *)FDS_CALLOC(1, capacity);
-        FDS_ASSERT(
-            arena.data,
-            "arena.data"); // malloc returned NULL – programmer error (out of memory)
+        if (!arena.data)
+        {
+            fds_log(FERROR, "Failed to create zeroed FixedArena (%zu bytes)", capacity);
+            return (FixedArena)zero;
+        }
         arena.capacity = capacity;
         return arena;
     }
 
     void fixed_arena_free(FixedArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
+        if (!arena)
+            return;
         FDS_FREE(arena->data);
         arena->data = NULL;
         arena->offset = 0;
@@ -5414,68 +7079,86 @@ typedef struct
 
     void fixed_arena_reset(FixedArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-        arena->offset = 0;
+        if (arena)
+            arena->offset = 0;
     }
 
-    // status information
+    // Status information. Empty/uninitialized arenas report zero values.
     usize fixed_arena_used(const FixedArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-        return arena->offset;
+        return arena ? arena->offset : 0;
     }
 
     usize fixed_arena_available(const FixedArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
+        if (!arena || arena->offset > arena->capacity)
+            return 0;
         return arena->capacity - arena->offset;
     }
 
     s32 fixed_arena_is_empty(const FixedArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-        return arena->offset == 0;
+        return !arena || arena->offset == 0;
     }
 
     s32 fixed_arena_contains(const FixedArena *arena, const void *ptr)
     {
-        FDS_ASSERT(arena, "arena");
-        const unsigned char *p = (const unsigned char *)ptr;
-        return (p >= arena->data) && (p < arena->data + arena->offset);
+        if (!arena || !arena->data || !ptr || arena->offset > arena->capacity)
+            return 0;
+
+        uintptr_t begin = (uintptr_t)arena->data;
+        uintptr_t address = (uintptr_t)ptr;
+        if (arena->offset > UINTPTR_MAX - begin)
+            return 0;
+        return address >= begin && address < begin + arena->offset;
     }
 
     FixedArenaMark fixed_arena_mark(const FixedArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-        return arena->offset;
+        return arena ? arena->offset : 0;
     }
 
     void fixed_arena_restore(FixedArena *arena, FixedArenaMark mark)
     {
-        FDS_ASSERT(arena, "arena");
-        FDS_ASSERT(mark <= arena->offset, "mark <= arena->offset");
+        if (!arena || mark > arena->offset || mark > arena->capacity)
+        {
+            fds_log(FERROR, "Invalid FixedArena restore mark");
+            return;
+        }
         arena->offset = mark;
     }
 
-    // Main allocators
+    // Main allocator. Alignment must be a non-zero power of two.
     void *fixed_arena_alloc_align(FixedArena *arena, usize size, usize alignment)
     {
-        FDS_ASSERT(arena, "arena");
-        FDS_ASSERT(size > 0, "size > 0");
-        FDS_ASSERT(alignment > 0, "alignment > 0");
-        FDS_ASSERT((alignment & (alignment - 1)) == 0,
-                   "(alignment & (alignment - 1)) == 0"); // power of two
-
-        uptr ptr = (uptr)(arena->data + arena->offset);
-        uptr aligned = (ptr + alignment - 1) & ~(uptr)(alignment - 1);
-        usize padding = aligned - ptr;
-
-        // Protection against overflow
-        if (padding > arena->capacity - arena->offset ||
-            size > arena->capacity - arena->offset - padding)
+        if (!arena || !arena->data || arena->offset > arena->capacity ||
+            size == 0 || alignment == 0 ||
+            (alignment & (alignment - 1)) != 0)
         {
-            fds_log(FFATAL, "FixedArena out of memory (capacity %zu, needed %zu)",
-                    arena->capacity, arena->offset + padding + size);
+            fds_log(FERROR, "Invalid FixedArena allocation request");
+            return NULL;
+        }
+
+        uintptr_t base = (uintptr_t)arena->data;
+        if (arena->offset > UINTPTR_MAX - base)
+        {
+            fds_log(FERROR, "FixedArena address overflow");
+            return NULL;
+        }
+        uintptr_t ptr = base + arena->offset;
+        if (ptr > UINTPTR_MAX - (alignment - 1))
+        {
+            fds_log(FERROR, "FixedArena alignment overflow");
+            return NULL;
+        }
+        uintptr_t aligned = (ptr + alignment - 1) & ~(uintptr_t)(alignment - 1);
+        usize padding = (usize)(aligned - ptr);
+        usize available = arena->capacity - arena->offset;
+        if (padding > available || size > available - padding)
+        {
+            fds_log(FERROR, "FixedArena out of memory (capacity %zu, needed %zu)",
+                    arena->capacity, size);
+            return NULL;
         }
 
         arena->offset += padding;
@@ -5492,6 +7175,8 @@ typedef struct
     void *fixed_arena_alloc_zero(FixedArena *arena, usize size)
     {
         void *ptr = fixed_arena_alloc(arena, size);
+        if (!ptr)
+            return NULL;
         memset(ptr, 0, size);
         return ptr;
     }
@@ -5499,34 +7184,54 @@ typedef struct
     void *fixed_arena_alloc_array(FixedArena *arena, usize count,
                                   usize element_size)
     {
-        // Multiplication overflow check
-        usize total;
-        if (count > 0 && element_size > SIZE_MAX / count)
+        if (count == 0 || element_size == 0)
+            return NULL;
+        if (element_size > SIZE_MAX / count)
         {
-            fds_log(FFATAL, "Array size overflow");
+            fds_log(FERROR, "FixedArena array size overflow");
+            return NULL;
         }
-        total = count * element_size;
-        return fixed_arena_alloc(arena, total);
+        return fixed_arena_alloc(arena, count * element_size);
     }
 
-    // data copying
     void *fixed_arena_memdup(FixedArena *arena, const void *src, usize size)
     {
+        if (size == 0)
+            return NULL;
+        if (!src)
+        {
+            fds_log(FERROR, "NULL source passed to fixed_arena_memdup");
+            return NULL;
+        }
         void *dst = fixed_arena_alloc(arena, size);
+        if (!dst)
+            return NULL;
         memcpy(dst, src, size);
         return dst;
     }
 
     char *fixed_arena_strndup(FixedArena *arena, const char *str, usize len)
     {
-        char *dst = (char *)fixed_arena_alloc(arena, len + 1);
-        memcpy(dst, str, len);
+        usize size;
+        if (!safe_add(len, 1, &size) || (len > 0 && !str))
+        {
+            fds_log(FERROR, "Invalid or oversized FixedArena string");
+            return NULL;
+        }
+
+        char *dst = (char *)fixed_arena_alloc(arena, size);
+        if (!dst)
+            return NULL;
+        if (len > 0)
+            memcpy(dst, str, len);
         dst[len] = '\0';
         return dst;
     }
 
     char *fixed_arena_strdup(FixedArena *arena, const char *str)
     {
+        if (!str)
+            return NULL;
         return fixed_arena_strndup(arena, str, strlen(str));
     }
 
@@ -5538,14 +7243,17 @@ typedef struct
 
     static GrowingArenaBlock *growing_arena_block_create(size_t capacity)
     {
+        if (capacity == 0)
+            capacity = 1;
         GrowingArenaBlock *block = (GrowingArenaBlock *)FDS_MALLOC(sizeof(*block));
-        FDS_ASSERT(block, "block");
+        if (!block)
+            return NULL;
 
         block->data = (unsigned char *)FDS_MALLOC(capacity);
         if (!block->data)
         {
             FDS_FREE(block);
-            fds_log(FFATAL, "GrowingArena: failed to allocate block data (%zu bytes)",
+            fds_log(FERROR, "GrowingArena: failed to allocate block data (%zu bytes)",
                     capacity);
             return NULL;
         }
@@ -5566,6 +7274,8 @@ typedef struct
         for (GrowingArenaBlock *block = arena->first; block; block = block->next)
         {
             uintptr_t begin = (uintptr_t)block->data;
+            if (block->offset > UINTPTR_MAX - begin)
+                continue;
             uintptr_t end = begin + block->offset;
             if (address >= begin && address < end)
                 return block;
@@ -5576,10 +7286,15 @@ typedef struct
 
     GrowingArena growing_arena_create(size_t initial_capacity)
     {
-        FDS_ASSERT(initial_capacity > 0, "initial_capacity > 0");
-
         GrowingArena arena = zero;
+        if (initial_capacity == 0)
+            initial_capacity = 1;
         GrowingArenaBlock *block = growing_arena_block_create(initial_capacity);
+        if (!block)
+        {
+            fds_log(FERROR, "Failed to create GrowingArena");
+            return arena;
+        }
         arena.first = block;
         arena.current = block;
         arena.initial_capacity = initial_capacity;
@@ -5588,7 +7303,8 @@ typedef struct
 
     void growing_arena_free(GrowingArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
+        if (!arena)
+            return;
 
         GrowingArenaBlock *block = arena->first;
         while (block)
@@ -5606,8 +7322,11 @@ typedef struct
 
     void growing_arena_reset(GrowingArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
+        if (!arena)
+            return;
 
+        /* Keep all blocks for reuse. alloc_align() must walk this chain after
+         * reset; replacing first->next would orphan the old blocks. */
         for (GrowingArenaBlock *block = arena->first; block; block = block->next)
             block->offset = 0;
 
@@ -5616,13 +7335,16 @@ typedef struct
 
     size_t growing_arena_used(const GrowingArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-
+        if (!arena)
+            return 0;
         size_t total = 0;
         for (GrowingArenaBlock *block = arena->first; block; block = block->next)
         {
             if (total > SIZE_MAX - block->offset)
-                fds_log(FFATAL, "GrowingArena used size overflow");
+            {
+                fds_log(FERROR, "GrowingArena used size overflow");
+                return SIZE_MAX;
+            }
             total += block->offset;
         }
         return total;
@@ -5630,13 +7352,16 @@ typedef struct
 
     size_t growing_arena_capacity(const GrowingArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-
+        if (!arena)
+            return 0;
         size_t total = 0;
         for (GrowingArenaBlock *block = arena->first; block; block = block->next)
         {
             if (total > SIZE_MAX - block->capacity)
-                fds_log(FFATAL, "GrowingArena capacity overflow");
+            {
+                fds_log(FERROR, "GrowingArena capacity overflow");
+                return SIZE_MAX;
+            }
             total += block->capacity;
         }
         return total;
@@ -5646,13 +7371,20 @@ typedef struct
     {
         size_t capacity = growing_arena_capacity(arena);
         size_t used = growing_arena_used(arena);
-        return capacity - used;
+        return used > capacity ? 0 : capacity - used;
     }
 
     int growing_arena_is_empty(const GrowingArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-        return !arena->first || arena->first->offset == 0;
+        if (!arena)
+            return 1;
+        for (const GrowingArenaBlock *block = arena->first; block;
+             block = block->next)
+        {
+            if (block->offset != 0)
+                return 0;
+        }
+        return 1;
     }
 
     int growing_arena_contains(const GrowingArena *arena, const void *ptr)
@@ -5662,10 +7394,9 @@ typedef struct
 
     GrowingArenaMark growing_arena_mark(const GrowingArena *arena)
     {
-        FDS_ASSERT(arena, "arena");
-        FDS_ASSERT(arena->current, "arena->current");
-
         GrowingArenaMark mark = zero;
+        if (!arena || !arena->current)
+            return mark;
         mark.block = arena->current;
         mark.offset = arena->current->offset;
         return mark;
@@ -5673,8 +7404,11 @@ typedef struct
 
     void growing_arena_restore(GrowingArena *arena, GrowingArenaMark mark)
     {
-        FDS_ASSERT(arena, "arena");
-        FDS_ASSERT(mark.block, "mark.block");
+        if (!arena || !mark.block)
+        {
+            fds_log(FERROR, "Invalid GrowingArena restore mark");
+            return;
+        }
 
         GrowingArenaBlock *block = arena->first;
         int found = 0;
@@ -5688,9 +7422,12 @@ typedef struct
             block = block->next;
         }
 
-        FDS_ASSERT(found, "mark belongs to this arena");
-        FDS_ASSERT(mark.offset <= mark.block->offset,
-                   "mark.offset <= mark.block->offset");
+        if (!found || mark.offset > mark.block->offset ||
+            mark.offset > mark.block->capacity)
+        {
+            fds_log(FERROR, "GrowingArena restore mark does not belong to this arena");
+            return;
+        }
 
         mark.block->offset = mark.offset;
         for (block = mark.block->next; block; block = block->next)
@@ -5702,62 +7439,84 @@ typedef struct
     void *growing_arena_alloc_align(GrowingArena *arena, size_t size,
                                     size_t alignment)
     {
-        FDS_ASSERT(arena, "arena");
-        FDS_ASSERT(arena->current, "arena->current");
-        FDS_ASSERT(size > 0, "size > 0");
-        FDS_ASSERT(alignment > 0, "alignment > 0");
-        FDS_ASSERT((alignment & (alignment - 1)) == 0,
-                   "alignment must be a power of two");
-
-        GrowingArenaBlock *block = arena->current;
-
-        uintptr_t ptr = (uintptr_t)(block->data + block->offset);
-        uintptr_t aligned = (ptr + alignment - 1) & ~(uintptr_t)(alignment - 1);
-        size_t padding = (size_t)(aligned - ptr);
-
-        if (padding <= block->capacity - block->offset &&
-            size <= block->capacity - block->offset - padding)
+        if (!arena || !arena->first || !arena->current || size == 0 ||
+            alignment == 0 || (alignment & (alignment - 1)) != 0)
         {
-            block->offset += padding;
-            void *result = block->data + block->offset;
-            block->offset += size;
-            return result;
+            fds_log(FERROR, "Invalid GrowingArena allocation request");
+            return NULL;
         }
 
+        /* Reuse blocks already owned by the arena after reset() / restore(). */
+        GrowingArenaBlock *block = arena->current;
+        while (block)
+        {
+            if (!block->data || block->offset > block->capacity)
+            {
+                fds_log(FERROR, "Invalid GrowingArena block state");
+                return NULL;
+            }
+            uintptr_t ptr = (uintptr_t)(block->data + block->offset);
+            if (ptr > UINTPTR_MAX - (alignment - 1))
+            {
+                fds_log(FERROR, "GrowingArena alignment overflow");
+                return NULL;
+            }
+
+            uintptr_t aligned =
+                (ptr + alignment - 1) & ~(uintptr_t)(alignment - 1);
+            size_t padding = (size_t)(aligned - ptr);
+            size_t available = block->capacity - block->offset;
+
+            if (padding <= available && size <= available - padding)
+            {
+                block->offset += padding;
+                void *result = block->data + block->offset;
+                block->offset += size;
+                arena->current = block;
+                return result;
+            }
+            if (!block->next)
+                break;
+            block = block->next;
+        }
+
+        /* Append at the actual tail; never discard an existing next-chain. */
         if (size > SIZE_MAX - (alignment - 1))
-            fds_log(FFATAL, "GrowingArena allocation size overflow");
-
+        {
+            fds_log(FERROR, "GrowingArena allocation size overflow");
+            return NULL;
+        }
         size_t required = size + alignment - 1;
-        size_t new_capacity;
-
-        if (block->capacity > SIZE_MAX / 2)
-            new_capacity = required;
-        else
-            new_capacity = block->capacity * 2;
-
+        size_t new_capacity = block->capacity > SIZE_MAX / 2
+            ? required : block->capacity * 2;
         if (new_capacity < arena->initial_capacity)
             new_capacity = arena->initial_capacity;
         if (new_capacity < required)
             new_capacity = required;
 
         GrowingArenaBlock *new_block = growing_arena_block_create(new_capacity);
+        if (!new_block)
+            return NULL;
         block->next = new_block;
         arena->current = new_block;
 
         uintptr_t new_ptr = (uintptr_t)new_block->data;
+        if (new_ptr > UINTPTR_MAX - (alignment - 1))
+        {
+            fds_log(FERROR, "GrowingArena alignment overflow");
+            return NULL;
+        }
         uintptr_t new_aligned =
             (new_ptr + alignment - 1) & ~(uintptr_t)(alignment - 1);
         size_t new_padding = (size_t)(new_aligned - new_ptr);
-
-        FDS_ASSERT(new_padding <= new_block->capacity,
-                   "new block alignment padding fits");
-        FDS_ASSERT(size <= new_block->capacity - new_padding,
-                   "new block allocation fits");
-
-        new_block->offset = new_padding;
-        void *result = new_block->data + new_block->offset;
-        new_block->offset += size;
-        return result;
+        if (new_padding > new_block->capacity ||
+            size > new_block->capacity - new_padding)
+        {
+            fds_log(FERROR, "GrowingArena internal allocation size error");
+            return NULL;
+        }
+        new_block->offset = new_padding + size;
+        return new_block->data + new_padding;
     }
 
     void *growing_arena_alloc(GrowingArena *arena, size_t size)
@@ -5767,7 +7526,11 @@ typedef struct
 
     void *growing_arena_alloc_zero(GrowingArena *arena, size_t size)
     {
+        if (size == 0)
+            return NULL;
         void *ptr = growing_arena_alloc(arena, size);
+        if (!ptr)
+            return NULL;
         memset(ptr, 0, size);
         return ptr;
     }
@@ -5775,32 +7538,53 @@ typedef struct
     void *growing_arena_alloc_array(GrowingArena *arena, size_t count,
                                     size_t element_size)
     {
-        if (count > 0 && element_size > SIZE_MAX / count)
-            fds_log(FFATAL, "Array size overflow");
+        if (count == 0)
+            return NULL;
+        if (element_size == 0)
+            return NULL;
+        if (element_size > SIZE_MAX / count)
+        {
+            fds_log(FERROR, "GrowingArena array size overflow");
+            return NULL;
+        }
 
         return growing_arena_alloc(arena, count * element_size);
     }
 
     void *growing_arena_memdup(GrowingArena *arena, const void *src, size_t size)
     {
+        if (size == 0)
+            return NULL;
+        FDS_ASSERT(src != NULL, "src != NULL when size > 0");
         void *dst = growing_arena_alloc(arena, size);
+        if (!dst)
+            return NULL;
         memcpy(dst, src, size);
         return dst;
     }
 
     char *growing_arena_strndup(GrowingArena *arena, const char *str, size_t len)
     {
-        if (len == SIZE_MAX)
-            fds_log(FFATAL, "String size overflow");
+        size_t size;
+        if (!safe_add(len, 1, &size) || (len > 0 && !str))
+        {
+            fds_log(FERROR, "Invalid or oversized GrowingArena string");
+            return NULL;
+        }
 
-        char *dst = (char *)growing_arena_alloc(arena, len + 1);
-        memcpy(dst, str, len);
+        char *dst = (char *)growing_arena_alloc(arena, size);
+        if (!dst)
+            return NULL;
+        if (len > 0)
+            memcpy(dst, str, len);
         dst[len] = '\0';
         return dst;
     }
 
     char *growing_arena_strdup(GrowingArena *arena, const char *str)
     {
+        if (!str)
+            return NULL;
         return growing_arena_strndup(arena, str, strlen(str));
     }
 
@@ -5814,16 +7598,20 @@ typedef struct
     {
         if (!temp_arena_initialized)
         {
-            temp_arena_instance = fixed_arena_create(
+            FixedArena arena = fixed_arena_create(
                 temp_arena_capacity ? temp_arena_capacity : TEMP_ARENA_SIZE);
+            if (!arena.data)
+                return &temp_arena_instance;
+
+            temp_arena_instance = arena;
             temp_arena_initialized = 1;
         }
         return &temp_arena_instance;
     }
     void _temp_arena_thread_cleanup(s32 *dummy)
     {
-        (void)dummy; // Avoid the unused variable warning
-        temp_arena_destroy();
+        (void)dummy;
+        fds_thread_cleanup();
     }
 
     void temp_arena_reset(void)
@@ -5843,25 +7631,53 @@ typedef struct
         }
     }
 
+    /* Release thread-local scratch arenas. Safe to call more than once. */
+    void fds_thread_cleanup(void)
+    {
+        fds_internal_arena_destroy();
+        temp_arena_destroy();
+    }
+
     char *temp_arena_sprintf(FixedArena *arena, const char *fmt, ...)
     {
-        va_list args;
-        va_start(args, fmt);
-        // We find out the length
-        va_list args_copy;
-        va_copy(args_copy, args);
-        s32 needed = vsnprintf(NULL, 0, fmt, args_copy);
-        va_end(args_copy);
-        if (needed < 0)
+        if (!arena || !fmt)
             return NULL;
 
-        usize size = (usize)needed + 1; // +1 for '\0'
+        va_list args;
+        va_start(args, fmt);
+        va_list args_copy;
+        va_copy(args_copy, args);
+        int needed = vsnprintf(NULL, 0, fmt, args_copy);
+        va_end(args_copy);
+        if (needed < 0)
+        {
+            va_end(args);
+            return NULL;
+        }
+
+        usize size;
+        if (!safe_add((usize)needed, 1, &size))
+        {
+            va_end(args);
+            fds_log(FERROR, "Temporary formatted string size overflow");
+            return NULL;
+        }
+
+        FixedArenaMark mark = fixed_arena_mark(arena);
         char *buf = (char *)fixed_arena_alloc(arena, size);
         if (!buf)
-            return NULL; // If the arena cannot return NULL, then abort
+        {
+            va_end(args);
+            return NULL;
+        }
 
-        vsnprintf(buf, size, fmt, args);
+        int written = vsnprintf(buf, size, fmt, args);
         va_end(args);
+        if (written != needed)
+        {
+            fixed_arena_restore(arena, mark);
+            return NULL;
+        }
         return buf;
     }
     void temp_arena_restore_mark(FixedArenaMark *mark)
@@ -5876,303 +7692,719 @@ typedef struct
     // INI parse fuctions Start
     // ================================================================================================================
 
+    static void ini_set_parse_error(IniParseError *error, IniParseStatus status,
+                                    usize line, usize column)
+    {
+        if (!error)
+            return;
+        error->status = status;
+        error->line = line;
+        error->column = column;
+    }
+
+    static bool ini_reserve_sections(IniConfig *config, usize needed)
+    {
+        if (!config || !FDS_DA_VALID(config) || needed > SIZE_MAX / sizeof(*config->items))
+            return false;
+        if (needed > config->capacity)
+            da_reserve(config, needed);
+        return config->capacity >= needed && FDS_DA_VALID(config);
+    }
+
+    static bool ini_reserve_pairs(IniSection *section, usize needed)
+    {
+        if (!section || !FDS_DA_VALID(section) || needed > SIZE_MAX / sizeof(*section->items))
+            return false;
+        if (needed > section->capacity)
+            da_reserve(section, needed);
+        return section->capacity >= needed && FDS_DA_VALID(section);
+    }
+
+    static IniSection *ini_find_section_view(IniConfig *config, SV name)
+    {
+        if (!config || !FDS_DA_VALID(config))
+            return NULL;
+        for (usize i = 0; i < config->count; ++i)
+        {
+            if (sv_eq(config->items[i].name, name))
+                return &config->items[i];
+        }
+        return NULL;
+    }
+
+    static IniKV *ini_find_pair_view(IniSection *section, SV key)
+    {
+        if (!section || !FDS_DA_VALID(section))
+            return NULL;
+        for (usize i = 0; i < section->count; ++i)
+        {
+            if (sv_eq(section->items[i].key, key))
+                return &section->items[i];
+        }
+        return NULL;
+    }
+
+    static IniSection *ini_add_section(IniConfig *config, SV name)
+    {
+        if (!config || !ini_reserve_sections(config, config->count + 1))
+            return NULL;
+        IniSection section = zero;
+        section.name = name;
+        config->items[config->count++] = section;
+        return &config->items[config->count - 1];
+    }
+
+    static bool ini_store_pair(IniSection *section, SV key, SV value)
+    {
+        if (!section)
+            return false;
+        IniKV *existing = ini_find_pair_view(section, key);
+        if (existing)
+        {
+            // Last assignment wins while the first occurrence keeps its order.
+            existing->value = value;
+            existing->save_state = 0;
+            return true;
+        }
+        if (!ini_reserve_pairs(section, section->count + 1))
+            return false;
+        IniKV kv = zero;
+        kv.key = key;
+        kv.value = value;
+        section->items[section->count++] = kv;
+        return true;
+    }
+
+    static bool ini_is_hspace(char c)
+    {
+        return c == ' ' || c == '\t';
+    }
+
+    static SV ini_trim_hspace(SV value)
+    {
+        while (value.count && value.data && ini_is_hspace(value.data[0]))
+        {
+            ++value.data;
+            --value.count;
+        }
+        while (value.count && value.data && ini_is_hspace(value.data[value.count - 1]))
+            --value.count;
+        if (!value.count)
+            return sv_new();
+        return value;
+    }
+
+    // Handles LF, CRLF and standalone CR without allocating.
+    static bool ini_next_line(SV *text, SV *line)
+    {
+        if (!text || !line || !text->data || text->count == 0)
+            return false;
+        usize i = 0;
+        while (i < text->count && text->data[i] != '\n' && text->data[i] != '\r')
+            ++i;
+        *line = sv_from_parts(text->data, i);
+        usize advance = i;
+        if (advance < text->count && text->data[advance] == '\r')
+        {
+            ++advance;
+            if (advance < text->count && text->data[advance] == '\n')
+                ++advance;
+        }
+        else if (advance < text->count && text->data[advance] == '\n')
+            ++advance;
+        sv_remove_prefix(text, advance);
+        return true;
+    }
+
+    static bool ini_parse_header(SV line, SV *out_name)
+    {
+        if (!out_name)
+            return false;
+        line = ini_trim_hspace(line);
+        if (line.count < 2 || line.data[0] != '[')
+            return false;
+
+        usize close = 1;
+        while (close < line.count && line.data[close] != ']')
+            ++close;
+        if (close >= line.count)
+            return false;
+
+        usize tail_start = close + 1;
+        SV tail = sv_from_parts(line.data + tail_start, line.count - tail_start);
+        tail = ini_trim_hspace(tail);
+        bool tail_separated = tail_start < line.count &&
+                              ini_is_hspace(line.data[tail_start]);
+        if (tail.count &&
+            (!tail_separated || (tail.data[0] != ';' && tail.data[0] != '#')))
+            return false;
+
+        SV name = sv_from_parts(line.data + 1, close - 1);
+        name = ini_trim_hspace(name);
+        if (!name.count)
+            return false;
+        for (usize i = 0; i < name.count; ++i)
+        {
+            unsigned char c = (unsigned char)name.data[i];
+            if (c == '[' || c == ']' || c < 0x20 || c == 0x7f)
+                return false;
+        }
+        *out_name = name;
+        return true;
+    }
+
+    // Decode a value. Bare values are views into the owned source buffer;
+    // quoted values are decoded into the config arena.
+    static bool ini_decode_value(IniConfig *config, SV raw, SV *out_value,
+                                 bool *out_oom)
+    {
+        if (out_oom)
+            *out_oom = false;
+        if (!config || !out_value || (raw.count && !raw.data))
+            return false;
+
+        bool had_leading_space = raw.count && ini_is_hspace(raw.data[0]);
+        raw = ini_trim_hspace(raw);
+        if (!raw.count)
+        {
+            *out_value = sv_new();
+            return true;
+        }
+
+        if (raw.data[0] != '"' && raw.data[0] != '\'')
+        {
+            usize end = raw.count;
+            if (had_leading_space && (raw.data[0] == ';' || raw.data[0] == '#'))
+                end = 0;
+            else
+            {
+                for (usize i = 1; i < raw.count; ++i)
+                {
+                    if ((raw.data[i] == ';' || raw.data[i] == '#') &&
+                        ini_is_hspace(raw.data[i - 1]))
+                    {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            SV value = ini_trim_hspace(sv_from_parts(raw.data, end));
+            *out_value = value;
+            return true;
+        }
+
+        char quote = raw.data[0];
+        if (raw.count == SIZE_MAX)
+        {
+            if (out_oom)
+                *out_oom = true;
+            return false;
+        }
+        char *decoded = (char *)growing_arena_alloc(&config->arena, raw.count + 1);
+        if (!decoded)
+        {
+            if (out_oom)
+                *out_oom = true;
+            return false;
+        }
+
+        usize src = 1;
+        usize dst = 0;
+        bool closed = false;
+        while (src < raw.count)
+        {
+            char c = raw.data[src++];
+            if (c == quote)
+            {
+                closed = true;
+                break;
+            }
+            if (c == '\\')
+            {
+                if (src >= raw.count)
+                    return false;
+                char escaped = raw.data[src++];
+                switch (escaped)
+                {
+                    case '\\': decoded[dst++] = '\\'; break;
+                    case '"': decoded[dst++] = '"'; break;
+                    case '\'': decoded[dst++] = '\''; break;
+                    case 'n': decoded[dst++] = '\n'; break;
+                    case 'r': decoded[dst++] = '\r'; break;
+                    case 't': decoded[dst++] = '\t'; break;
+                    default: return false;
+                }
+            }
+            else
+            {
+                if (c == '\0')
+                    return false;
+                decoded[dst++] = c;
+            }
+        }
+        if (!closed)
+            return false;
+
+        usize tail_start = src;
+        bool tail_separated = tail_start < raw.count &&
+                              ini_is_hspace(raw.data[tail_start]);
+        SV tail = ini_trim_hspace(sv_from_parts(raw.data + tail_start,
+                                                raw.count - tail_start));
+        if (tail.count &&
+            (!tail_separated || (tail.data[0] != ';' && tail.data[0] != '#')))
+            return false;
+
+        decoded[dst] = '\0';
+        *out_value = sv_from_parts(decoded, dst);
+        return true;
+    }
+
+    static bool ini_parse_content(IniConfig *config, SV content,
+                                  IniParseError *error)
+    {
+        if (!config || (!content.data && content.count))
+        {
+            ini_set_parse_error(error, INI_PARSE_INVALID_ARGUMENT, 0, 0);
+            return false;
+        }
+        if (content.count)
+        {
+            const char *nul = (const char *)memchr(content.data, '\0', content.count);
+            if (nul)
+            {
+                usize offset = (usize)(nul - content.data);
+                usize line = 1;
+                usize column = 1;
+                for (usize i = 0; i < offset; ++i)
+                {
+                    if (content.data[i] == '\r')
+                    {
+                        ++line;
+                        column = 1;
+                        if (i + 1 < offset && content.data[i + 1] == '\n')
+                            ++i;
+                    }
+                    else if (content.data[i] == '\n')
+                    {
+                        ++line;
+                        column = 1;
+                    }
+                    else
+                        ++column;
+                }
+                ini_set_parse_error(error, INI_PARSE_EMBEDDED_NUL, line, column);
+                return false;
+            }
+        }
+
+        IniSection *current = ini_add_section(config, sv_from_cstr("GLOBAL"));
+        if (!current)
+        {
+            ini_set_parse_error(error, INI_PARSE_OUT_OF_MEMORY, 0, 0);
+            return false;
+        }
+
+        // UTF-8 BOM is accepted only at the beginning of the document.
+        if (content.count >= 3 &&
+            (u8)content.data[0] == 0xEF && (u8)content.data[1] == 0xBB &&
+            (u8)content.data[2] == 0xBF)
+            sv_remove_prefix(&content, 3);
+
+        usize line_number = 0;
+        SV raw_line;
+        while (ini_next_line(&content, &raw_line))
+        {
+            ++line_number;
+            usize indentation = 0;
+            while (indentation < raw_line.count &&
+                   ini_is_hspace(raw_line.data[indentation]))
+                ++indentation;
+            SV line = ini_trim_hspace(sv_from_parts(raw_line.data + indentation,
+                                                    raw_line.count - indentation));
+            if (!line.count || line.data[0] == ';' || line.data[0] == '#')
+                continue;
+
+            if (line.data[0] == '[')
+            {
+                SV section_name;
+                if (!ini_parse_header(line, &section_name))
+                {
+                    ini_set_parse_error(error, INI_PARSE_INVALID_SECTION,
+                                        line_number, indentation + 1);
+                    return false;
+                }
+                current = ini_find_section_view(config, section_name);
+                if (!current)
+                    current = ini_add_section(config, section_name);
+                if (!current)
+                {
+                    ini_set_parse_error(error, INI_PARSE_OUT_OF_MEMORY,
+                                        line_number, indentation + 1);
+                    return false;
+                }
+                continue;
+            }
+
+            usize equal = 0;
+            while (equal < line.count && line.data[equal] != '=')
+                ++equal;
+            if (equal == line.count)
+            {
+                ini_set_parse_error(error, INI_PARSE_UNEXPECTED_TOKEN,
+                                    line_number, indentation + 1);
+                return false;
+            }
+
+            SV key = ini_trim_hspace(sv_from_parts(line.data, equal));
+            if (!key.count)
+            {
+                ini_set_parse_error(error, INI_PARSE_INVALID_KEY,
+                                    line_number, indentation + 1);
+                return false;
+            }
+            for (usize i = 0; i < key.count; ++i)
+            {
+                unsigned char c = (unsigned char)key.data[i];
+                if (c == '[' || c == ']' || c < 0x20 || c == 0x7f)
+                {
+                    ini_set_parse_error(error, INI_PARSE_INVALID_KEY,
+                                        line_number, indentation + i + 1);
+                    return false;
+                }
+            }
+
+            SV raw_value = sv_from_parts(line.data + equal + 1,
+                                         line.count - equal - 1);
+            SV value;
+            bool oom = false;
+            if (!ini_decode_value(config, raw_value, &value, &oom))
+            {
+                ini_set_parse_error(error,
+                                    oom ? INI_PARSE_OUT_OF_MEMORY : INI_PARSE_INVALID_VALUE,
+                                    line_number, indentation + equal + 2);
+                return false;
+            }
+
+            if (!ini_store_pair(current, key, value))
+            {
+                ini_set_parse_error(error, INI_PARSE_OUT_OF_MEMORY,
+                                    line_number, indentation + 1);
+                return false;
+            }
+        }
+        ini_set_parse_error(error, INI_PARSE_OK, 0, 0);
+        return true;
+    }
+
+    bool ini_parse_sv_ex(SV content, IniConfig *out_config,
+                         IniParseError *error)
+    {
+        if (error)
+            *error = (IniParseError){INI_PARSE_OK, 0, 0};
+        if (!out_config)
+        {
+            ini_set_parse_error(error, INI_PARSE_INVALID_ARGUMENT, 0, 0);
+            return false;
+        }
+        *out_config = (IniConfig)zero;
+        if ((!content.data && content.count) || content.count == SIZE_MAX)
+        {
+            ini_set_parse_error(error, INI_PARSE_INVALID_ARGUMENT, 0, 0);
+            return false;
+        }
+        out_config->arena = growing_arena_create(content.count + 1);
+        if (!out_config->arena.first)
+        {
+            ini_set_parse_error(error, INI_PARSE_OUT_OF_MEMORY, 0, 0);
+            return false;
+        }
+
+        char *copy = (char *)growing_arena_alloc(&out_config->arena, content.count + 1);
+        if (!copy)
+        {
+            ini_free(out_config);
+            ini_set_parse_error(error, INI_PARSE_OUT_OF_MEMORY, 0, 0);
+            return false;
+        }
+        if (content.count)
+            memcpy(copy, content.data, content.count);
+        copy[content.count] = '\0';
+
+        if (!ini_parse_content(out_config,
+                               sv_from_parts(copy, content.count), error))
+        {
+            ini_free(out_config);
+            return false;
+        }
+        return true;
+    }
+
+    bool ini_parse_sb_ex(const SB *content, IniConfig *out_config,
+                         IniParseError *error)
+    {
+        if (!content || content->count > content->capacity ||
+            (content->count && !content->items))
+        {
+            if (out_config)
+                *out_config = (IniConfig)zero;
+            ini_set_parse_error(error, INI_PARSE_INVALID_ARGUMENT, 0, 0);
+            return false;
+        }
+        return ini_parse_sv_ex(sb_to_sv(content), out_config, error);
+    }
+
+    bool ini_parse_ex(const char *filepath, IniConfig *out_config,
+                      IniParseError *error)
+    {
+        if (!out_config || !filepath || !filepath[0])
+        {
+            if (out_config)
+                *out_config = (IniConfig)zero;
+            ini_set_parse_error(error, INI_PARSE_INVALID_ARGUMENT, 0, 0);
+            return false;
+        }
+        if (error)
+            *error = (IniParseError){INI_PARSE_OK, 0, 0};
+
+        *out_config = (IniConfig)zero;
+        out_config->arena = growing_arena_create(4 * KB);
+        if (!out_config->arena.first)
+        {
+            ini_set_parse_error(error, INI_PARSE_OUT_OF_MEMORY, 0, 0);
+            return false;
+        }
+
+        SV content;
+        if (fds_file_read_to_growing_arena(filepath, &out_config->arena, &content) != 0)
+        {
+            ini_free(out_config);
+            ini_set_parse_error(error, INI_PARSE_IO_ERROR, 0, 0);
+            return false;
+        }
+        if (!ini_parse_content(out_config, content, error))
+        {
+            ini_free(out_config);
+            return false;
+        }
+        return true;
+    }
+
+    const char *ini_parse_status_str(IniParseStatus status)
+    {
+        switch (status)
+        {
+            case INI_PARSE_OK: return "success";
+            case INI_PARSE_INVALID_ARGUMENT: return "invalid argument";
+            case INI_PARSE_IO_ERROR: return "file I/O error";
+            case INI_PARSE_OUT_OF_MEMORY: return "out of memory";
+            case INI_PARSE_EMBEDDED_NUL: return "embedded NUL byte";
+            case INI_PARSE_INVALID_SECTION: return "invalid section header";
+            case INI_PARSE_INVALID_KEY: return "invalid key";
+            case INI_PARSE_INVALID_VALUE: return "invalid value";
+            case INI_PARSE_UNEXPECTED_TOKEN: return "unexpected token";
+            default: return "unknown INI parse error";
+        }
+    }
+
     IniConfig ini_parse_sv(SV content)
     {
         IniConfig config = zero;
-
-        if (content.data == NULL && content.count != 0)
-        {
-            return config;
-        }
-
-        // Copy the source data into the config arena so all SVs remain valid after
-        // the caller releases the original buffer or temporary string.
-        config.arena = fixed_arena_create(content.count + 2 * MB);
-        char *copy =
-            (char *)fixed_arena_memdup(&config.arena, content.data, content.count);
-        SV local_content = sv_from_parts(copy, content.count);
-
-        // We create a global section (for keys that go to the first [Section])
-        IniSection global_sec = zero;
-        global_sec.name = sv_from_cstr("GLOBAL");
-        da_push(&config, global_sec);
-
-        SV line;
-        // sv_next_line independently splits text by '\n' and discards '\r'
-        while (sv_next_line(&local_content, &line) == 0)
-        {
-            sv_trim(&line); // We remove spaces from both sides
-
-            // We skip empty lines and comments (; or #)
-            if (line.count == 0 || line.data[0] == ';' || line.data[0] == '#')
-            {
-                continue;
-            }
-
-            // Check if this is the section title: [SectionName]
-            if (line.data[0] == '[' && line.data[line.count - 1] == ']')
-            {
-                SV sec_name = line;
-                sv_remove_prefix(&sec_name, 1);
-                sv_remove_suffix(&sec_name, 1);
-                sv_trim(&sec_name);
-
-                IniSection new_sec = zero;
-                new_sec.name = sec_name;
-                da_push(&config, new_sec);
-            }
-            // Otherwise, it is a key-value of the type: key = value
-            else
-            {
-                if (sv_find_char(line, '=') != SIZE_MAX)
-                {
-                    // sv_split_left cuts off the left part to '=', and in line leaves the
-                    // right part
-                    SV key = sv_split_left(&line, '=');
-                    SV value = line;
-
-                    sv_trim(&key);
-                    sv_trim(&value);
-
-                    IniKV kv = {key, value};
-
-                    // We add KV to the current (last added) section
-                    IniSection *current_sec = &config.items[config.count - 1];
-                    da_push(current_sec, kv);
-                }
-            }
-        }
-
+        (void)ini_parse_sv_ex(content, &config, NULL);
         return config;
     }
 
-    // The main INI parsing function
+    IniConfig ini_parse_sb(const SB *content)
+    {
+        IniConfig config = zero;
+        (void)ini_parse_sb_ex(content, &config, NULL);
+        return config;
+    }
+
     IniConfig ini_parse(const char *filepath)
     {
         IniConfig config = zero;
-        usize file_size = fds_get_file_size(filepath);
-        // We allocate an arena for reading the file. 2 MB for INI is enough with a
-        // margin
-        config.arena = fixed_arena_create(file_size + 2 * MB);
-
-        SV content;
-        if (fds_file_read_to_arena(filepath, &config.arena, &content) != 0)
-        {
-            fds_log(FERROR, "Cannot read a file %s", filepath);
-            return config;
-        }
-
-        // We create a global section (for keys that go to the first [Section])
-        IniSection global_sec = zero;
-        global_sec.name = sv_from_cstr("GLOBAL");
-        da_push(&config, global_sec);
-
-        SV line;
-        // sv_next_line independently splits text by '\n' and discards '\r'
-        while (sv_next_line(&content, &line) == 0)
-        {
-            sv_trim(&line); // We remove spaces from both sides
-
-            // We skip empty lines and comments (; or #)
-            if (line.count == 0 || line.data[0] == ';' || line.data[0] == '#')
-            {
-                continue;
-            }
-
-            // Check if this is the section title: [SectionName]
-            if (line.data[0] == '[' && line.data[line.count - 1] == ']')
-            {
-                SV sec_name = line;
-                sv_remove_prefix(&sec_name, 1);
-                sv_remove_suffix(&sec_name, 1);
-                sv_trim(&sec_name);
-
-                IniSection new_sec = zero;
-                new_sec.name = sec_name;
-                da_push(&config, new_sec);
-            }
-            // Otherwise, it is a key-value of the type: key = value
-            else
-            {
-                if (sv_find_char(line, '=') != SIZE_MAX)
-                {
-                    // sv_split_left cuts off the left part to '=', and in line leaves the
-                    // right part
-                    SV key = sv_split_left(&line, '=');
-                    SV value = line;
-
-                    sv_trim(&key);
-                    sv_trim(&value);
-
-                    IniKV kv = {key, value};
-
-                    // We add KV to the current (last added) section
-                    IniSection *current_sec = &config.items[config.count - 1];
-                    da_push(current_sec, kv);
-                }
-            }
-        }
-
+        (void)ini_parse_ex(filepath, &config, NULL);
         return config;
     }
 
     // Memory release function (we use a direct loop) INI
     void ini_free(IniConfig *config)
     {
-        // We release key arrays inside each section
-        for (usize i = 0; i < config->count; i++)
+        if (!config)
+            return;
+        if (FDS_DA_VALID(config))
         {
-            da_free(&config->items[i]);
+            for (usize i = 0; i < config->count; ++i)
+                da_free(&config->items[i]);
         }
-        // We release the array of the sections themselves
         da_free(config);
-        // We release the arena with the original text
-        fixed_arena_free(&config->arena);
+        growing_arena_free(&config->arena);
     }
 
     // Helper function for debugging INI output
     void ini_print(const IniConfig *config)
     {
-        // We use your da_foreach iterator
+        if (!config || !FDS_DA_VALID(config))
+            return;
         da_foreach(IniSection, sec, config)
         {
-            // We skip the output of the global section if it is empty
             if (sv_eq_cstr(sec->name, "GLOBAL") && sec->count == 0)
                 continue;
-
             printf("[" SV_FMT "]\n", SV_ARGS(sec->name));
-
             da_foreach(IniKV, kv, sec)
-            {
                 printf("  " SV_FMT " = " SV_FMT "\n", SV_ARGS(kv->key),
                        SV_ARGS(kv->value));
-            }
         }
     }
 
-    // Get value from config return  SV
+    static const char *ini_section_name(const char *section);
+
+    // Get value from config return SV
     SV ini_get(const IniConfig *config, const char *section, const char *key)
     {
-        SV target_sec = sv_from_cstr(section);
+        if (!config || !FDS_DA_VALID(config) || !key)
+            return sv_new();
+        SV target_sec = sv_from_cstr(ini_section_name(section));
         SV target_key = sv_from_cstr(key);
-
-        da_foreach(IniSection, sec, config)
+        for (usize i = 0; i < config->count; ++i)
         {
-            if (sv_eq(sec->name, target_sec))
-            {
-                da_foreach(IniKV, kv, sec)
-                {
-                    if (sv_eq(kv->key, target_key))
-                    {
-                        return kv->value;
-                    }
-                }
-            }
+            const IniSection *sec = &config->items[i];
+            if (!sv_eq(sec->name, target_sec))
+                continue;
+            for (usize j = 0; j < sec->count; ++j)
+                if (sv_eq(sec->items[j].key, target_key))
+                    return sec->items[j].value;
         }
-
-        // If not found, we return an empty SV
         return sv_new();
     }
-    // Return value by sv but if not found value in config return default  INI
+
     SV ini_get_sv(const IniConfig *config, const char *section, const char *key,
                   const char *default_val)
     {
-        SV target_sec = sv_from_cstr(section);
-        SV target_key = sv_from_cstr(key);
-
-        da_foreach(IniSection, sec, config)
+        SV value = ini_get(config, section, key);
+        if (!value.count)
         {
-            if (sv_eq(sec->name, target_sec))
+            // Empty values are valid; distinguish them from missing keys.
+            if (config && FDS_DA_VALID(config) && key)
             {
-                da_foreach(IniKV, kv, sec)
-                {
-                    if (sv_eq(kv->key, target_key))
-                    {
-                        return kv->value;
-                    }
-                }
+                SV wanted_section = sv_from_cstr(ini_section_name(section));
+                SV wanted_key = sv_from_cstr(key);
+                IniSection *sec = ini_find_section_view((IniConfig *)config, wanted_section);
+                if (sec && ini_find_pair_view(sec, wanted_key))
+                    return value;
             }
+            return default_val ? sv_from_cstr(default_val) : sv_new();
         }
-
-        // If not found - return the default value (or an empty SV)
-        return default_val ? sv_from_cstr(default_val) : sv_new();
+        return value;
     }
 
-    // 2. Obtaining an integer (s32) INI
+    // 2. Obtaining an integer (s32) INI. Invalid or out-of-range values use default_val.
     s32 ini_get_int(const IniConfig *config, const char *section, const char *key,
                     s32 default_val)
     {
-        SV val = ini_get_sv(config, section, key, NULL);
-        if (val.count == 0)
+        if (!key)
             return default_val;
-
-        // SV does not have a null terminator, so we copy it to a safe local buffer
-        char buf[128] = zero;
-        usize len = val.count < sizeof(buf) - 1 ? val.count : sizeof(buf) - 1;
-        memcpy(buf, val.data, len);
-
-        return atoi(buf);
+        SV val = ini_get_sv(config, section, key, NULL);
+        if (!val.data || val.count == 0)
+            return default_val;
+        usize begin = 0, end = val.count;
+        while (begin < end && isspace((unsigned char)val.data[begin])) ++begin;
+        while (end > begin && isspace((unsigned char)val.data[end - 1])) --end;
+        if (begin == end) return default_val;
+        bool negative = false;
+        if (val.data[begin] == '+' || val.data[begin] == '-')
+        {
+            negative = val.data[begin] == '-';
+            ++begin;
+        }
+        if (begin == end) return default_val;
+        const u64 positive_limit = (u64)INT32_MAX;
+        const u64 limit = negative ? positive_limit + 1u : positive_limit;
+        u64 number = 0;
+        for (usize i = begin; i < end; ++i)
+        {
+            unsigned char c = (unsigned char)val.data[i];
+            if (c < '0' || c > '9') return default_val;
+            u32 digit = (u32)(c - '0');
+            if (number > (limit - digit) / 10u) return default_val;
+            number = number * 10u + digit;
+        }
+        if (negative)
+            return number == positive_limit + 1u ? INT32_MIN : -(s32)number;
+        return (s32)number;
     }
 
-    // 3. Obtaining a number with a floating point (f32) INI
     f32 ini_get_float(const IniConfig *config, const char *section, const char *key,
                       f32 default_val)
     {
         SV val = ini_get_sv(config, section, key, NULL);
-        if (val.count == 0)
+        if (!val.data || val.count == 0 || val.count == SIZE_MAX)
             return default_val;
-
-        char buf[128] = zero;
-        usize len = val.count < sizeof(buf) - 1 ? val.count : sizeof(buf) - 1;
-        memcpy(buf, val.data, len);
-
-        return strtof(buf, NULL);
+        char local[128];
+        char *buffer = val.count < sizeof(local) ? local :
+                       (char *)FDS_MALLOC(val.count + 1);
+        if (!buffer) return default_val;
+        memcpy(buffer, val.data, val.count);
+        buffer[val.count] = '\0';
+        errno = 0;
+        char *end = NULL;
+        f32 parsed = strtof(buffer, &end);
+        while (end && *end && isspace((unsigned char)*end)) ++end;
+        bool valid = errno != ERANGE && end != buffer && end && *end == '\0';
+        if (buffer != local) FDS_FREE(buffer);
+        return valid ? parsed : default_val;
     }
 
-    // 4. Getting the boolean value (true/1/yes) of the INI
     s32 ini_get_bool(const IniConfig *config, const char *section, const char *key,
                      s32 default_val)
     {
         SV val = ini_get_sv(config, section, key, NULL);
-        if (val.count == 0)
-            return default_val;
-
-        // Support for various recording options
-        if (sv_eq_cstr(val, "1") || sv_eq_cstr(val, "true") || sv_eq_cstr(val, "yes"))
-            return 1;
-        if (sv_eq_cstr(val, "0") || sv_eq_cstr(val, "false") || sv_eq_cstr(val, "no"))
-            return 0;
-
+        if (!val.data || !val.count) return default_val;
+        val = sv_trim_ext(val);
+        if (sv_eq_cstr(val, "1") || sv_eq_cstr(val, "true") ||
+            sv_eq_cstr(val, "yes") || sv_eq_cstr(val, "on")) return 1;
+        if (sv_eq_cstr(val, "0") || sv_eq_cstr(val, "false") ||
+            sv_eq_cstr(val, "no") || sv_eq_cstr(val, "off")) return 0;
+        // ASCII case-insensitive retry.
+        static const char *truthy[] = {"TRUE", "YES", "ON"};
+        static const char *falsy[] = {"FALSE", "NO", "OFF"};
+        for (usize i = 0; i < (sizeof(truthy) / sizeof(truthy[0])); ++i)
+        {
+            SV candidate = sv_from_cstr(truthy[i]);
+            if (val.count == candidate.count)
+            {
+                bool equal = true;
+                for (usize j = 0; j < val.count; ++j)
+                    if (toupper((unsigned char)val.data[j]) != candidate.data[j]) { equal = false; break; }
+                if (equal) return 1;
+            }
+        }
+        for (usize i = 0; i < (sizeof(falsy) / sizeof(falsy[0])); ++i)
+        {
+            SV candidate = sv_from_cstr(falsy[i]);
+            if (val.count == candidate.count)
+            {
+                bool equal = true;
+                for (usize j = 0; j < val.count; ++j)
+                    if (toupper((unsigned char)val.data[j]) != candidate.data[j]) { equal = false; break; }
+                if (equal) return 0;
+            }
+        }
         return default_val;
     }
 
-    // 5. Obtaining the C-line (allocated in the temporary arena) of the INI
-    // Memory will be freed automatically when temp_arena is reset or thread is
-    // terminated!
     char *ini_get_temp_cstr(const IniConfig *config, const char *section,
                             const char *key, const char *default_val)
     {
         SV val = ini_get_sv(config, section, key, default_val);
-        if (val.count == 0)
-            return NULL;
-
-        // We use your temp_arena for zero-friction allocation
+        if (!val.count) return NULL;
         return fixed_arena_strndup(temp_arena_get(), val.data, val.count);
     }
 
     static IniKV *ini_find(IniConfig *config, SV section, SV key)
     {
-        da_foreach(IniSection, sec, config)
-        {
-            if (!sv_eq(sec->name, section))
-                continue;
-            da_foreach(IniKV, kv, sec)
-            {
-                if (sv_eq(kv->key, key))
-                    return kv;
-            }
-        }
-        return NULL;
+        IniSection *sec = ini_find_section_view(config, section);
+        return ini_find_pair_view(sec, key);
     }
 
     static const char *ini_section_name(const char *section)
@@ -6180,76 +8412,83 @@ typedef struct
         return (section && section[0]) ? section : "GLOBAL";
     }
 
-    // Copies a string into the config arena. Fails instead of overflowing it.
     static bool ini_copy(IniConfig *config, const char *str, SV *out)
     {
-        usize len = strlen(str);
-        if (fixed_arena_available(&config->arena) < len + 64)
+        if (!config || !str || !out)
             return false;
-        *out = sv_from_parts(fixed_arena_strndup(&config->arena, str, len), len);
+        if (!config->arena.first)
+            config->arena = growing_arena_create(256);
+        if (!config->arena.first)
+            return false;
+        usize len = strlen(str);
+        if (len == SIZE_MAX)
+            return false;
+        char *copy = (char *)growing_arena_alloc(&config->arena, len + 1);
+        if (!copy)
+            return false;
+        memcpy(copy, str, len + 1);
+        *out = sv_from_parts(copy, len);
         return true;
     }
 
     bool ini_set(IniConfig *config, const char *section, const char *key,
                  const char *value)
     {
-        if (!config || !key || !value)
+        if (!config || !key || !value || !FDS_DA_VALID(config))
             return false;
         section = ini_section_name(section);
-
-        // Reject input that would break the file structure
-        if (!key[0] || strchr("[;#", key[0]) || strpbrk(key, "=\r\n") ||
-            strpbrk(value, "\r\n") || strpbrk(section, "\r\n"))
+        usize key_len = strlen(key);
+        usize section_len = strlen(section);
+        if (!key_len || strpbrk(key, "[]=\r\n") || strpbrk(section, "[]\r\n") ||
+            isspace((unsigned char)key[0]) || isspace((unsigned char)key[key_len - 1]) ||
+            (section_len && (isspace((unsigned char)section[0]) ||
+                             isspace((unsigned char)section[section_len - 1]))))
+            return false;
+        for (usize i = 0; i < key_len; ++i)
+            if ((unsigned char)key[i] < 0x20 || (unsigned char)key[i] == 0x7f)
+                return false;
+        for (usize i = 0; i < section_len; ++i)
+            if ((unsigned char)section[i] < 0x20 || (unsigned char)section[i] == 0x7f)
+                return false;
+        if (!config->arena.first)
+            config->arena = growing_arena_create(256);
+        if (!config->arena.first)
             return false;
 
-        if (!config->arena.data)
-            config->arena = fixed_arena_create(2 * MB);
+        if (config->count == 0 && !ini_add_section(config, sv_from_cstr("GLOBAL")))
+            return false;
 
-        if (config->count == 0)
-        {
-            IniSection global_sec = zero;
-            global_sec.name = sv_from_cstr("GLOBAL");
-            da_push(config, global_sec);
-        }
-
-        SV new_value;
-        IniKV *kv = ini_find(config, sv_from_cstr(section), sv_from_cstr(key));
-        if (kv)
-        {
-            if (sv_eq_cstr(kv->value, value))
-                return true; // nothing changed, do not waste arena memory
-            if (!ini_copy(config, value, &new_value))
-                return false;
-            kv->value = new_value;
+        SV section_sv = sv_from_cstr(section);
+        SV key_sv = sv_from_cstr(key);
+        IniSection *target = ini_find_section_view(config, section_sv);
+        IniKV *existing = target ? ini_find_pair_view(target, key_sv) : NULL;
+        if (existing && sv_eq_cstr(existing->value, value))
             return true;
-        }
 
-        IniSection *target = NULL;
-        da_foreach(IniSection, sec, config)
-        {
-            if (sv_eq(sec->name, sv_from_cstr(section)))
-            {
-                target = sec;
-                break;
-            }
-        }
-
-        IniKV new_kv = zero;
-        if (!ini_copy(config, key, &new_kv.key) ||
-            !ini_copy(config, value, &new_kv.value))
+        // Allocate first; the existing configuration remains untouched on OOM.
+        SV copied_key = key_sv;
+        SV copied_value;
+        if (!existing && !ini_copy(config, key, &copied_key))
+            return false;
+        if (!ini_copy(config, value, &copied_value))
             return false;
 
         if (!target)
         {
-            IniSection new_sec = zero;
-            if (!ini_copy(config, section, &new_sec.name))
+            SV copied_section;
+            if (!ini_copy(config, section, &copied_section))
                 return false;
-            da_push(config, new_sec);
-            target = &config->items[config->count - 1];
+            target = ini_add_section(config, copied_section);
+            if (!target)
+                return false;
         }
-
-        da_push(target, new_kv);
-        return true;
+        if (existing)
+        {
+            existing->value = copied_value;
+            existing->save_state = 0;
+            return true;
+        }
+        return ini_store_pair(target, copied_key, copied_value);
     }
 
     bool ini_set_int(IniConfig *config, const char *section, const char *key,
@@ -6264,12 +8503,10 @@ typedef struct
                        f32 value)
     {
         char buf[64];
-        // Shortest text that reads back as the same number (0.8, not 0.800000012)
-        for (int digits = 6; digits <= 9; digits++)
+        for (int digits = 6; digits <= 9; ++digits)
         {
             snprintf(buf, sizeof(buf), "%.*g", digits, (double)value);
-            if (strtof(buf, NULL) == value)
-                break;
+            if (strtof(buf, NULL) == value) break;
         }
         return ini_set(config, section, key, buf);
     }
@@ -6282,256 +8519,413 @@ typedef struct
 
     bool ini_remove(IniConfig *config, const char *section, const char *key)
     {
-        if (!config || !key)
-            return false;
-        SV sec_name = sv_from_cstr(ini_section_name(section));
-        SV key_name = sv_from_cstr(key);
+        if (!config || !key || !FDS_DA_VALID(config)) return false;
+        IniSection *sec = ini_find_section_view(config,
+                                sv_from_cstr(ini_section_name(section)));
+        if (!sec) return false;
         bool removed = false;
-
-        da_foreach(IniSection, sec, config)
+        for (usize i = 0; i < sec->count;)
         {
-            if (!sv_eq(sec->name, sec_name))
-                continue;
-            for (usize i = 0; i < sec->count;)
+            if (sv_eq_cstr(sec->items[i].key, key))
             {
-                if (sv_eq(sec->items[i].key, key_name))
-                {
-                    da_remove(sec, i);
-                    removed = true;
-                }
-                else
-                    ++i;
+                da_remove(sec, i);
+                removed = true;
             }
+            else ++i;
         }
         return removed;
     }
 
-    // Appends keys that exist in memory but not yet in the file
-    static void ini_emit_new(SB *out, IniConfig *config, SV section,
-                             const char *eol)
+    static bool ini_sb_ensure(SB *sb, usize extra)
     {
-        da_foreach(IniSection, sec, config)
-        {
-            if (!sv_eq(sec->name, section))
-                continue;
-            da_foreach(IniKV, kv, sec)
-            {
-                if (kv->save_state != 0)
-                    continue;
-                if (out->count > 0 && out->items[out->count - 1] != '\n')
-                    sb_append(out, eol);
-                sb_append_sv(out, kv->key);
-                sb_append(out, " = ");
-                sb_append_sv(out, kv->value);
-                sb_append(out, eol);
-                kv->save_state = 2;
-            }
-        }
+        if (!sb || !FDS_DA_VALID(sb))
+            return false;
+        usize needed;
+        if (!safe_add(sb->count, extra, &needed) ||
+            !safe_add(needed, 1, &needed))
+            return false;
+        if (needed > sb->capacity)
+            sb_reserve(sb, needed);
+        return sb->capacity >= needed && sb->items != NULL;
     }
 
-    // Takes the next line. `full` keeps the line ending, `trimmed` does not.
-    static bool ini_next_raw(SV *text, SV *full, SV *trimmed)
+    static bool ini_sb_append_n(SB *sb, const char *data, usize size)
     {
-        if (text->count == 0)
+        if (!sb || !FDS_DA_VALID(sb) || (size && !data))
             return false;
-        usize i = 0;
-        while (i < text->count && text->data[i] != '\n')
-            i++;
-        if (i < text->count)
-            i++;
-        *full = sv_from_parts(text->data, i);
-        *trimmed = *full;
-        sv_trim(trimmed);
-        sv_remove_prefix(text, i);
+        if (size == 0)
+            return true;
+        if (!ini_sb_ensure(sb, size))
+            return false;
+        if (size)
+        {
+            memcpy(sb->items + sb->count, data, size);
+            sb->count += size;
+            sb->items[sb->count] = '\0';
+        }
         return true;
     }
 
-    static bool ini_is_header(SV line)
+    static bool ini_sb_append_sv(SB *sb, SV value)
     {
-        return line.count > 0 && line.data[0] == '[' &&
-               line.data[line.count - 1] == ']';
+        return ini_sb_append_n(sb, value.data, value.count);
+    }
+
+    static bool ini_sb_append_cstr(SB *sb, const char *value)
+    {
+        return value && ini_sb_append_n(sb, value, strlen(value));
+    }
+
+    static bool ini_sb_append_char(SB *sb, char value)
+    {
+        return ini_sb_append_n(sb, &value, 1);
+    }
+
+    // Append a decoded value in a representation that round-trips through the parser.
+    static bool ini_append_value(SB *out, SV value)
+    {
+        if (!out || (value.count && !value.data)) return false;
+        bool quote = value.count == 0 ||
+                     ini_is_hspace(value.data[0]) ||
+                     ini_is_hspace(value.data[value.count - 1]) ||
+                     value.data[0] == ';' || value.data[0] == '#' ||
+                     value.data[0] == '"' || value.data[0] == '\'';
+        for (usize i = 0; !quote && i < value.count; ++i)
+        {
+            char c = value.data[i];
+            if (c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t' ||
+                ((c == ';' || c == '#') && i > 0 && ini_is_hspace(value.data[i - 1])))
+                quote = true;
+        }
+        usize encoded_size = quote ? 2 : 0;
+        for (usize i = 0; i < value.count; ++i)
+        {
+            char c = value.data[i];
+            bool escaped = c == '\\' || c == '"' || c == '\n' ||
+                           c == '\r' || c == '\t';
+            if (!safe_add(encoded_size, escaped ? 2 : 1, &encoded_size))
+                return false;
+        }
+        if (!ini_sb_ensure(out, encoded_size)) return false;
+
+        usize original_count = out->count;
+        char *dst = out->items + original_count;
+        usize pos = 0;
+        if (quote) dst[pos++] = '"';
+        for (usize i = 0; i < value.count; ++i)
+        {
+            char c = value.data[i];
+            switch (c)
+            {
+                case '\\': dst[pos++] = '\\'; dst[pos++] = '\\'; break;
+                case '"': dst[pos++] = '\\'; dst[pos++] = '"'; break;
+                case '\n': dst[pos++] = '\\'; dst[pos++] = 'n'; break;
+                case '\r': dst[pos++] = '\\'; dst[pos++] = 'r'; break;
+                case '\t': dst[pos++] = '\\'; dst[pos++] = 't'; break;
+                default: dst[pos++] = c; break;
+            }
+        }
+        if (quote) dst[pos++] = '"';
+        out->count += pos;
+        out->items[out->count] = '\0';
+        return true;
+    }
+
+    static bool ini_emit_new(SB *out, IniConfig *config, SV section,
+                             const char *eol)
+    {
+        for (usize i = 0; i < config->count; ++i)
+        {
+            IniSection *sec = &config->items[i];
+            if (!sv_eq(sec->name, section)) continue;
+            for (usize j = 0; j < sec->count; ++j)
+            {
+                IniKV *kv = &sec->items[j];
+                if (kv->save_state != 0) continue;
+                if (out->count > 0 && out->items[out->count - 1] != '\n' &&
+                    out->items[out->count - 1] != '\r' &&
+                    !ini_sb_append_cstr(out, eol))
+                    return false;
+                if (!ini_sb_append_sv(out, kv->key) ||
+                    !ini_sb_append_cstr(out, " = ") ||
+                    !ini_append_value(out, kv->value) ||
+                    !ini_sb_append_cstr(out, eol))
+                    return false;
+                kv->save_state = 2;
+            }
+        }
+        return true;
+    }
+
+    // Takes a complete line, including its line ending, and strips only the ending.
+    static bool ini_next_raw(SV *text, SV *full, SV *line)
+    {
+        if (!text || !full || !line || !text->count || !text->data)
+            return false;
+        usize i = 0;
+        while (i < text->count && text->data[i] != '\n' && text->data[i] != '\r') ++i;
+        usize advance = i;
+        if (advance < text->count && text->data[advance] == '\r')
+        {
+            ++advance;
+            if (advance < text->count && text->data[advance] == '\n') ++advance;
+        }
+        else if (advance < text->count && text->data[advance] == '\n') ++advance;
+        *full = sv_from_parts(text->data, advance);
+        usize line_size = i;
+        *line = sv_from_parts(text->data, line_size);
+        sv_remove_prefix(text, advance);
+        return true;
     }
 
     static bool ini_is_kv(SV line)
     {
-        return line.count > 0 && line.data[0] != ';' && line.data[0] != '#' &&
-               !ini_is_header(line) && sv_find_char(line, '=') != SIZE_MAX;
+        line = ini_trim_hspace(line);
+        return line.count && line.data[0] != ';' && line.data[0] != '#' &&
+               line.data[0] != '[' && sv_find_char(line, '=') != SIZE_MAX;
     }
 
-    static SV ini_header_name(SV line)
+    // Compare source text to a decoded value without allocating.
+    static bool ini_raw_value_equals(SV raw, SV expected)
     {
-        sv_remove_prefix(&line, 1);
-        sv_remove_suffix(&line, 1);
-        sv_trim(&line);
-        return line;
+        raw = ini_trim_hspace(raw);
+        if (!raw.count)
+            return expected.count == 0;
+        if (raw.data[0] != '"' && raw.data[0] != '\'')
+        {
+            usize end = raw.count;
+            for (usize i = 1; i < raw.count; ++i)
+                if ((raw.data[i] == ';' || raw.data[i] == '#') &&
+                    ini_is_hspace(raw.data[i - 1])) { end = i; break; }
+            SV plain = ini_trim_hspace(sv_from_parts(raw.data, end));
+            return sv_eq(plain, expected);
+        }
+        char quote = raw.data[0];
+        usize src = 1, dst = 0;
+        bool closed = false;
+        while (src < raw.count)
+        {
+            char c = raw.data[src++];
+            if (c == quote) { closed = true; break; }
+            if (c == '\\')
+            {
+                if (src >= raw.count) return false;
+                char e = raw.data[src++];
+                switch (e)
+                {
+                    case '\\': c = '\\'; break;
+                    case '"': c = '"'; break;
+                    case '\'': c = '\''; break;
+                    case 'n': c = '\n'; break;
+                    case 'r': c = '\r'; break;
+                    case 't': c = '\t'; break;
+                    default: return false;
+                }
+            }
+            if (dst >= expected.count || !expected.data || expected.data[dst] != c)
+                return false;
+            ++dst;
+        }
+        if (!closed || dst != expected.count) return false;
+        SV tail = ini_trim_hspace(sv_from_parts(raw.data + src, raw.count - src));
+        return !tail.count || tail.data[0] == ';' || tail.data[0] == '#';
+    }
+
+    // Find the source value span; leading/trailing spacing and comments remain outside it.
+    static void ini_value_span(SV line, usize equal, usize *out_start, usize *out_end)
+    {
+        usize start = equal + 1;
+        while (start < line.count && ini_is_hspace(line.data[start])) ++start;
+        usize end = line.count;
+        if (start < line.count && (line.data[start] == '"' || line.data[start] == '\''))
+        {
+            char quote = line.data[start];
+            usize i = start + 1;
+            while (i < line.count)
+            {
+                if (line.data[i] == '\\' && i + 1 < line.count) { i += 2; continue; }
+                if (line.data[i++] == quote) { end = i; break; }
+            }
+        }
+        else
+        {
+            if (start > equal + 1 && start < line.count &&
+                (line.data[start] == ';' || line.data[start] == '#'))
+                end = start;
+            else
+            {
+                for (usize i = start + 1; i < line.count; ++i)
+                    if ((line.data[i] == ';' || line.data[i] == '#') &&
+                        ini_is_hspace(line.data[i - 1])) { end = i; break; }
+                while (end > start && ini_is_hspace(line.data[end - 1])) --end;
+            }
+        }
+        *out_start = start;
+        *out_end = end;
     }
 
     bool ini_save(IniConfig *config, const char *filepath)
     {
-        if (!config || !filepath)
-            return false;
+        if (!config || !filepath || !FDS_DA_VALID(config)) return false;
 
         SB src = zero;
-        // Never overwrite an existing file that we could not read
-        if (fds_file_exists(filepath) == 0 &&
-            fds_file_read_to_sb(filepath, &src) != 0)
+        if (fds_file_exists(filepath) == 0 && fds_file_read_to_sb(filepath, &src) != 0)
         {
             sb_free(&src);
             return false;
         }
         SV original = sb_to_sv(&src);
+        if (original.count && (!original.data || memchr(original.data, '\0', original.count)))
+        {
+            sb_free(&src);
+            return false;
+        }
         const char *eol = "\n";
-        for (usize i = 1; i < original.count; i++)
+        for (usize i = 0; i < original.count; ++i)
         {
             if (original.data[i] == '\n')
             {
-                eol = original.data[i - 1] == '\r' ? "\r\n" : "\n";
+                eol = i && original.data[i - 1] == '\r' ? "\r\n" : "\n";
                 break;
             }
+            if (original.data[i] == '\r') { eol = "\r"; break; }
         }
 
-        da_foreach(IniSection, sec, config)
-        {
-            da_foreach(IniKV, kv, sec) { kv->save_state = 0; }
-        }
+        for (usize i = 0; i < config->count; ++i)
+            for (usize j = 0; j < config->items[i].count; ++j)
+                config->items[i].items[j].save_state = 0;
 
-        // Pass 1: mark the keys that are already in the file
+        // Pass 1: mark keys already present (duplicates are allowed in source).
         SV text = original, full, line;
         SV current = sv_from_cstr("GLOBAL");
         while (ini_next_raw(&text, &full, &line))
         {
-            if (ini_is_header(line))
-                current = ini_header_name(line);
+            SV header;
+            if (ini_parse_header(line, &header)) current = header;
             else if (ini_is_kv(line))
             {
-                SV key = sv_split_left(&line, '=');
-                sv_trim(&key);
-                da_foreach(IniSection, sec, config)
-                {
-                    if (!sv_eq(sec->name, current))
-                        continue;
-                    da_foreach(IniKV, kv, sec)
-                    {
-                        if (sv_eq(kv->key, key))
-                            kv->save_state = 1;
-                    }
-                }
+                usize equal = sv_find_char(line, '=');
+                SV key = ini_trim_hspace(sv_from_parts(line.data, equal));
+                IniKV *kv = ini_find(config, current, key);
+                if (kv) kv->save_state = 1;
             }
         }
 
-        // Pass 2: rebuild the file. Blank lines and comments are held back, so
-        // new keys land right after the last key of their section.
         SB out = zero;
         SB held = zero;
+        bool ok = true;
         text = original;
         current = sv_from_cstr("GLOBAL");
-        while (ini_next_raw(&text, &full, &line))
+        while (ok && ini_next_raw(&text, &full, &line))
         {
-            if (line.count == 0 || line.data[0] == ';' || line.data[0] == '#')
+            SV trimmed = ini_trim_hspace(line);
+            if (!trimmed.count || trimmed.data[0] == ';' || trimmed.data[0] == '#')
             {
-                sb_append_sv(&held, full);
+                ok = ini_sb_append_sv(&held, full);
                 continue;
             }
 
-            if (ini_is_header(line))
+            SV header;
+            if (ini_parse_header(line, &header))
             {
-                ini_emit_new(&out, config, current, eol);
-                current = ini_header_name(line);
+                ok = ini_emit_new(&out, config, current, eol);
+                current = header;
             }
-            sb_append_sv(&out, sb_to_sv(&held));
+            if (ok) ok = ini_sb_append_sv(&out, sb_to_sv(&held));
             held.count = 0;
+            if (held.items) held.items[0] = '\0';
+            if (!ok) break;
 
             if (!ini_is_kv(line))
             {
-                sb_append_sv(&out, full);
+                ok = ini_sb_append_sv(&out, full);
                 continue;
             }
 
-            SV rest = line;
-            SV key = sv_split_left(&rest, '=');
-            sv_trim(&key);
-            sv_trim(&rest);
-
+            usize equal = sv_find_char(line, '=');
+            SV key = ini_trim_hspace(sv_from_parts(line.data, equal));
             IniKV *kv = ini_find(config, current, key);
-            if (!kv)
-                continue; // removed with ini_remove
+            if (!kv) continue; // removed key
 
-            bool first = kv->save_state == 1;
-            kv->save_state = 2;
-            if (!first || sv_eq(kv->value, rest))
+            usize value_start, value_end;
+            ini_value_span(line, equal, &value_start, &value_end);
+            SV raw_value = sv_from_parts(line.data + value_start, value_end - value_start);
+            if (ini_raw_value_equals(raw_value, kv->value))
             {
-                sb_append_sv(&out, full); // unchanged: copy byte for byte
+                ok = ini_sb_append_sv(&out, full);
+                kv->save_state = 2;
                 continue;
             }
 
-            // Keep "key = " as it was written, replace only the value
-            usize pos = 0;
-            while (full.data[pos] != '=')
-                pos++;
-            pos++;
-            while (pos < full.count && (full.data[pos] == ' ' || full.data[pos] == '\t'))
-                pos++;
-            sb_append_sv(&out, sv_from_parts(full.data, pos));
-            sb_append_sv(&out, kv->value);
-            if (full.data[full.count - 1] == '\n')
-                sb_append(&out, eol);
+            ok = ini_sb_append_n(&out, full.data, value_start) &&
+                 ini_append_value(&out, kv->value);
+            if (ok && value_start == value_end && value_end < line.count &&
+                (line.data[value_end] == ';' || line.data[value_end] == '#') &&
+                out.count && !ini_is_hspace(out.items[out.count - 1]))
+                ok = ini_sb_append_char(&out, ' ');
+            if (ok)
+                ok = ini_sb_append_n(&out, full.data + value_end,
+                                     full.count - value_end);
+            if (ok) kv->save_state = 2;
         }
-        ini_emit_new(&out, config, current, eol);
-        sb_append_sv(&out, sb_to_sv(&held));
 
-        // Sections that are not in the file at all
-        da_foreach(IniSection, sec, config)
+        if (ok) ok = ini_emit_new(&out, config, current, eol);
+        if (ok) ok = ini_sb_append_sv(&out, sb_to_sv(&held));
+
+        // Add missing sections and keys in config order.
+        for (usize i = 0; ok && i < config->count; ++i)
         {
+            IniSection *sec = &config->items[i];
             bool has_new = false;
-            da_foreach(IniKV, kv, sec)
-            {
-                if (kv->save_state == 0)
-                    has_new = true;
-            }
-            if (!has_new)
-                continue;
+            for (usize j = 0; j < sec->count; ++j)
+                if (sec->items[j].save_state == 0) { has_new = true; break; }
+            if (!has_new) continue;
 
             if (!sv_eq_cstr(sec->name, "GLOBAL"))
             {
-                if (out.count > 0)
+                if (out.count)
                 {
-                    if (out.items[out.count - 1] != '\n')
-                        sb_append(&out, eol);
-                    sb_append(&out, eol);
+                    if (out.items[out.count - 1] != '\n' && out.items[out.count - 1] != '\r')
+                        ok = ini_sb_append_cstr(&out, eol);
+                    if (ok) ok = ini_sb_append_cstr(&out, eol);
                 }
-                sb_append(&out, "[");
-                sb_append_sv(&out, sec->name);
-                sb_append(&out, "]");
-                sb_append(&out, eol);
+                if (ok) ok = ini_sb_append_char(&out, '[');
+                if (ok) ok = ini_sb_append_sv(&out, sec->name);
+                if (ok) ok = ini_sb_append_char(&out, ']');
+                if (ok) ok = ini_sb_append_cstr(&out, eol);
             }
-            ini_emit_new(&out, config, sec->name, eol);
+            if (ok) ok = ini_emit_new(&out, config, sec->name, eol);
         }
 
-        // Write to a temporary file first, then replace the original
         SB tmp = zero;
-        sb_append(&tmp, filepath);
-        sb_append(&tmp, ".tmp");
-        sb_append_null(&tmp);
-
-        bool ok = fds_file_write_sb(tmp.items, &out) == 0;
+        if (ok)
+        {
+            ok = ini_sb_append_cstr(&tmp, filepath) &&
+                 ini_sb_append_cstr(&tmp, ".tmp") &&
+                 ini_sb_ensure(&tmp, 0);
+        }
+        if (ok)
+            ok = tmp.items != NULL && fds_file_write_sb(tmp.items, &out) == 0;
         if (ok)
         {
 #ifdef _WIN32
-            // fds_rename cannot replace an existing file on Windows
-            ok = MoveFileExA(tmp.items, filepath, MOVEFILE_REPLACE_EXISTING) != 0;
+            FDS_INTERNAL_ARENA_SCOPE();
+            wchar_t *wide_tmp = fds_internal_utf8_to_utf16(tmp.items);
+            wchar_t *wide_filepath = fds_internal_utf8_to_utf16(filepath);
+            ok = wide_tmp && wide_filepath &&
+                 MoveFileExW(wide_tmp, wide_filepath, MOVEFILE_REPLACE_EXISTING) != 0;
 #else
             ok = fds_rename(tmp.items, filepath) == 0;
 #endif
-            if (!ok)
-                fds_file_delete(tmp.items);
+            if (!ok) fds_file_delete(tmp.items);
         }
-
         sb_free(&tmp);
         sb_free(&held);
         sb_free(&out);
         sb_free(&src);
         return ok;
     }
+
 
     // INI parse fuctions End
     // ================================================================================================================
@@ -6578,20 +8972,28 @@ typedef struct
 
     usize fds_get_file_size(const char *filepath)
     {
-#if defined(_WIN32) || defined(_WIN64)
-        struct _stat64 st;
-        if (_stat64(filepath, &st) != 0)
-        {
-            return (usize)-1; // Error (file not found or not accessible)
-        }
+        if (!filepath || !*filepath)
+            return (usize)-1;
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(filepath);
+        if (!wide_path)
+            return (usize)-1;
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        BOOL ok = GetFileAttributesExW(wide_path, GetFileExInfoStandard, &info);
+        if (!ok)
+            return (usize)-1;
+        u64 size = ((u64)info.nFileSizeHigh << 32) | (u64)info.nFileSizeLow;
+        if (size > (u64)SIZE_MAX)
+            return (usize)-1;
+        return (usize)size;
 #else
         struct stat st;
-        if (stat(filepath, &st) != 0)
-        {
-            return (usize)-1; // Error
-        }
-#endif
+        if (stat(filepath, &st) != 0 || st.st_size < 0 ||
+            (u64)st.st_size > (u64)SIZE_MAX)
+            return (usize)-1;
         return (usize)st.st_size;
+#endif
     }
 
     s32 fds_file_read_to_arena(const char *filepath, FixedArena *arena,
@@ -6600,37 +9002,95 @@ typedef struct
         if (!filepath || !arena || !out_sv)
             return 1;
 
-        FILE *f = fopen(filepath, "rb");
-        if (!f)
+        FdsFile file = fds_file_open(filepath, FDS_FILE_READ);
+        if (!file.is_valid)
             return 1;
 
-        fseek(f, 0, SEEK_END);
-        long fsize = ftell(f);
-        fseek(f, 0, SEEK_SET);
-
-        if (fsize < 0)
+        s64 signed_size = fds_file_size(file);
+        if (signed_size < 0 || (u64)signed_size > (u64)SIZE_MAX - 1u)
         {
-            fclose(f);
+            fds_file_close(&file);
             return 1;
         }
 
-        /* We allocate memory in the arena (+1 for the null terminator, if you
-         * suddenly need it) */
-        char *buffer = (char *)fixed_arena_alloc(arena, (usize)fsize + 1);
-
-        usize read_bytes = fread(buffer, 1, (usize)fsize, f);
-        if (read_bytes != (usize)fsize && ferror(f))
+        usize file_size = (usize)signed_size;
+        FixedArenaMark mark = fixed_arena_mark(arena);
+        char *buffer = (char *)fixed_arena_alloc(arena, file_size + 1u);
+        if (!buffer)
         {
-            fclose(f);
+            fds_file_close(&file);
+            fixed_arena_restore(arena, mark);
             return 1;
         }
 
-        buffer[read_bytes] = '\0';
+        usize total_read = 0;
+        while (total_read < file_size)
+        {
+            usize n = fds_file_read(file, buffer + total_read,
+                                    file_size - total_read);
+            if (n == 0)
+                break;
+            total_read += n;
+        }
+        fds_file_close(&file);
 
-        out_sv->data = buffer;
-        out_sv->count = read_bytes;
+        if (total_read != file_size)
+        {
+            fixed_arena_restore(arena, mark);
+            return 1;
+        }
 
-        fclose(f);
+        buffer[file_size] = '\0';
+        *out_sv = sv_from_parts(buffer, file_size);
+        return 0;
+    }
+
+    s32 fds_file_read_to_growing_arena(const char *filepath, GrowingArena *arena,
+                                       SV *out_sv)
+    {
+        if (!filepath || !arena || !arena->first || !out_sv)
+            return 1;
+
+        FdsFile file = fds_file_open(filepath, FDS_FILE_READ);
+        if (!file.is_valid)
+            return 1;
+
+        s64 signed_size = fds_file_size(file);
+        if (signed_size < 0 || (u64)signed_size > (u64)SIZE_MAX - 1)
+        {
+            fds_file_close(&file);
+            return 1;
+        }
+
+        usize file_size = (usize)signed_size;
+        GrowingArenaMark mark = growing_arena_mark(arena);
+        char *buffer = (char *)growing_arena_alloc(arena, file_size + 1);
+        if (!buffer)
+        {
+            fds_file_close(&file);
+            growing_arena_restore(arena, mark);
+            return 1;
+        }
+
+        usize total_read = 0;
+        while (total_read < file_size)
+        {
+            usize n = fds_file_read(file, buffer + total_read,
+                                    file_size - total_read);
+            if (n == 0)
+                break;
+            total_read += n;
+        }
+        fds_file_close(&file);
+
+        if (total_read != file_size)
+        {
+            growing_arena_restore(arena, mark);
+            return 1;
+        }
+
+        buffer[file_size] = '\0';
+        *out_sv = sv_from_parts(buffer, file_size);
         return 0;
     }
 
@@ -6639,112 +9099,98 @@ typedef struct
         if (!filepath || !out_sb)
             return 1;
 
-        FILE *f = fopen(filepath, "rb");
-        if (!f)
+        FdsFile file = fds_file_open(filepath, FDS_FILE_READ);
+        if (!file.is_valid)
             return 1;
 
-        fseek(f, 0, SEEK_END);
-        long fsize = ftell(f);
-        fseek(f, 0, SEEK_SET);
-
-        if (fsize < 0)
+        s64 signed_size = fds_file_size(file);
+        if (signed_size < 0 || (u64)signed_size > (u64)SIZE_MAX - 1u)
         {
-            fclose(f);
+            fds_file_close(&file);
             return 1;
         }
 
-        /* We guarantee that SB will have enough space for the file */
-        sb_grow(out_sb, (usize)fsize + 1);
-
-        usize read_bytes = fread(out_sb->items + out_sb->count, 1, (usize)fsize, f);
-        if (read_bytes != (usize)fsize && ferror(f))
+        usize file_size = (usize)signed_size;
+        usize old_count = out_sb->count;
+        if (!sb_grow(out_sb, file_size))
         {
-            fclose(f);
+            fds_file_close(&file);
             return 1;
         }
 
-        out_sb->count += read_bytes;
+        usize total_read = 0;
+        while (total_read < file_size)
+        {
+            usize n = fds_file_read(file, out_sb->items + old_count + total_read,
+                                    file_size - total_read);
+            if (n == 0)
+                break;
+            total_read += n;
+        }
+        fds_file_close(&file);
+
+        if (total_read != file_size)
+        {
+            out_sb->count = old_count;
+            out_sb->items[old_count] = '\0';
+            return 1;
+        }
+
+        out_sb->count = old_count + file_size;
         out_sb->items[out_sb->count] = '\0';
-
-        fclose(f);
         return 0;
     }
 
     s32 fds_file_write_sv(const char *filepath, SV content)
     {
-        if (!filepath)
+        if (!filepath || (content.count > 0 && !content.data))
             return 1;
 
-        FILE *f = fopen(filepath, "wb");
-        if (!f)
+        FdsFile file = fds_file_open(filepath, FDS_FILE_WRITE | FDS_FILE_CREATE);
+        if (!file.is_valid)
             return 1;
 
-        if (content.count > 0 && content.data)
+        usize total_written = 0;
+        while (total_written < content.count)
         {
-            usize written = fwrite(content.data, 1, content.count, f);
-            if (written != content.count)
-            {
-                fclose(f);
-                return 1;
-            }
+            usize n = fds_file_write(file, content.data + total_written,
+                                    content.count - total_written);
+            if (n == 0)
+                break;
+            total_written += n;
         }
-
-        fclose(f);
-        return 0;
+        fds_file_close(&file);
+        return total_written == content.count ? 0 : 1;
     }
 
     s32 fds_file_append_sv(const char *filepath, SV content)
     {
-        if (!filepath)
+        if (!filepath || (content.count > 0 && !content.data))
+            return 1;
+        if (content.count == 0)
+            return 0;
+
+        FdsFile file = fds_file_open(filepath, FDS_FILE_WRITE | FDS_FILE_APPEND);
+        if (!file.is_valid)
             return 1;
 
-        FILE *f = fopen(filepath, "ab");
-        if (!f)
-            return 1;
-
-        if (content.count > 0 && content.data)
+        usize total_written = 0;
+        while (total_written < content.count)
         {
-            usize written = fwrite(content.data, 1, content.count, f);
-            if (written != content.count)
-            {
-                fclose(f);
-                return 1;
-            }
+            usize n = fds_file_write(file, content.data + total_written,
+                                    content.count - total_written);
+            if (n == 0)
+                break;
+            total_written += n;
         }
-
-        fclose(f);
-        return 0;
+        fds_file_close(&file);
+        return total_written == content.count ? 0 : 1;
     }
 
-    /* Returns 0 and writes the extension (no dot) to out_ext, or 1 if there is no
-     * extension */
-    s32 fds_path_extension(SV filepath, SV *out_ext)
-    {
-        if (!out_ext)
-            return 1;
-
-        usize dot_idx = sv_rfind_char(filepath, '.');
-        usize slash_idx = sv_rfind_char(filepath, '/');   /* For Linux/compiler paths */
-        usize bslash_idx = sv_rfind_char(filepath, '\\'); /* For Windows/Win32 API */
-
-        /* If there is no dot, or it is BEFORE the slash (for example, folder.a/file)
-         */
-        if (dot_idx == SIZE_MAX || (slash_idx != SIZE_MAX && dot_idx < slash_idx) ||
-            (bslash_idx != SIZE_MAX && dot_idx < bslash_idx))
-        {
-            *out_ext = sv_new();
-            return 1;
-        }
-
-        *out_ext =
-            sv_from_parts(filepath.data + dot_idx + 1, filepath.count - dot_idx - 1);
-        return 0;
-    }
     s32 fds_file_write_sb(const char *filepath, const SB *sb)
     {
         if (!filepath || !sb)
             return 1;
-        /* We use the existing logic through zero-copy conversion */
         return fds_file_write_sv(filepath, sb_to_sv(sb));
     }
 
@@ -6754,198 +9200,254 @@ typedef struct
             return 1;
         return fds_file_append_sv(filepath, sb_to_sv(sb));
     }
+    // Reads file metadata without losing sub-second timestamp precision.
+    s32 fds_file_stat(const char *path, FdsFileInfo *out_info)
+    {
+        if (!path || !*path || !out_info)
+            return 1;
+
+        FdsFileInfo info = zero;
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(path);
+        if (!wide_path)
+            return 1;
 
+        WIN32_FILE_ATTRIBUTE_DATA file_info;
+        BOOL ok = GetFileAttributesExW(wide_path, GetFileExInfoStandard, &file_info);
+        if (!ok)
+            return 1;
+
+        ULARGE_INTEGER size;
+        size.HighPart = file_info.nFileSizeHigh;
+        size.LowPart = file_info.nFileSizeLow;
+        info.size = (u64)size.QuadPart;
+        info.is_directory = (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        info.is_file = !info.is_directory;
+
+        ULARGE_INTEGER ticks;
+        ticks.LowPart = file_info.ftLastWriteTime.dwLowDateTime;
+        ticks.HighPart = file_info.ftLastWriteTime.dwHighDateTime;
+        const u64 epoch_offset = 116444736000000000ULL;
+        const u64 ticks_per_second = 10000000ULL;
+        if (ticks.QuadPart >= epoch_offset)
+        {
+            u64 delta = ticks.QuadPart - epoch_offset;
+            info.modified_sec = (s64)(delta / ticks_per_second);
+            info.modified_nsec = (u32)((delta % ticks_per_second) * 100ULL);
+        }
+        else
+        {
+            u64 delta = epoch_offset - ticks.QuadPart;
+            u64 whole_seconds = delta / ticks_per_second;
+            u64 remainder = delta % ticks_per_second;
+            if (remainder == 0)
+            {
+                info.modified_sec = -(s64)whole_seconds;
+                info.modified_nsec = 0;
+            }
+            else
+            {
+                info.modified_sec = -(s64)whole_seconds - 1;
+                info.modified_nsec = (u32)(1000000000ULL - remainder * 100ULL);
+            }
+        }
 #else
-#include <sys/stat.h>
+        struct stat st;
+        if (stat(path, &st) != 0 || st.st_size < 0)
+            return 1;
+        info.size = (u64)st.st_size;
+        info.is_file = S_ISREG(st.st_mode) != 0;
+        info.is_directory = S_ISDIR(st.st_mode) != 0;
+#if defined(__APPLE__)
+        info.modified_sec = (s64)st.st_mtimespec.tv_sec;
+        info.modified_nsec = (u32)st.st_mtimespec.tv_nsec;
+#else
+        info.modified_sec = (s64)st.st_mtim.tv_sec;
+        info.modified_nsec = (u32)st.st_mtim.tv_nsec;
 #endif
+#endif
+        *out_info = info;
+        return 0;
+    }
 
-    // Returns the time the file was last modified. Returns (time_t)-1 on error.
+    // Legacy second-resolution API retained for source compatibility.
     time_t fds_get_file_mtime(const char *path)
     {
-        if (path == NULL)
-        {
+        FdsFileInfo info;
+        if (fds_file_stat(path, &info) != 0)
             return (time_t)-1;
-        }
+        return (time_t)info.modified_sec;
+    }
 
 #ifdef _WIN32
-        WIN32_FILE_ATTRIBUTE_DATA file_info;
-
-        if (!GetFileAttributesExA(path, GetFileExInfoStandard, &file_info))
-        {
-            return (time_t)-1;
-        }
-
-        ULARGE_INTEGER ull;
-        ull.LowPart = file_info.ftLastWriteTime.dwLowDateTime;
-        ull.HighPart = file_info.ftLastWriteTime.dwHighDateTime;
-
-        /* FILETIME counts in 100-nanosecond intervals
-        dated January 1, 1601 (UTC).
-        time_t is usually counted in seconds since January 1, 1970 (UTC). */
-        const unsigned long long FILE_TIME_OFFSET = 116444736000000000ULL;
-
-        return (time_t)((ull.QuadPart - FILE_TIME_OFFSET) / 10000000ULL);
-#else
-        struct stat file_stat;
-
-        if (stat(path, &file_stat) != 0)
-        {
-            return (time_t)-1;
-        }
-
-        return file_stat.st_mtime;
-#endif
-    }
-#ifdef _WIN32
-    wchar_t *fds_win32_utf8_to_utf16(const char *utf8_str)
-    {
-        if (!utf8_str)
-            return NULL;
-
-        /* We find out the required size of the buffer */
-        s32 req_len = MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, NULL, 0);
-        if (req_len == 0)
-            return NULL;
-
-        /* We allocate memory */
-        wchar_t *wstr = (wchar_t *)FDS_MALLOC(req_len * sizeof(wchar_t));
-        if (!wstr)
-            return NULL;
-
-        /* We carry out the conversion */
-        MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, wstr, req_len);
-        return wstr;
-    }
     s32 fds_file_delete(const char *filepath)
     {
+        FDS_INTERNAL_ARENA_SCOPE();
         if (!filepath)
             return 1;
-        if (DeleteFileA(filepath) != 0)
-        {
-            return 0;
-        }
-        return 1;
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(filepath);
+        if (!wide_path)
+            return 1;
+        BOOL ok = DeleteFileW(wide_path);
+        return ok ? 0 : 1;
     }
 
     s32 fds_dir_delete(const char *dirpath)
     {
+        FDS_INTERNAL_ARENA_SCOPE();
         if (!dirpath)
             return 1;
-        if (RemoveDirectoryA(dirpath) != 0)
-        {
-            return 0;
-        }
-        return 1;
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(dirpath);
+        if (!wide_path)
+            return 1;
+        BOOL ok = RemoveDirectoryW(wide_path);
+        return ok ? 0 : 1;
     }
+
     s32 fds_dir_create(const char *dirpath)
     {
+        FDS_INTERNAL_ARENA_SCOPE();
         if (!dirpath)
             return 1;
-
-        /* CreateDirectoryA returns a non-zero value on success */
-        if (CreateDirectoryA(dirpath, NULL) != 0)
-        {
-            return 0;
-        }
-
-        /* If necessary, here you can check GetLastError() == ERROR_ALREADY_EXISTS,
-         * but in a strict paradigm, if it failed to create - it's an error. */
-        return 1;
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(dirpath);
+        if (!wide_path)
+            return 1;
+        BOOL ok = CreateDirectoryW(wide_path, NULL);
+        return ok ? 0 : 1;
     }
 
     s32 fds_rename(const char *oldpath, const char *newpath)
     {
+        FDS_INTERNAL_ARENA_SCOPE();
         if (!oldpath || !newpath)
             return 1;
-
-        /* MoveFileA works for both files and folders.
-         * Returns a non-zero value on success. */
-        if (MoveFileA(oldpath, newpath) != 0)
+        wchar_t *wide_old = fds_internal_utf8_to_utf16(oldpath);
+        if (!wide_old)
+            return 1;
+        wchar_t *wide_new = fds_internal_utf8_to_utf16(newpath);
+        if (!wide_new)
         {
-            return 0;
+            return 1;
         }
-
-        return 1;
+        BOOL ok = MoveFileW(wide_old, wide_new);
+        return ok ? 0 : 1;
     }
+
     s32 fds_file_exists(const char *filepath)
     {
+        FDS_INTERNAL_ARENA_SCOPE();
         if (!filepath)
             return 1;
-        DWORD attr = GetFileAttributesA(filepath);
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(filepath);
+        if (!wide_path)
+            return 1;
+        DWORD attr = GetFileAttributesW(wide_path);
         if (attr == INVALID_FILE_ATTRIBUTES)
             return 1;
-        /* If it's a directory, it's not a file */
         return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
     }
 
     s32 fds_dir_exists(const char *dirpath)
     {
+        FDS_INTERNAL_ARENA_SCOPE();
         if (!dirpath)
             return 1;
-        DWORD attr = GetFileAttributesA(dirpath);
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(dirpath);
+        if (!wide_path)
+            return 1;
+        DWORD attr = GetFileAttributesW(wide_path);
         if (attr == INVALID_FILE_ATTRIBUTES)
             return 1;
-        /* We check the flag of the directory */
         return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 0 : 1;
     }
 
+    typedef struct
+    {
+        WIN32_FIND_DATAW find_data;
+        char name_utf8[4 * MAX_PATH];
+    } FdsWinDirIterData;
+
     s32 fds_dir_iter_open(const char *dirpath, FdsDirIter *iter)
     {
-        if (!dirpath || !iter)
+        FDS_INTERNAL_ARENA_SCOPE();
+        if (!iter)
+            return 1;
+        memset(iter, 0, sizeof(*iter));
+        if (!dirpath || !*dirpath)
             return 1;
 
-        char search_path[MAX_PATH];
-        /* Windows FindFirstFile requires the format "C:\Folder\*" */
-        snprintf(search_path, sizeof(search_path), "%s\\*", dirpath);
-
-        WIN32_FIND_DATAA *fd =
-            (WIN32_FIND_DATAA *)FDS_MALLOC(sizeof(WIN32_FIND_DATAA));
-        if (!fd)
+        wchar_t *wide_path = fds_internal_utf8_to_utf16(dirpath);
+        if (!wide_path)
             return 1;
-
-        HANDLE hFind = FindFirstFileA(search_path, fd);
-        if (hFind == INVALID_HANDLE_VALUE)
+        usize len = wcslen(wide_path);
+        if (len > SIZE_MAX / sizeof(wchar_t) - 3u)
         {
-            FDS_FREE(fd);
+            return 1;
+        }
+        bool needs_sep = len > 0 && wide_path[len - 1] != L'\\' &&
+                         wide_path[len - 1] != L'/';
+        usize search_len = len + (needs_sep ? 1u : 0u) + 2u;
+        wchar_t *search_path = (wchar_t *)growing_arena_alloc_array(
+            fds_internal_arena_get(), search_len, sizeof(wchar_t));
+        if (!search_path)
+        {
+            return 1;
+        }
+        memcpy(search_path, wide_path, len * sizeof(wchar_t));
+        usize pos = len;
+        if (needs_sep)
+            search_path[pos++] = L'\\';
+        search_path[pos++] = L'*';
+        search_path[pos] = L'\0';
+
+        FdsWinDirIterData *data = (FdsWinDirIterData *)FDS_CALLOC(1, sizeof(*data));
+        if (!data)
+        {
+            return 1;
+        }
+        HANDLE handle = FindFirstFileW(search_path, &data->find_data);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            FDS_FREE(data);
             return 1;
         }
 
-        iter->internal_handle = hFind;
-        iter->internal_find_data = fd;
+        iter->internal_handle = handle;
+        iter->internal_find_data = data;
         iter->is_first = 1;
         return 0;
     }
 
     s32 fds_dir_iter_next(FdsDirIter *iter, SV *out_name, s32 *out_is_dir)
     {
-        if (!iter || !out_name)
+        if (!iter || !out_name || !iter->internal_handle ||
+            iter->internal_handle == INVALID_HANDLE_VALUE || !iter->internal_find_data)
             return 1;
+        *out_name = SV_NULL;
 
-        HANDLE hFind = (HANDLE)iter->internal_handle;
-        WIN32_FIND_DATAA *fd = (WIN32_FIND_DATAA *)iter->internal_find_data;
-
-        if (!iter->is_first)
+        HANDLE handle = (HANDLE)iter->internal_handle;
+        FdsWinDirIterData *data = (FdsWinDirIterData *)iter->internal_find_data;
+        for (;;)
         {
-            if (!FindNextFileA(hFind, fd))
+            if (!iter->is_first && !FindNextFileW(handle, &data->find_data))
                 return 1;
-        }
-        iter->is_first = 0;
+            iter->is_first = 0;
+            const wchar_t *name = data->find_data.cFileName;
+            if (wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0)
+                continue;
 
-        /* Skip system navigation directories "." and ".." */
-        while (strcmp(fd->cFileName, ".") == 0 || strcmp(fd->cFileName, "..") == 0)
-        {
-            if (!FindNextFileA(hFind, fd))
+            int converted = WideCharToMultiByte(CP_UTF8, 0, name, -1,
+                                                data->name_utf8,
+                                                (int)sizeof(data->name_utf8),
+                                                NULL, NULL);
+            if (converted <= 0)
                 return 1;
+            *out_name = sv_from_cstr(data->name_utf8);
+            if (out_is_dir)
+                *out_is_dir = (data->find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+            return 0;
         }
-
-        *out_name = sv_from_cstr(fd->cFileName);
-
-        if (out_is_dir)
-        {
-            *out_is_dir = (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-        }
-        return 0;
     }
 
     void fds_dir_iter_close(FdsDirIter *iter)
@@ -6953,15 +9455,9 @@ typedef struct
         if (!iter)
             return;
         if (iter->internal_handle && iter->internal_handle != INVALID_HANDLE_VALUE)
-        {
             FindClose((HANDLE)iter->internal_handle);
-        }
-        if (iter->internal_find_data)
-        {
-            FDS_FREE(iter->internal_find_data);
-        }
-        iter->internal_handle = NULL;
-        iter->internal_find_data = NULL;
+        FDS_FREE(iter->internal_find_data);
+        memset(iter, 0, sizeof(*iter));
     }
 
 #else // UNIX
@@ -6974,33 +9470,21 @@ typedef struct
     {
         if (!filepath)
             return 1;
-        /* unlink() returns 0 on success */
-        if (unlink(filepath) == 0)
-        {
-            return 0;
-        }
-        return 1;
+        return unlink(filepath) == 0 ? 0 : 1;
     }
 
     s32 fds_dir_delete(const char *dirpath)
     {
         if (!dirpath)
             return 1;
-        /* rmdir() returns 0 on success */
-        if (rmdir(dirpath) == 0)
-        {
-            return 0;
-        }
-        return 1;
+        return rmdir(dirpath) == 0 ? 0 : 1;
     }
 
     s32 fds_dir_create(const char *dirpath)
     {
         if (!dirpath)
             return 1;
-        if (mkdir(dirpath, 0755) == 0)
-            return 0;
-        return 1;
+        return mkdir(dirpath, 0755) == 0 ? 0 : 1;
     }
 
     s32 fds_rename(const char *oldpath, const char *newpath)
@@ -7032,52 +9516,47 @@ typedef struct
 
     s32 fds_dir_iter_open(const char *dirpath, FdsDirIter *iter)
     {
-        if (!dirpath || !iter)
+        if (!iter)
+            return 1;
+        memset(iter, 0, sizeof(*iter));
+        if (!dirpath || !*dirpath)
             return 1;
 
         DIR *d = opendir(dirpath);
         if (!d)
             return 1;
-
-        memset(iter, 0, sizeof(*iter));
         iter->internal_handle = d;
-        iter->internal_find_data = fds_strdup(dirpath);
         return 0;
     }
 
     s32 fds_dir_iter_next(FdsDirIter *iter, SV *out_name, s32 *out_is_dir)
     {
-        if (!iter || !out_name)
+        if (!iter || !out_name || !iter->internal_handle)
             return 1;
+        *out_name = SV_NULL;
 
         DIR *d = (DIR *)iter->internal_handle;
         struct dirent *dir;
-
         while ((dir = readdir(d)) != NULL)
         {
             if (strcmp(dir->d_name, ".") == 0 || strcmp(dir->d_name, "..") == 0)
-            {
-                continue; /* We skip it */
-            }
+                continue;
 
             *out_name = sv_from_cstr(dir->d_name);
-
             if (out_is_dir)
             {
-                s32 is_dir = (dir->d_type == DT_DIR);
+                s32 is_dir = (dir->d_type == DT_DIR) ? 1 : 0;
                 if (dir->d_type == DT_UNKNOWN || dir->d_type == DT_LNK)
                 {
-                    const char *base = (const char *)iter->internal_find_data;
-                    char full[2048];
-                    snprintf(full, sizeof(full), "%s/%s", base ? base : ".", dir->d_name);
                     struct stat st;
-                    is_dir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+                    is_dir = (fstatat(dirfd(d), dir->d_name, &st, 0) == 0 &&
+                              S_ISDIR(st.st_mode)) ? 1 : 0;
                 }
                 *out_is_dir = is_dir;
             }
             return 0;
         }
-        return 1; /* Items have run out */
+        return 1;
     }
 
     void fds_dir_iter_close(FdsDirIter *iter)
@@ -7085,15 +9564,9 @@ typedef struct
         if (!iter)
             return;
         if (iter->internal_handle)
-        {
             closedir((DIR *)iter->internal_handle);
-        }
-        if (iter->internal_find_data)
-        {
-            FDS_FREE(iter->internal_find_data);
-        }
-        iter->internal_handle = NULL;
-        iter->internal_find_data = NULL;
+        FDS_FREE(iter->internal_find_data);
+        memset(iter, 0, sizeof(*iter));
     }
 #endif
 
@@ -7104,8 +9577,9 @@ typedef struct
             return 1;
 
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         /* We convert the path to UTF-16 so that the Cyrillic alphabet works */
-        wchar_t *wpath = fds_win32_utf8_to_utf16(filepath);
+        wchar_t *wpath = fds_internal_utf8_to_utf16(filepath);
         if (!wpath)
             return 1;
 
@@ -7114,7 +9588,6 @@ typedef struct
         SetFileAttributesW(wpath, FILE_ATTRIBUTE_NORMAL);
 
         s32 result = (DeleteFileW(wpath) != 0) ? 0 : 1;
-        FDS_FREE(wpath);
         return result;
 #else
         /* In Linux/POSIX, everything is much easier, because the system natively
@@ -7126,6 +9599,9 @@ typedef struct
     {
         if (!dirpath)
             return 1;
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+#endif
 
         FdsDirIter iter;
         /* Open the folder iterator */
@@ -7154,6 +9630,12 @@ typedef struct
 
             /* We convert SB into a classic C-string for further transmission */
             char *path_cstr = sb_to_cstr(&full_path);
+            if (!path_cstr)
+            {
+                has_errors = 1;
+                sb_free(&full_path);
+                continue;
+            }
 
             if (is_dir)
             {
@@ -7181,13 +9663,12 @@ typedef struct
  * Let's apply the Wide-API for Windows so that the Cyrillic alphabet in the
  * name of the folder itself also works. */
 #ifdef _WIN32
-        wchar_t *wdir = fds_win32_utf8_to_utf16(dirpath);
+        wchar_t *wdir = fds_internal_utf8_to_utf16(dirpath);
         if (!wdir)
             return 1;
 
         SetFileAttributesW(wdir, FILE_ATTRIBUTE_NORMAL);
         s32 dir_result = (RemoveDirectoryW(wdir) != 0) ? 0 : 1;
-        FDS_FREE(wdir);
 
         return (has_errors == 0 && dir_result == 0) ? 0 : 1;
 #else
@@ -7631,21 +10112,9 @@ typedef struct
         if (!a || !alloc_owned(a))
             return NULL;
 
-        block_header *h = NULL;
-        block_header **indirect = (block_header **)&a->tmp_free;
-
-        while (*indirect)
-        {
-            if ((*indirect)->size >= size)
-            {
-                h = *indirect;
-                *indirect = h->next;
-                if (*indirect)
-                    (*indirect)->prev = NULL;
-                break;
-            }
-            indirect = &(*indirect)->next;
-        }
+        block_header *h = (block_header *)a->tmp_free;
+        while (h && h->size < size)
+            h = h->next;
 
         if (!h)
         {
@@ -7655,8 +10124,8 @@ typedef struct
         }
         else
         {
-            h->size = size;
-            h->owner = a;
+            /* Preserve the block's actual capacity for future reuse. */
+            list_remove((block_header **)&a->tmp_free, h);
         }
 
         h->is_tmp = 1;
@@ -7702,21 +10171,9 @@ typedef struct
         if (!a || !alloc_owned(a))
             return NULL;
 
-        block_header *h = NULL;
-        block_header **indirect = (block_header **)&a->tmp_free;
-
-        while (*indirect)
-        {
-            if ((*indirect)->size >= size)
-            {
-                h = *indirect;
-                *indirect = h->next;
-                if (*indirect)
-                    (*indirect)->prev = NULL;
-                break;
-            }
-            indirect = &(*indirect)->next;
-        }
+        block_header *h = (block_header *)a->tmp_free;
+        while (h && h->size < size)
+            h = h->next;
 
         s32 new_block_created = 0;
         if (!h)
@@ -7728,8 +10185,8 @@ typedef struct
         }
         else
         {
-            h->size = size;
-            h->owner = a;
+            /* Preserve the block's actual capacity for future reuse. */
+            list_remove((block_header **)&a->tmp_free, h);
         }
 
         h->is_tmp = 1;
@@ -7778,6 +10235,10 @@ typedef struct
     {
         if (!a)
             return;
+
+        /* Scratch blocks belong to the allocator active at arena creation. */
+        if (a == fds_internal_arena_owner && alloc_owned(a))
+            fds_internal_arena_destroy();
 
         // Apply pending transfers / forwarded frees first so they are accounted
         // (and freed) like everything else. Destroying from a thread other than the
@@ -7838,9 +10299,7 @@ typedef struct
         if (tls_current_allocator == NULL)
         {
             if (tls_default_allocator == NULL)
-            {
                 tls_default_allocator = fds_allocator_create();
-            }
             return tls_default_allocator;
         }
         return tls_current_allocator;
@@ -7962,29 +10421,32 @@ typedef struct
 
     void fds_allocator_push(fds_allocator *a)
     {
-        if (tls_alloc_stack_depth < FDS_MAX_ALLOC_STACK)
+        if (tls_alloc_stack_depth >= FDS_MAX_ALLOC_STACK)
         {
-            tls_alloc_stack[tls_alloc_stack_depth++] = tls_current_allocator;
+            fds_log(FERROR, "Allocator context stack overflow (max %d)",
+                    FDS_MAX_ALLOC_STACK);
+            return;
         }
+        tls_alloc_stack[tls_alloc_stack_depth++] = tls_current_allocator;
         tls_current_allocator = a;
     }
 
     void fds_allocator_pop(void)
     {
-        if (tls_alloc_stack_depth > 0)
+        if (tls_alloc_stack_depth <= 0)
         {
-            tls_current_allocator = tls_alloc_stack[--tls_alloc_stack_depth];
+            fds_log(FERROR, "Allocator context stack underflow");
+            return;
         }
-        else
-        {
-            tls_current_allocator = NULL;
-        }
+        tls_current_allocator = tls_alloc_stack[--tls_alloc_stack_depth];
     }
 
     usize fds_allocator_live_blocks_count(fds_allocator *a)
     {
         if (!a)
             a = fds_allocator_current();
+        if (!a)
+            return 0;
         if (alloc_owned(a))
             alloc_drain_inbox(a);
         return a->live_blocks_count;
@@ -7995,7 +10457,7 @@ typedef struct
     {
         if (!a)
             a = fds_allocator_current();
-        if (!out_stats)
+        if (!a || !out_stats)
             return;
 
         out_stats->alloc_count = a->stats_alloc_count;
@@ -8034,88 +10496,182 @@ typedef struct
     }
 #endif
 
-    static char *fds_shell_quote(const char *arg)
+    static bool fds_cmd_size_add(usize *total, usize amount)
+    {
+        if (amount > SIZE_MAX - *total)
+            return false;
+        *total += amount;
+        return true;
+    }
+
+    /* Returns the number of bytes needed for one quoted argument, excluding NUL. */
+    static bool fds_cmd_quoted_size(const char *arg, usize *out_size)
     {
         if (!arg)
             arg = "";
 
+        usize size = 2;
 #ifdef _WIN32
-        usize extra = 2;
-        for (const char *p = arg; *p; ++p)
+        const char *p = arg;
+        while (*p)
         {
-            if (*p == '"')
-                extra++;
-        }
-        usize n = strlen(arg);
-        char *out = (char *)FDS_MALLOC(n + extra + 1);
-        if (!out)
-            return NULL;
-        char *w = out;
-        *w++ = '"';
-        for (const char *p = arg; *p; ++p)
-        {
-            if (*p == '"')
-                *w++ = '"';
-            *w++ = *p;
-        }
-        *w++ = '"';
-        *w = '\0';
-        return out;
-#else
-        usize extra = 2;
-        for (const char *p = arg; *p; ++p)
-        {
-            if (*p == '\'')
-                extra += 3;
-        }
-        usize n = strlen(arg);
-        char *out = (char *)FDS_MALLOC(n + extra + 1);
-        if (!out)
-            return NULL;
-        char *w = out;
-        *w++ = '\'';
-        for (const char *p = arg; *p; ++p)
-        {
-            if (*p == '\'')
+            if (*p == '\\')
             {
-                memcpy(w, "'\\''", 4);
-                w += 4;
+                usize slashes = 0;
+                while (*p == '\\')
+                {
+                    if (slashes == SIZE_MAX)
+                        return false;
+                    ++slashes;
+                    ++p;
+                }
+                if (*p == '"')
+                {
+                    if (slashes > (SIZE_MAX - 2) / 2 ||
+                        !fds_cmd_size_add(&size, slashes * 2 + 2))
+                        return false;
+                    ++p;
+                }
+                else if (*p == '\0')
+                {
+                    if (slashes > SIZE_MAX / 2 ||
+                        !fds_cmd_size_add(&size, slashes * 2))
+                        return false;
+                }
+                else
+                {
+                    if (!fds_cmd_size_add(&size, slashes + 1))
+                        return false;
+                    ++p;
+                }
+            }
+            else if (*p == '"')
+            {
+                if (!fds_cmd_size_add(&size, 2))
+                    return false;
+                ++p;
             }
             else
             {
-                *w++ = *p;
+                if (!fds_cmd_size_add(&size, 1))
+                    return false;
+                ++p;
             }
         }
-        *w++ = '\'';
-        *w = '\0';
-        return out;
-#endif
-    }
-
-    char *fds_cmd_render(const StringArray *cmd)
-    {
-        if (!cmd || cmd->size == 0)
-            return fds_strdup("");
-
-        StringArray quoted = zero;
-        for (usize i = 0; i < cmd->size; ++i)
+#else
+        for (const char *p = arg; *p; ++p)
         {
-            char *q = fds_shell_quote(cmd->data[i]);
-            if (!q)
-            {
-                sa_free(&quoted);
-                return NULL;
-            }
-            sa_push(&quoted, q);
-            FDS_FREE(q);
+            if (!fds_cmd_size_add(&size, (*p == '\'') ? 4 : 1))
+                return false;
         }
-
-        char *joined = sa_join(&quoted, " ");
-        sa_free(&quoted);
-        return joined;
+#endif
+        *out_size = size;
+        return true;
     }
 
-    fds_cmd_result fds_cmd_run_sa(const StringArray *cmd)
+    /* Writes one quoted argument and returns the first byte after it. */
+    static char *fds_cmd_write_quoted(char *out, const char *arg)
+    {
+        if (!arg)
+            arg = "";
+#ifdef _WIN32
+        *out++ = '"';
+        const char *p = arg;
+        while (*p)
+        {
+            if (*p == '\\')
+            {
+                usize slashes = 0;
+                while (*p == '\\')
+                {
+                    ++slashes;
+                    ++p;
+                }
+                if (*p == '"')
+                {
+                    for (usize i = 0; i < slashes * 2 + 1; ++i)
+                        *out++ = '\\';
+                    *out++ = '"';
+                    ++p;
+                }
+                else if (*p == '\0')
+                {
+                    for (usize i = 0; i < slashes * 2; ++i)
+                        *out++ = '\\';
+                }
+                else
+                {
+                    for (usize i = 0; i < slashes; ++i)
+                        *out++ = '\\';
+                    *out++ = *p++;
+                }
+            }
+            else if (*p == '"')
+            {
+                *out++ = '\\';
+                *out++ = '"';
+                ++p;
+            }
+            else
+                *out++ = *p++;
+        }
+        *out++ = '"';
+#else
+        *out++ = '\'';
+        for (const char *p = arg; *p; ++p)
+        {
+            if (*p == '\'')
+            {
+                memcpy(out, "'\\''", 4);
+                out += 4;
+            }
+            else
+                *out++ = *p;
+        }
+        *out++ = '\'';
+#endif
+        return out;
+    }
+
+    char *fds_cmd_render(const FdsCmd *cmd)
+    {
+        if (cmd && cmd->size > 0 && !cmd->data)
+            return NULL;
+
+        usize total = 0;
+        if (cmd)
+        {
+            for (usize i = 0; i < cmd->size; ++i)
+            {
+                usize quoted_size;
+                if (!fds_cmd_quoted_size(cmd->data[i], &quoted_size) ||
+                    !fds_cmd_size_add(&total, quoted_size) ||
+                    (i + 1 < cmd->size && !fds_cmd_size_add(&total, 1)))
+                    return NULL;
+            }
+        }
+
+        if (total == SIZE_MAX)
+            return NULL;
+        char *result = (char *)FDS_MALLOC(total + 1);
+        if (!result)
+            return NULL;
+
+        char *out = result;
+        if (cmd)
+        {
+            for (usize i = 0; i < cmd->size; ++i)
+            {
+                if (i > 0)
+                    *out++ = ' ';
+                out = fds_cmd_write_quoted(out, cmd->data[i]);
+            }
+        }
+        *out = '\0';
+        return result;
+    }
+
+    fds_cmd_result fds_cmd_run_sa(const FdsCmd *cmd)
     {
         char *line = fds_cmd_render(cmd);
         if (!line)
@@ -8135,6 +10691,7 @@ typedef struct
             return false;
 
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         wchar_t *wcmd = fds_internal_utf8_to_utf16(cmd_utf8);
         if (!wcmd)
             return false;
@@ -8145,7 +10702,6 @@ typedef struct
 
         bool success = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL,
                                       &si, &pi) != 0;
-        FDS_FREE(wcmd);
 
         if (!success)
             return false;
@@ -8154,7 +10710,10 @@ typedef struct
         CloseHandle(pi.hThread);
         return true;
 #else
+        pthread_mutex_lock(&fds_spawn_mutex);
         pid_t pid = fork();
+        if (pid != 0)
+            pthread_mutex_unlock(&fds_spawn_mutex);
         if (pid < 0)
             return false;
         if (pid == 0)
@@ -8167,42 +10726,100 @@ typedef struct
 #endif
     }
 
+    static bool fds_file_info_is_newer(const FdsFileInfo *a,
+                                       const FdsFileInfo *b)
+    {
+        return a->modified_sec > b->modified_sec ||
+               (a->modified_sec == b->modified_sec &&
+                a->modified_nsec > b->modified_nsec);
+    }
+
     s32 fds_needs_rebuild(const char *output_path, const char *input_path)
     {
         if (!output_path || !input_path)
             return -1;
 
-        time_t in_mtime = fds_get_file_mtime(input_path);
-        if (in_mtime == (time_t)-1)
+        FdsFileInfo input_info;
+        if (fds_file_stat(input_path, &input_info) != 0)
             return -1;
 
-        time_t out_mtime = fds_get_file_mtime(output_path);
-        if (out_mtime == (time_t)-1)
+        FdsFileInfo output_info;
+        if (fds_file_stat(output_path, &output_info) != 0)
             return 1;
 
-        return in_mtime > out_mtime ? 1 : 0;
+        return fds_file_info_is_newer(&input_info, &output_info) ? 1 : 0;
     }
 
     s32 fds_needs_rebuild_many(const char *output_path, const char *const *inputs,
                                usize input_count)
     {
-        if (!output_path || !inputs)
+        if (!output_path || (input_count > 0 && !inputs))
             return -1;
 
-        time_t out_mtime = fds_get_file_mtime(output_path);
-        s32 out_missing = (out_mtime == (time_t)-1);
+        // A missing output always needs to be generated, even with no inputs.
+        FdsFileInfo output_info;
+        if (fds_file_stat(output_path, &output_info) != 0)
+            return 1;
 
         for (usize i = 0; i < input_count; ++i)
         {
             if (!inputs[i])
                 return -1;
-            time_t in_mtime = fds_get_file_mtime(inputs[i]);
-            if (in_mtime == (time_t)-1)
+            FdsFileInfo input_info;
+            if (fds_file_stat(inputs[i], &input_info) != 0)
                 return -1;
-            if (out_missing || in_mtime > out_mtime)
+            if (fds_file_info_is_newer(&input_info, &output_info))
                 return 1;
         }
         return 0;
+    }
+
+    s32 fds_needs_rebuild_many_sv(SV output_path, const SV *inputs,
+                                  usize input_count)
+    {
+        if (output_path.count == 0 || !output_path.data ||
+            (input_count > 0 && !inputs))
+            return -1;
+
+        char *output_cstr = sv_to_cstr(output_path);
+        if (!output_cstr)
+            return -1;
+
+        s32 result = 1;
+        FdsFileInfo output_info;
+        if (fds_file_stat(output_cstr, &output_info) == 0)
+        {
+            result = 0;
+            for (usize i = 0; i < input_count; ++i)
+            {
+                if (inputs[i].count == 0 || !inputs[i].data)
+                {
+                    result = -1;
+                    break;
+                }
+                char *input_cstr = sv_to_cstr(inputs[i]);
+                if (!input_cstr)
+                {
+                    result = -1;
+                    break;
+                }
+                FdsFileInfo input_info;
+                bool stat_ok = fds_file_stat(input_cstr, &input_info) == 0;
+                FDS_FREE(input_cstr);
+                if (!stat_ok)
+                {
+                    result = -1;
+                    break;
+                }
+                if (fds_file_info_is_newer(&input_info, &output_info))
+                {
+                    result = 1;
+                    break;
+                }
+            }
+        }
+        FDS_FREE(output_cstr);
+        return result;
     }
 
     s32 fds_mkdir_if_not_exists(const char *dirpath)
@@ -8338,6 +10955,7 @@ typedef struct
     static void fds_restart_self(s32 argc, char **argv, const char *binary_path)
     {
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         StringArray restart = zero;
         sa_push(&restart, binary_path);
         for (s32 i = 1; i < argc; ++i)
@@ -8358,7 +10976,6 @@ typedef struct
         PROCESS_INFORMATION pi = zero;
         BOOL ok =
             CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
-        FDS_FREE(wcmd);
         if (!ok)
         {
             fds_log(FERROR, "failed to restart %s", binary_path);
@@ -8500,9 +11117,8 @@ typedef struct
 
         s32 code = fn(arg);
 
-        // Per-thread cleanup. Order matters: the temp arena's buffer belongs to the
-        // thread's default allocator, so it must go first.
-        temp_arena_destroy();
+        // Release per-thread scratch storage before cleaning up its allocator.
+        fds_thread_cleanup();
         if (g_state.log_file)
         {
             fclose(g_state.log_file);
@@ -8551,6 +11167,11 @@ typedef struct
         usize stack_size = opts ? opts->stack_size : 0;
 
 #ifdef _WIN32
+        if (stack_size > (usize)UINT_MAX)
+        {
+            free(ctx);
+            return false;
+        }
         uptr h = (uptr)_beginthreadex(NULL, (unsigned)stack_size, fds_thread_entry,
                                       ctx, 0, NULL);
         if (h == 0)
@@ -8561,10 +11182,23 @@ typedef struct
         t->handle = h;
 #else
         pthread_attr_t attr;
-        pthread_attr_init(&attr);
+        s32 rc = pthread_attr_init(&attr);
+        if (rc != 0)
+        {
+            free(ctx);
+            return false;
+        }
         if (stack_size > 0)
-            pthread_attr_setstacksize(&attr, stack_size);
-        s32 rc = pthread_create(&t->handle, &attr, fds_thread_entry, ctx);
+        {
+            rc = pthread_attr_setstacksize(&attr, stack_size);
+            if (rc != 0)
+            {
+                pthread_attr_destroy(&attr);
+                free(ctx);
+                return false;
+            }
+        }
+        rc = pthread_create(&t->handle, &attr, fds_thread_entry, ctx);
         pthread_attr_destroy(&attr);
         if (rc != 0)
         {
@@ -8585,8 +11219,11 @@ typedef struct
         if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0)
             return false;
         DWORD code = 0;
-        GetExitCodeThread(h, &code);
+        BOOL got_code = GetExitCodeThread(h, &code);
         CloseHandle(h);
+        t->is_valid = false;
+        if (!got_code)
+            return false;
         if (out_exit_code)
             *out_exit_code = (s32)code;
 #else
@@ -8605,7 +11242,8 @@ typedef struct
         if (!t || !t->is_valid)
             return false;
 #ifdef _WIN32
-        CloseHandle((HANDLE)t->handle);
+        if (!CloseHandle((HANDLE)t->handle))
+            return false;
 #else
         if (pthread_detach(t->handle) != 0)
             return false;
@@ -9021,27 +11659,77 @@ typedef struct
         if (!p)
             return FDS_PATH_ERR_EMPTY;
         style = fds_path_resolve_style(style);
-
-        if (style == FDS_PATH_POSIX && p->kind != FDS_PATH_RELATIVE &&
-            p->kind != FDS_PATH_ROOTED)
+        if (style != FDS_PATH_POSIX && style != FDS_PATH_WINDOWS)
             return FDS_PATH_ERR_BAD_KIND;
-        if (p->kind == FDS_PATH_UNC && p->parts.size < 2)
-            return FDS_PATH_ERR_BAD_UNC;
 
-        usize total = 4; // drive or UNC prefix and '\0'
+        bool win = style == FDS_PATH_WINDOWS;
+        usize prefix_units = 0;
+        switch (p->kind)
+        {
+        case FDS_PATH_RELATIVE:
+            if (p->drive != 0)
+                return FDS_PATH_ERR_BAD_KIND;
+            break;
+        case FDS_PATH_ROOTED:
+            if (p->drive != 0)
+                return FDS_PATH_ERR_BAD_KIND;
+            prefix_units = 1;
+            break;
+        case FDS_PATH_DRIVE_RELATIVE:
+            if (!win || p->drive < 'A' || p->drive > 'Z')
+                return FDS_PATH_ERR_BAD_KIND;
+            prefix_units = 2;
+            break;
+        case FDS_PATH_DRIVE_ABSOLUTE:
+            if (!win || p->drive < 'A' || p->drive > 'Z')
+                return FDS_PATH_ERR_BAD_KIND;
+            prefix_units = 3;
+            break;
+        case FDS_PATH_UNC:
+            if (!win || p->drive != 0)
+                return FDS_PATH_ERR_BAD_KIND;
+            if (p->parts.size < 2)
+                return FDS_PATH_ERR_BAD_UNC;
+            prefix_units = 2;
+            break;
+        default:
+            return FDS_PATH_ERR_BAD_KIND;
+        }
+
+        usize total_units = prefix_units;
         for (usize i = 0; i < p->parts.size; i++)
         {
-            const char *name = p->parts.data[i];
+            const char *name = p->parts.data ? p->parts.data[i] : NULL;
+            if (!name)
+                return FDS_PATH_ERR_EMPTY;
             FdsPathError err = fds_path_validate_name(name, style);
             if (err != FDS_PATH_OK)
                 return err;
-            total += 1 + (style == FDS_PATH_WINDOWS ? fds_path_utf16_len(name)
-                                                    : strlen(name));
+            if (p->kind == FDS_PATH_UNC && i < 2 &&
+                (!strcmp(name, ".") || !strcmp(name, "..")))
+                return FDS_PATH_ERR_BAD_UNC;
+
+            usize name_units = win ? fds_path_utf16_len(name) : strlen(name);
+            if (name_units > SIZE_MAX - total_units)
+                return FDS_PATH_ERR_TOO_LONG;
+            total_units += name_units;
+            if (i > 0)
+            {
+                if (total_units == SIZE_MAX)
+                    return FDS_PATH_ERR_TOO_LONG;
+                total_units++;
+            }
         }
 
-        usize max = style == FDS_PATH_WINDOWS ? FDS_PATH_WINDOWS_MAX
-                                              : FDS_PATH_POSIX_MAX;
-        return total > max ? FDS_PATH_ERR_TOO_LONG : FDS_PATH_OK;
+        // An empty relative path is formatted as ".". Limits include the NUL.
+        if (p->parts.size == 0 && prefix_units == 0)
+            total_units = 1;
+        if (total_units == SIZE_MAX)
+            return FDS_PATH_ERR_TOO_LONG;
+        total_units++;
+
+        usize max_units = win ? FDS_PATH_WINDOWS_MAX : FDS_PATH_POSIX_MAX;
+        return total_units > max_units ? FDS_PATH_ERR_TOO_LONG : FDS_PATH_OK;
     }
 
     FdsPathError fds_path_check(const char *str, FdsPathStyle style)
@@ -9087,41 +11775,87 @@ typedef struct
         if (!p)
             return NULL;
         style = fds_path_resolve_style(style);
+        if (fds_path_validate(p, style) != FDS_PATH_OK)
+            return NULL;
+
         bool win = style == FDS_PATH_WINDOWS;
         char sep = win ? '\\' : '/';
+        usize prefix_bytes = 0;
+        switch (p->kind)
+        {
+        case FDS_PATH_ROOTED:
+            prefix_bytes = 1;
+            break;
+        case FDS_PATH_DRIVE_RELATIVE:
+            prefix_bytes = 2;
+            break;
+        case FDS_PATH_DRIVE_ABSOLUTE:
+            prefix_bytes = 3;
+            break;
+        case FDS_PATH_UNC:
+            prefix_bytes = 2;
+            break;
+        default:
+            break;
+        }
 
-        if (!win && p->kind != FDS_PATH_RELATIVE && p->kind != FDS_PATH_ROOTED)
-            return NULL;
-        // A component must not turn into something else in the target style.
+        usize total_bytes = prefix_bytes;
         for (usize i = 0; i < p->parts.size; i++)
         {
-            if (strpbrk(p->parts.data[i], win ? "\\/:" : "/"))
+            usize len = strlen(p->parts.data[i]);
+            if (len > SIZE_MAX - total_bytes)
                 return NULL;
+            total_bytes += len;
+            if (i > 0)
+            {
+                if (total_bytes == SIZE_MAX)
+                    return NULL;
+                total_bytes++;
+            }
         }
+        if (p->parts.size == 0 && prefix_bytes == 0)
+            total_bytes = 1; /* "." */
+        if (total_bytes == SIZE_MAX)
+            return NULL;
+        total_bytes++; /* NUL */
 
-        SB sb = sb_new();
-        if (p->kind == FDS_PATH_ROOTED)
-            sb_append_char(&sb, sep);
-        else if (p->kind == FDS_PATH_UNC)
-            sb_append(&sb, "\\\\");
-        else if (p->drive)
+        char *result = (char *)FDS_MALLOC(total_bytes);
+        if (!result)
+            return NULL;
+        char *dst = result;
+        switch (p->kind)
         {
-            sb_append_char(&sb, p->drive);
-            sb_append_char(&sb, ':');
-            if (p->kind == FDS_PATH_DRIVE_ABSOLUTE)
-                sb_append_char(&sb, sep);
+        case FDS_PATH_ROOTED:
+            *dst++ = sep;
+            break;
+        case FDS_PATH_DRIVE_RELATIVE:
+            *dst++ = p->drive;
+            *dst++ = ':';
+            break;
+        case FDS_PATH_DRIVE_ABSOLUTE:
+            *dst++ = p->drive;
+            *dst++ = ':';
+            *dst++ = sep;
+            break;
+        case FDS_PATH_UNC:
+            *dst++ = '\\';
+            *dst++ = '\\';
+            break;
+        default:
+            break;
         }
-
+        if (p->parts.size == 0 && prefix_bytes == 0)
+            *dst++ = '.';
         for (usize i = 0; i < p->parts.size; i++)
         {
             if (i > 0)
-                sb_append_char(&sb, sep);
-            sb_append(&sb, p->parts.data[i]);
+                *dst++ = sep;
+            usize len = strlen(p->parts.data[i]);
+            memcpy(dst, p->parts.data[i], len);
+            dst += len;
         }
-
-        if (sb.count == 0)
-            sb_append_char(&sb, '.');
-        return sb_to_cstr(&sb);
+        *dst = '\0';
+        return result;
     }
 
     bool fds_path_push(FdsPath *p, const char *name)
@@ -9810,6 +12544,166 @@ typedef struct
         return str ? fds_hash_data(hash, str, strlen(str)) : 0;
     }
 
+    //=======================================================
+    //                 CHECKSUM IMPLEMENTATION
+    //=======================================================
+
+#define FDS_CRC32_POLY  0xEDB88320U
+#define FDS_CRC32C_POLY 0x82F63B78U
+#define FDS_ADLER32_BASE 65521U
+#define FDS_ADLER32_NMAX 5552U
+
+    static u32 fds_checksum_crc32_table[256];
+    static u32 fds_checksum_crc32c_table[256];
+    static FdsOnce fds_checksum_tables_once = FDS_ONCE_INIT;
+
+    static void fds_checksum_build_tables(void)
+    {
+        for (u32 i = 0; i < 256; ++i)
+        {
+            u32 crc32 = i;
+            u32 crc32c = i;
+            for (u32 bit = 0; bit < 8; ++bit)
+            {
+                crc32 = (crc32 >> 1) ^
+                        ((crc32 & 1U) ? FDS_CRC32_POLY : 0U);
+                crc32c = (crc32c >> 1) ^
+                         ((crc32c & 1U) ? FDS_CRC32C_POLY : 0U);
+            }
+            fds_checksum_crc32_table[i] = crc32;
+            fds_checksum_crc32c_table[i] = crc32c;
+        }
+    }
+
+    static u32 fds_checksum_crc_update(u32 state, const u8 *data,
+                                       usize size, const u32 table[256])
+    {
+        for (usize i = 0; i < size; ++i)
+        {
+            u32 index = (state ^ data[i]) & 0xFFU;
+            state = table[index] ^ (state >> 8);
+        }
+        return state;
+    }
+
+    bool fds_checksum_init(FdsChecksum *checksum,
+                           FdsChecksumAlgorithm algorithm)
+    {
+        if (!checksum)
+            return false;
+
+        checksum->initialized = false;
+        checksum->state = 0;
+        checksum->algorithm = algorithm;
+
+        switch (algorithm)
+        {
+        case FDS_CHECKSUM_CRC32:
+        case FDS_CHECKSUM_CRC32C:
+            fds_once(&fds_checksum_tables_once, fds_checksum_build_tables);
+            checksum->state = 0xFFFFFFFFU;
+            break;
+        case FDS_CHECKSUM_ADLER32:
+            checksum->state = 1U;
+            break;
+        default:
+            return false;
+        }
+
+        checksum->initialized = true;
+        return true;
+    }
+
+    bool fds_checksum_update(FdsChecksum *checksum,
+                            const void *data, usize size)
+    {
+        if (!checksum || !checksum->initialized || (size != 0 && !data))
+            return false;
+        if (size == 0)
+            return true;
+
+        const u8 *bytes = (const u8 *)data;
+        switch (checksum->algorithm)
+        {
+        case FDS_CHECKSUM_CRC32:
+            checksum->state = fds_checksum_crc_update(
+                checksum->state, bytes, size, fds_checksum_crc32_table);
+            return true;
+        case FDS_CHECKSUM_CRC32C:
+            checksum->state = fds_checksum_crc_update(
+                checksum->state, bytes, size, fds_checksum_crc32c_table);
+            return true;
+        case FDS_CHECKSUM_ADLER32:
+        {
+            u32 a = checksum->state & 0xFFFFU;
+            u32 b = checksum->state >> 16;
+            while (size != 0)
+            {
+                usize block = size > FDS_ADLER32_NMAX
+                                  ? FDS_ADLER32_NMAX
+                                  : size;
+                size -= block;
+                for (usize i = 0; i < block; ++i)
+                {
+                    a += bytes[i];
+                    b += a;
+                }
+                a %= FDS_ADLER32_BASE;
+                b %= FDS_ADLER32_BASE;
+                bytes += block;
+            }
+            checksum->state = (b << 16) | a;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    bool fds_checksum_finish(const FdsChecksum *checksum,
+                             u32 *out_result)
+    {
+        if (!checksum || !checksum->initialized || !out_result)
+            return false;
+
+        switch (checksum->algorithm)
+        {
+        case FDS_CHECKSUM_CRC32:
+        case FDS_CHECKSUM_CRC32C:
+            *out_result = checksum->state ^ 0xFFFFFFFFU;
+            return true;
+        case FDS_CHECKSUM_ADLER32:
+            *out_result = checksum->state;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool fds_checksum_compute(FdsChecksumAlgorithm algorithm,
+                              const void *data, usize size,
+                              u32 *out_result)
+    {
+        if (!out_result || (size != 0 && !data))
+            return false;
+
+        FdsChecksum checksum = zero;
+        u32 result;
+        if (!fds_checksum_init(&checksum, algorithm) ||
+            !fds_checksum_update(&checksum, data, size) ||
+            !fds_checksum_finish(&checksum, &result))
+        {
+            return false;
+        }
+        *out_result = result;
+        return true;
+    }
+
+#undef FDS_CRC32_POLY
+#undef FDS_CRC32C_POLY
+#undef FDS_ADLER32_BASE
+#undef FDS_ADLER32_NMAX
+
     // Hash functions End
     // ================================================================================================================
 
@@ -9996,6 +12890,9 @@ typedef struct
 
     char *fds_env_get(const char *name)
     {
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+#endif
         if (!name || !name[0] || strchr(name, '='))
             return NULL;
 
@@ -10008,10 +12905,7 @@ typedef struct
         DWORD needed = GetEnvironmentVariableW(wname, NULL, 0);
 
         if (needed == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
-        {
-            FDS_FREE(wname);
             return NULL;
-        }
 
         // The value can change between the two calls, so retry a few times.
         DWORD capacity = needed ? needed : 1;
@@ -10019,7 +12913,8 @@ typedef struct
 
         for (s32 attempt = 0; attempt < 4; ++attempt)
         {
-            wvalue = (wchar_t *)FDS_MALLOC((usize)capacity * sizeof(wchar_t));
+            wvalue = (wchar_t *)growing_arena_alloc_array(
+                fds_internal_arena_get(), (usize)capacity, sizeof(wchar_t));
             if (!wvalue)
                 break;
 
@@ -10029,25 +12924,23 @@ typedef struct
 
             if (copied == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
             {
-                FDS_FREE(wvalue);
                 wvalue = NULL;
                 break;
             }
             if (copied < capacity)
                 break; // success, a defined but empty variable has copied == 0
 
-            FDS_FREE(wvalue);
             wvalue = NULL;
+            if (copied == MAXDWORD)
+                break;
             capacity = copied + 1;
         }
 
-        FDS_FREE(wname);
         if (!wvalue)
             return NULL;
 
-        char *result = fds_internal_utf16_to_utf8(wvalue);
-        FDS_FREE(wvalue);
-        return result;
+        char *scratch_result = fds_internal_utf16_to_utf8(wvalue);
+        return scratch_result ? fds_strdup(scratch_result) : NULL;
 #else
         const char *value = getenv(name);
         return value ? fds_strdup(value) : NULL;
@@ -10068,6 +12961,9 @@ typedef struct
 
     bool fds_env_set(const char *name, const char *value)
     {
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+#endif
         if (!name || !name[0] || !value || strchr(name, '='))
             return false;
 
@@ -10079,8 +12975,6 @@ typedef struct
         if (wname && wvalue)
             ok = SetEnvironmentVariableW(wname, wvalue);
 
-        FDS_FREE(wname);
-        FDS_FREE(wvalue);
         return ok != 0;
 #else
         return setenv(name, value, 1) == 0;
@@ -10089,13 +12983,15 @@ typedef struct
 
     bool fds_env_unset(const char *name)
     {
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+#endif
         if (!name || !name[0] || strchr(name, '='))
             return false;
 
 #ifdef _WIN32
         wchar_t *wname = fds_internal_utf8_to_utf16(name);
         BOOL ok = wname ? SetEnvironmentVariableW(wname, NULL) : FALSE;
-        FDS_FREE(wname);
         return ok != 0;
 #else
         return unsetenv(name) == 0;
@@ -10482,30 +13378,30 @@ typedef struct
     char *fds_get_temp_dir(void)
     {
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         DWORD capacity = MAX_PATH;
 
         for (s32 attempt = 0; attempt < 4; ++attempt)
         {
-            wchar_t *buffer = (wchar_t *)FDS_MALLOC((usize)capacity * sizeof(wchar_t));
+            wchar_t *buffer = (wchar_t *)growing_arena_alloc_array(
+                fds_internal_arena_get(), (usize)capacity, sizeof(wchar_t));
             if (!buffer)
                 return NULL;
 
             DWORD length = GetTempPathW(capacity, buffer);
 
             if (length == 0)
-            {
-                FDS_FREE(buffer);
                 break;
-            }
 
             if (length < capacity)
             {
-                char *result = fds_internal_utf16_to_utf8(buffer);
-                FDS_FREE(buffer);
-                return result ? fds_env_clean_path(result) : NULL;
+                char *scratch_result = fds_internal_utf16_to_utf8(buffer);
+                char *owned_result = scratch_result ? fds_strdup(scratch_result) : NULL;
+                return owned_result ? fds_env_clean_path(owned_result) : NULL;
             }
 
-            FDS_FREE(buffer);
+            if (length == MAXDWORD)
+                break;
             capacity = length + 1; // too small: `length` is the required size
         }
 
@@ -10562,9 +13458,12 @@ typedef struct
         char *cwd = NULL;
 
 #ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
         // fds_get_cwd uses the ANSI API; this one keeps non-ASCII folders intact.
         DWORD need = GetCurrentDirectoryW(0, NULL);
-        wchar_t *wide = need ? (wchar_t *)FDS_MALLOC((usize)need * sizeof(wchar_t))
+        wchar_t *wide = need ? (wchar_t *)growing_arena_alloc_array(
+                                   fds_internal_arena_get(), (usize)need,
+                                   sizeof(wchar_t))
                              : NULL;
         if (wide)
         {
@@ -10572,7 +13471,6 @@ typedef struct
             if (got > 0 && got < need)
                 cwd = fds_internal_utf16_to_utf8(wide);
         }
-        FDS_FREE(wide);
 #else
         for (usize cap = 256; cap <= 1024 * 1024 && !cwd; cap *= 2)
         {
@@ -10593,7 +13491,9 @@ typedef struct
         if (!cwd)
             return 1;
         FdsPathError err = fds_path_parse(out, cwd, FDS_PATH_NATIVE);
+#ifndef _WIN32
         FDS_FREE(cwd);
+#endif
         return err == FDS_PATH_OK ? 0 : 1;
     }
 
@@ -10688,8 +13588,18 @@ typedef struct
     FDS_PATH_WRAP(s32, fds_path_dir_create_parents, 1, fds_dir_create_parents(s))
     FDS_PATH_WRAP(s32, fds_path_file_delete, 1, fds_file_delete(s))
     FDS_PATH_WRAP(s32, fds_path_dir_delete_force, 1, fds_dir_delete_force(s))
-    FDS_PATH_WRAP(time_t, fds_path_mtime, 0, fds_get_file_mtime(s))
-    FDS_PATH_WRAP(usize, fds_path_file_size, 0, fds_get_file_size(s))
+    FDS_PATH_WRAP(time_t, fds_path_mtime, (time_t)-1, fds_get_file_mtime(s))
+    FDS_PATH_WRAP(usize, fds_path_file_size, (usize)-1, fds_get_file_size(s))
+
+    s32 fds_path_stat(const FdsPath *p, FdsFileInfo *out_info)
+    {
+        char *s = fds_path_format(p, FDS_PATH_NATIVE);
+        if (!s)
+            return 1;
+        s32 result = fds_file_stat(s, out_info);
+        FDS_FREE(s);
+        return result;
+    }
 
     s32 fds_path_rename(const FdsPath *from, const FdsPath *to)
     {

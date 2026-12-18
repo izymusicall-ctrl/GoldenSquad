@@ -72,7 +72,6 @@ int main(void)
     if (!app_init(&a))
         return 1;
 
-
     while (!WindowShouldClose() && !a.restart)
     {
         Layout l = layout_make(GetScreenWidth(), GetScreenHeight());
