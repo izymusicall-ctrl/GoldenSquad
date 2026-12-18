@@ -4,9 +4,18 @@
   "-g -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
 #define FDS_REBUILD_CC "clang"
 
+#define SHORT_LOG
 #define NO_FAKEMAIN
 #define FDS_IMPL
 #include "src/fds.h"
+
+#ifdef _WIN32
+#define EXTERNALS_DIR "src/externals/win32"
+#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_win64_mingw-w64"
+#else
+#define EXTERNALS_DIR "src/externals/linux"
+#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_linux_amd64"
+#endif
 
 #define EXE_NAME "goldensquad"
 #ifdef _WIN32
@@ -88,14 +97,6 @@ typedef struct {
   SV compiler;
   Version ver;
 } Config;
-
-#ifdef _WIN32
-#define EXTERNALS_DIR "src/externals/win32"
-#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_win64_mingw-w64"
-#else
-#define EXTERNALS_DIR "src/externals/linux"
-#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_linux_amd64"
-#endif
 
 void add_standard_build_arguments(FdsCmd *cmd, build_mode mode) {
   sa_push(cmd, "-std=c23");

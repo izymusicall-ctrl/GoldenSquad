@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <rlgl.h>
+#include <rlgl.h>
 #ifdef __linux__
 #include "platforms/linux/linux.h"
 #endif
@@ -145,7 +146,10 @@ static void draw_hero(const App *a, const Layout *l)
             (Rectangle){dot.x + 12, l->badge.y, l->badge.width - 40, l->badge.height}, theme.ink, ALIGN_LEFT);
 
     // Until the curtain is open, the splash coin is on its way here instead.
+    // Until the curtain is open, the splash coin is on its way here instead.
     const Rectangle c = l->coin;
+    if (a->anim.open >= 1)
+        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
     if (a->anim.open >= 1)
         coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
 
@@ -603,6 +607,8 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
     const Rectangle c = l->update_coin;
     if (a->anim.open >= 1)
         coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
+    if (a->anim.open >= 1)
+        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
     const f32 tx = c.x + c.width + 18, tw = r.x + r.width - 2 * theme.pad - tx;
     label(a->assets.bold, failed ? "Update failed" : "Updating GoldenSquad", (Rectangle){tx, c.y, tw, 30},
           theme.heading + 2, 0, theme.ink, ALIGN_LEFT);
@@ -799,7 +805,15 @@ void render(const App *a, const Layout *l, f64 now)
     // While the curtain opens, each part slides in from its own edge.
     rlPushMatrix();
     rlTranslatef(hero_shift(a), 0, 0);
+
+    // While the curtain opens, each part slides in from its own edge.
+    rlPushMatrix();
+    rlTranslatef(hero_shift(a), 0, 0);
     draw_hero(a, l);
+    rlPopMatrix();
+
+    rlPushMatrix();
+    rlTranslatef(0, 90 * (1 - entrance(a, 0.35f)), 0);
     rlPopMatrix();
 
     rlPushMatrix();
@@ -809,7 +823,13 @@ void render(const App *a, const Layout *l, f64 now)
 
     rlPushMatrix();
     rlTranslatef(0, -theme.topbar * (1 - entrance(a, 0.3f)), 0);
+    rlPopMatrix();
+
+    rlPushMatrix();
+    rlTranslatef(0, -theme.topbar * (1 - entrance(a, 0.3f)), 0);
     draw_topbar(a, l, now);
+    rlPopMatrix();
+
     rlPopMatrix();
 
     if (a->modal)

@@ -1,9 +1,9 @@
+#include "fds.h"
+#include <json/json.h>
 #include "updater.h"
 #include "files.h"
 #include "version.h"
-#include "fds.h"
 #include "fds_ext_http.h"
-#include "json/json.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +11,10 @@
 // The updater runs on its own thread: check GitHub, download the archive,
 // unpack it into <app>/.update/files and move every file over the installed
 // launcher. The UI only ever reads a copy of `status`, taken under `lock`.
+
+//TODO: vscode intelisense break for some reason in this file 
+// and i dont know why fix this later 
+
 
 static void copy_sv(char *dst, usize cap, SV sv)
 {
@@ -31,8 +35,8 @@ typedef struct
     FdsMutex lock;
     UpdateStatus status; // guarded by lock
     FdsThread thread;
-    bool started;        // thread exists and has not been joined or detached
-    s32 cancel;          // atomic: set on shutdown to abort a download
+    bool started; // thread exists and has not been joined or detached
+    s32 cancel;   // atomic: set on shutdown to abort a download
     f64 download_start;
     char app_dir[PATH_CAP];
     char executable[PATH_CAP];
@@ -130,8 +134,6 @@ static FdsHttpOptions http_options(void)
     options.progress = on_progress;
     return options;
 }
-
-
 
 // Returns false (after reporting why) unless a newer release with an archive
 // for this platform exists.
