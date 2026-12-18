@@ -4,9 +4,21 @@
     "-g -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
 #define FDS_REBUILD_CC "clang"
 
+#define SHORT_LOG
 #define NO_FAKEMAIN
 #define FDS_IMPL
 #include "src/fds.h"
+
+
+
+#ifdef _WIN32
+#define EXTERNALS_DIR "src/externals/win32"
+#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_win64_mingw-w64"
+#else
+#define EXTERNALS_DIR "src/externals/linux"
+#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_linux_amd64"
+#endif
+
 
 #define EXE_NAME "goldensquad"
 #ifdef _WIN32
@@ -45,17 +57,14 @@ s32 fds_needs_rebuild_sv(SV output_path, SV input_path)
     return res;
 }
 
-// void sb_append_json_string(SB *sb, const char *str)
-// {
-//     sb_append_char(sb, '"');
-//     for (const char *c = str; *c; c++)
-//     {
-//         if (*c == '"' || *c == '\\')
-//             sb_append_char(sb, '\\');
-//         sb_append_char(sb, *c);
-//     }
-//     sb_append_char(sb, '"');
-// }
+void print_cmd_result(const fds_cmd_result *result)
+{
+    if (result->stdout_len > 0 && result->stdout_data)
+        fds_printf( "{sv}" ,(SV){.count = result->stdout_len, .data = result->stdout_data});
+    if (result->stderr_len > 0 && result->stderr_data)
+        fds_printf("{sv}",(SV){.data = result->stderr_data, .count = result->stderr_len});
+}
+
 
 typedef struct
 {
@@ -96,13 +105,6 @@ typedef struct
     Version ver;
 } Config;
 
-#ifdef _WIN32
-#define EXTERNALS_DIR "src/externals/win32"
-#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_win64_mingw-w64"
-#else
-#define EXTERNALS_DIR "src/externals/linux"
-#define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_linux_amd64"
-#endif
 
 void add_standard_build_arguments(FdsCmd *cmd, build_mode mode)
 {
@@ -261,6 +263,7 @@ bool write_version_header(Config *config)
 // installed launcher.
 bool package_release(void)
 {
+    //TODO: after implementing assets embedding refactor this
     if (fds_dir_create_all("dist") != 0)
     {
         fds_log(FERROR, "Could not create dist directory");
@@ -286,97 +289,157 @@ bool package_release(void)
 
 void build_incremental(Config *config, Sources *sources, da_SV *headers)
 {
+    FdsProcsPool pool zeroe;
+    FdsCmd cmd zeroe;
     if (fds_dir_create_all("build") != 0)
     {
         fds_log(FERROR, "Could not create build directory");
         config->is_build_successful = false;
         return;
     }
+    
+    if (!fds_procs_pool_init(&pool, 4))
+    {
+        fds_log(FERROR, "Could not initialize process pool");
+        config->is_build_successful = false;
+        return;
+    }
 
-    FdsProcs procs zeroe;
-    FdsCmd cmd zeroe;
 
     config->is_build_successful = true;
     config->needs_relinking = fds_file_exists(EXE_PATH) != 0;
 
+    // Submit compilation jobs.
     for (usize i = 0; i < sources->count; i++)
     {
         SV src = sources->items[i].source_file;
         SV obj = sources->items[i].object_file;
 
-        if (config->force_rebuild || fds_needs_rebuild_sv(obj, src) != 0 ||
+        if (config->force_rebuild ||
+            fds_needs_rebuild_sv(obj, src) != 0 ||
             fds_needs_rebuild_many_sv(obj, headers->items, headers->count) != 0)
         {
-            sa_clear(&cmd);
             config->needs_relinking = true;
+
+            sa_clear(&cmd);
             make_compile_command(&cmd, config, src, obj);
 
             char *command = fds_cmd_render(&cmd);
-            fds_log(FINFO, "%s", command);
+            if (!command)
+            {
+                fds_log(FERROR, "Could not render compilation command");
+                config->is_build_successful = false;
+                break;
+            }
 
-            fds_procs_start(&procs, command);
+            fds_log(FINFO, "{s}", command);
+
+            if (!fds_procs_pool_submit(&pool, command))
+            {
+                fds_log(FERROR, "Could not submit compilation job");
+                config->is_build_successful = false;
+                fds_free(command);
+                break;
+            }
 
             fds_free(command);
         }
     }
 
-    if (procs.count != 0)
+    // Wait for all compilation jobs and inspect their results.
+    if (!fds_procs_pool_wait(&pool))
+        config->is_build_successful = false;
+
+    for (usize i = 0; i < pool.count; i++)
     {
-        fds_cmd_result *results = New(fds_cmd_result, procs.count);
+        FdsProcTaskState state = fds_procs_pool_task_state(&pool, i);
+        const fds_cmd_result *result = fds_procs_pool_result(&pool, i);
 
-        fds_procs_wait_results(&procs, results);
-        for (usize i = 0; i < procs.count; i++)
+        print_cmd_result(result);
+
+        if (!result)
         {
-            fds_cmd_result *result = &results[i];
-            if (result->stdout_len > 0)
-                printf("%.*s", (s32)result->stdout_len, result->stdout_data);
-            if (result->stderr_len > 0)
-                printf("%.*s", (s32)result->stderr_len, result->stderr_data);
-
-            if (result->exit_code != 0)
-            {
-                fds_log(FERROR, "Build failed with exit code: %d", result->exit_code);
-                config->is_build_successful = false;
-            }
-            fds_cmd_result_free(result);
+            fds_log(FERROR, "Compilation task {zu} has no result", i);
+            config->is_build_successful = false;
+            continue;
         }
-        fds_free(results);
+
+        if (state == FDS_PROC_TASK_START_FAILED)
+        {
+            fds_log(FERROR, "Could not start compilation process");
+            config->is_build_successful = false;
+        }
+        else if (state != FDS_PROC_TASK_DONE)
+        {
+            fds_log(FERROR, "Compilation task {zu} did not complete", i);
+            config->is_build_successful = false;
+        }
+        else if (!result->success)
+        {
+            fds_log(FERROR, "Could not capture compilation process output");
+            config->is_build_successful = false;
+        }
+        else if (result->exit_code != 0)
+        {
+            fds_log(FERROR,
+                    "Compilation failed with exit code: {d}",
+                    result->exit_code);
+            config->is_build_successful = false;
+        }
     }
-    fds_procs_free(&procs);
+
+    fds_procs_pool_free(&pool);
 
     if (!config->is_build_successful)
+    {
+        sa_free(&cmd);
         return;
+    }
 
+    // Link.
     if (config->needs_relinking)
     {
         sa_clear(&cmd);
         fds_log(FINFO, "Linking everything together...");
         sa_push_sv(&cmd, config->compiler);
-
         add_additional_arguments(&cmd, config);
         if (config->mode == RELEASE_BUILD)
-        {
             sa_push(&cmd, "-s");
-        }
+
         // Static libraries must come after the objects that use them.
         for (usize i = 0; i < sources->count; i++)
             sa_push_sv(&cmd, sources->items[i].object_file);
 
         add_platform_libraries(&cmd);
+
 #ifdef _WIN32
         sa_pushm(&cmd, "-static", "-static-libgcc");
 #endif
         sa_pushm(&cmd, "-o", EXE_PATH);
+
         char *command = fds_cmd_render(&cmd);
+        if (!command)
+        {
+            fds_log(FERROR, "Could not render linking command");
+            config->is_build_successful = false;
+            sa_free(&cmd);
+            return;
+        }
+
         fds_log(FINFO, "%s", command);
 
         fds_cmd_result result = fds_cmd_run_ext(command);
-        printf("%.*s", (s32)result.stderr_len, result.stderr_data);
+
+        print_cmd_result(&result);
+        
         if (result.exit_code != 0)
         {
-            fds_log(FERROR, "Linking failed with exit code: %d", result.exit_code);
+            fds_log(FERROR,
+                    "Linking failed with exit code: %d",
+                    result.exit_code);
             config->is_build_successful = false;
         }
+
         fds_cmd_result_free(&result);
         fds_free(command);
     }
@@ -384,8 +447,10 @@ void build_incremental(Config *config, Sources *sources, da_SV *headers)
     {
         fds_log(FINFO, "No build steps needed.");
     }
+
     sa_free(&cmd);
 }
+
 
 int main(int argc, char **argv)
 {
