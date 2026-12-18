@@ -1,13 +1,15 @@
 #undef FDS_REBUILD_CFLAGS
 #undef FDS_REBUILD_CC
 #define FDS_REBUILD_CFLAGS \
-    "-g -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
+    "-O0 -fuse-ld=lld -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
 #define FDS_REBUILD_CC "clang"
 
 #define SHORT_LOG
 #define NO_FAKEMAIN
 #define FDS_IMPL
 #include "src/fds.h"
+
+
 
 #ifdef _WIN32
 #define EXTERNALS_DIR "src/externals/win32"
@@ -16,6 +18,7 @@
 #define EXTERNALS_DIR "src/externals/linux"
 #define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_linux_amd64"
 #endif
+
 
 #define EXE_NAME "goldensquad"
 #ifdef _WIN32
@@ -35,78 +38,122 @@
 // Linux branch are maintain by izymusicall-ctrl
 
 // TODO: embedding git hash and compiler version in the binary
-static bool sb_equals(const SB *a, const SB *b) {
-  return a->count == b->count && memcmp(a->items, b->items, a->count) == 0;
+static bool sb_equals(const SB *a, const SB *b)
+{
+    return a->count == b->count && memcmp(a->items, b->items, a->count) == 0;
 }
-s32 fds_needs_rebuild_sv(SV output_path, SV input_path) {
-  if (!output_path.data || output_path.count == 0 || !input_path.data ||
-      input_path.count == 0)
-    return -1;
+s32 fds_needs_rebuild_sv(SV output_path, SV input_path)
+{
+    if (!output_path.data || output_path.count == 0 || !input_path.data ||
+        input_path.count == 0)
+        return -1;
 
-  FixedArenaMark mark = temp_mark();
-  const char *out_cstr = sv_to_cstr_arena(output_path, temp_arena_get());
-  const char *in_cstr = sv_to_cstr_arena(input_path, temp_arena_get());
+    FixedArenaMark mark = temp_mark();
+    const char *out_cstr = sv_to_cstr_arena(output_path, temp_arena_get());
+    const char *in_cstr = sv_to_cstr_arena(input_path, temp_arena_get());
 
-  s32 res = fds_needs_rebuild(out_cstr, in_cstr);
-  temp_restore(mark);
-  return res;
+    s32 res = fds_needs_rebuild(out_cstr, in_cstr);
+    temp_restore(mark);
+    return res;
 }
 
-// void sb_append_json_string(SB *sb, const char *str)
-// {
-//     sb_append_char(sb, '"');
-//     for (const char *c = str; *c; c++)
-//     {
-//         if (*c == '"' || *c == '\\')
-//             sb_append_char(sb, '\\');
-//         sb_append_char(sb, *c);
-//     }
-//     sb_append_char(sb, '"');
-// }
+void print_cmd_result(const fds_cmd_result *result)
+{
+    if (result->stdout_len > 0 && result->stdout_data)
+        fds_printf( "{sv}" ,(SV){.count = result->stdout_len, .data = result->stdout_data});
+    if (result->stderr_len > 0 && result->stderr_data)
+        fds_printf("{sv}",(SV){.data = result->stderr_data, .count = result->stderr_len});
+}
 
-typedef struct {
-  s32 major;
-  s32 minor;
-  s32 patch;
+
+typedef struct
+{
+    s32 major;
+    s32 minor;
+    s32 patch;
 } Version;
 
-typedef struct {
-  SV source_file;
-  SV object_file;
+typedef struct
+{
+    SV source_file;
+    SV object_file;
 } Source;
 
-typedef struct {
-  Source *items;
-  DA_FIELDS;
+typedef struct
+{
+    Source *items;
+    DA_FIELDS;
 } Sources;
 
-typedef enum {
-  DEV_BUILD = 0,
-  RELEASE_BUILD,
+typedef enum
+{
+    DEV_BUILD = 0,
+    RELEASE_BUILD,
 } build_mode;
 
-typedef struct {
-  build_mode mode;
-  bool needs_relinking;
-  bool no_sanitaze;
-  bool run_program_after_build;
-  bool force_rebuild;
-  bool is_build_successful;
-  bool package;
-  SV build_type;
-  SV compiler;
-  Version ver;
+typedef struct
+{
+    build_mode mode;
+    bool needs_relinking;
+    bool no_sanitaze;
+    bool run_program_after_build;
+    bool force_rebuild;
+    bool is_build_successful;
+    bool package;
+    SV build_type;
+    SV compiler;
+    Version ver;
 } Config;
 
+void print_pool_result(Config *config, FdsProcsPool *pool)
+{
+     for (usize i = 0; i < pool->count; i++)
+    {
+        FdsProcTaskState state = fds_procs_pool_task_state(pool, i);
+        const fds_cmd_result *result = fds_procs_pool_result(pool, i);
+
+        print_cmd_result(result);
+
+        if (!result)
+        {
+            fds_log(FERROR, "Compilation task {zu} has no result", i);
+            config->is_build_successful = false;
+            continue;
+        }
+
+        if (state == FDS_PROC_TASK_START_FAILED)
+        {
+            fds_log(FERROR, "Could not start compilation process");
+            config->is_build_successful = false;
+        }
+        else if (state != FDS_PROC_TASK_DONE)
+        {
+            fds_log(FERROR, "Compilation task {zu} did not complete", i);
+            config->is_build_successful = false;
+        }
+        else if (!result->success)
+        {
+            fds_log(FERROR, "Could not capture compilation process output");
+            config->is_build_successful = false;
+        }
+        else if (result->exit_code != 0)
+        {
+            fds_log(FERROR,
+                    "Compilation failed with exit code: {d}",
+                    result->exit_code);
+            config->is_build_successful = false;
+        }
+    }
+}
 
 void add_standard_build_arguments(FdsCmd *cmd, build_mode mode)
 {
     sa_push(cmd, "-std=c23");
 
-    sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-pipe");
+    sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-Wswitch-enum");
     if (mode == DEV_BUILD)
     {
-        sa_pushm(cmd, "-ggdb3", "-O0");
+        // sa_pushm(cmd, "-ggdb3", "-O0");
     }
     else
     {
@@ -114,38 +161,48 @@ void add_standard_build_arguments(FdsCmd *cmd, build_mode mode)
     }
 }
 
-void add_additional_arguments(FdsCmd *cmd, const Config *config) {
-  if (config->mode == DEV_BUILD) {
-    if (sv_eq(config->compiler, SV("clang"))) {
-      if (!config->no_sanitaze) {
-        sa_pushm(cmd, "-fsanitize=address", "-fsanitize=undefined");
-      }
-    }
-    sa_pushm(cmd, "-fno-omit-frame-pointer", "-Wno-language-extension-token");
-    sa_pushm(cmd, "-Wshadow", "-Wformat=2");
-    sa_pushm(cmd, "-Wnull-dereference", "-Wdouble-promotion",
-             "-Werror=implicit-function-declaration");
+void add_additional_arguments(FdsCmd *cmd, const Config *config)
+{
+    if (config->mode == DEV_BUILD)
+    {
+        if (sv_eq(config->compiler, SV("clang")))
+        {
+            if (!config->no_sanitaze)
+            {
+                sa_pushm(cmd, "-fsanitize=address", "-fsanitize=undefined");
+            }
+        }
+        sa_pushm(cmd, "-fno-omit-frame-pointer", "-Wno-language-extension-token");
+        sa_pushm(cmd, "-Wshadow", "-Wformat=2");
+        sa_pushm(cmd, "-Wnull-dereference", "-Wdouble-promotion",
+                 "-Werror=implicit-function-declaration");
 
-    // sa_push(cmd, "-DDEBUG_MEM");
-  }
+        // sa_push(cmd, "-DDEBUG_MEM");
+    }
 }
 
-void add_platform_libraries(FdsCmd *cmd) {
-  sa_push(cmd, RAYLIB_DIR "/lib/libraylib.a");
+void add_platform_libraries(FdsCmd *cmd)
+{
+    sa_push(cmd, RAYLIB_DIR "/lib/libraylib.a");
 #ifdef _WIN32
-  sa_pushm(cmd, "-lgdi32", "-lwinmm", "-lole32", "-lshell32", "-lwininet");
+    sa_pushm(cmd, "-lgdi32", "-lwinmm", "-lole32", "-lshell32", "-lwininet");
 #else
-  sa_pushm(cmd, "-lcurl", "-lX11", "-lGL", "-lm", "-lpthread", "-ldl", "-lrt");
+    sa_pushm(cmd, "-lcurl", "-lX11", "-lGL", "-lm", "-lpthread", "-ldl", "-lrt");
 #endif
 }
 
 void make_compile_command(FdsCmd *cmd, const Config *config, SV source,
-                          SV object_file) {
-  FixedArenaMark mark = temp_mark();
-  sa_push_sv(cmd, config->compiler);
+                          SV object_file)
+{
+    FixedArenaMark mark = temp_mark();
+    sa_push_sv(cmd, config->compiler);
 
     add_standard_build_arguments(cmd, config->mode);
     add_additional_arguments(cmd, config);
+    if(!sv_eq(source, SV("src/fds_translation.c")))
+    {
+        sa_pushm(cmd, "-include-pch", "build/pch.pch");
+    }
     sa_push(cmd, "-c");
     sa_pushm(cmd, "-I", RAYLIB_DIR "/include");
     sa_pushm(cmd, "-I", "src/headers");
@@ -192,244 +249,152 @@ void precompile_header(Config *config, FdsCmd *cmd, FdsProcsPool *pool)
 
 // clangd and other editor tooling read this to learn the include paths and
 // flags.
-void write_compile_commands(const Config *config, Sources *sources) {
-  FdsCmd cmd zeroe;
-  char cwd[4096];
-  if (fds_get_cwd(cwd, sizeof(cwd)) != 0) {
-    fds_log(
-        FWARN,
-        "Could not get working directory, compile_commands.json not written");
-    return;
-  }
-
-  SB json = sb_new();
-  sb_append(&json, "[\n");
-  for (usize i = 0; i < sources->count; i++) {
-    sa_clear(&cmd);
-    SV src = sources->items[i].source_file;
-    SV obj = sources->items[i].object_file;
-    make_compile_command(&cmd, config, src, obj);
-
-    sb_append(&json, "  {\n    \"directory\": ");
-    sb_append_json_string(&json, sv_from_cstr(cwd));
-    sb_append(&json, ",\n    \"file\": ");
-    sb_append(&json, "\"");
-    sb_append_sv(&json, src);
-    sb_append(&json, "\"");
-    sb_append(&json, ",\n    \"arguments\": [");
-    for (usize j = 0; j < cmd.size; j++) {
-      if (j != 0)
-        sb_append(&json, ", ");
-      sb_append_json_string(&json, sv_from_cstr(cmd.data[j]));
+void write_compile_commands(const Config *config, Sources *sources)
+{
+    FdsCmd cmd zeroe;
+    char cwd[4096];
+    if (fds_get_cwd(cwd, sizeof(cwd)) != 0)
+    {
+        fds_log(
+            FWARN,
+            "Could not get working directory, compile_commands.json not written");
+        return;
     }
-    sb_append(&json, "]\n  }");
-    sb_append(&json, i + 1 < sources->count ? ",\n" : "\n");
-  }
 
-  sb_append(&json, "]\n");
+    SB json = sb_new();
+    sb_append(&json, "[\n");
+    for (usize i = 0; i < sources->count; i++)
+    {
+        sa_clear(&cmd);
+        SV src = sources->items[i].source_file;
+        SV obj = sources->items[i].object_file;
+        make_compile_command(&cmd, config, src, obj);
 
-  if (fds_file_write_sb("build/compile_commands.json", &json) != 0)
-    fds_log(FWARN, "Could not write compile_commands.json");
-  sa_free(&cmd);
-  sb_free(&json);
+        sb_append(&json, "  {\n    \"directory\": ");
+        sb_append_json_string(&json, sv_from_cstr(cwd));
+        sb_append(&json, ",\n    \"file\": ");
+        sb_append(&json, "\"");
+        sb_append_sv(&json, src);
+        sb_append(&json, "\"");
+        sb_append(&json, ",\n    \"arguments\": [");
+        for (usize j = 0; j < cmd.size; j++)
+        {
+            if (j != 0)
+                sb_append(&json, ", ");
+            sb_append_json_string(&json, sv_from_cstr(cmd.data[j]));
+        }
+        sb_append(&json, "]\n  }");
+        sb_append(&json, i + 1 < sources->count ? ",\n" : "\n");
+    }
+
+    sb_append(&json, "]\n");
+
+    if (fds_file_write_sb("build/compile_commands.json", &json) != 0)
+        fds_log(FWARN, "Could not write compile_commands.json");
+    sa_free(&cmd);
+    sb_free(&json);
 }
 
-bool write_version_header(Config *config) {
-  bool ok = true;
-  SB header = sb_new();
-  SB current = sb_new();
-  SB version_file = sb_new();
-  Version ver = config->ver;
+bool write_version_header(Config *config)
+{
+    bool ok = true;
+    SB header = sb_new();
+    SB current = sb_new();
+    SB version_file = sb_new();
+    Version ver = config->ver;
 
-  fds_cmd_result git_hash = fds_cmd_run_ext("git rev-parse HEAD");
-  sb_append(&header, "#pragma once\n");
-  sb_append(&header, "// Generated by fds.c from config.ini . Do not edit.\n");
-  sb_appendf(&header, "#define LAUNCHER_VERSION \"%d.%d.%d\"", ver.major,
-             ver.minor, ver.patch);
-  sb_append(&header, "\n");
+    fds_cmd_result git_hash = fds_cmd_run_ext("git rev-parse HEAD");
+    sb_append(&header, "#pragma once\n");
+    sb_append(&header, "// Generated by fds.c from config.ini . Do not edit.\n");
+    sb_appendf(&header, "#define LAUNCHER_VERSION \"%d.%d.%d\"", ver.major,
+               ver.minor, ver.patch);
+    sb_append(&header, "\n");
 
-  if (git_hash.exit_code == 0 && git_hash.stdout_len >= 6)
-    sb_appendf(&header, "#define GIT_HASH \"%.*s\"", 6, git_hash.stdout_data);
-  sb_append(&header, "\n");
+    if (git_hash.exit_code == 0 && git_hash.stdout_len >= 6)
+        sb_appendf(&header, "#define GIT_HASH \"%.*s\"", 6, git_hash.stdout_data);
+    sb_append(&header, "\n");
 
-  sb_appendf(&version_file, "%d.%d.%d", ver.major, ver.minor, ver.patch);
+    sb_appendf(&version_file, "%d.%d.%d", ver.major, ver.minor, ver.patch);
 
-  fds_file_read_to_sb("build/version.h", &current);
-  if (!sb_equals(&current, &header)) {
-    if (fds_file_write_sb("build/version.h", &header) != 0 ||
-        fds_file_write_sb("build/VERSION", &version_file) != 0) {
-      fds_log(FERROR, "Could not write version files");
-      ok = false;
+    fds_file_read_to_sb("build/version.h", &current);
+    if (!sb_equals(&current, &header))
+    {
+        if (fds_file_write_sb("build/version.h", &header) != 0 ||
+            fds_file_write_sb("build/VERSION", &version_file) != 0)
+        {
+            fds_log(FERROR, "Could not write version files");
+            ok = false;
+        }
     }
-  }
 
-  fds_cmd_result_free(&git_hash);
-  sb_free(&version_file);
-  sb_free(&current);
-  sb_free(&header);
-  return ok;
+    fds_cmd_result_free(&git_hash);
+    sb_free(&version_file);
+    sb_free(&current);
+    sb_free(&header);
+    return ok;
 }
 
 // Packs the executable and assets/ into the archive the auto-updater
 // downloads. The archive has no top folder: it unpacks straight next to the
 // installed launcher.
-bool package_release(void) {
-  if (fds_dir_create_all("dist") != 0) {
-    fds_log(FERROR, "Could not create dist directory");
-    return false;
-  }
-  FdsCmd cmd zeroe;
-  sa_pushm(&cmd, "tar", "-czf", RELEASE_ARCHIVE, "-C", "build", EXE_FILE, "-C",
-           ".", "assets");
-  char *command = fds_cmd_render(&cmd);
-  fds_log(FINFO, "%s", command);
-  fds_cmd_result result = fds_cmd_run_ext(command);
-  printf("%.*s", (s32)result.stderr_len, result.stderr_data);
-  bool ok = result.exit_code == 0;
-  if (ok)
-    fds_log(FINFO, "Release archive: %s", RELEASE_ARCHIVE);
-  else
-    fds_log(FERROR, "Packaging failed with exit code: %d", result.exit_code);
-  fds_cmd_result_free(&result);
-  fds_free(command);
-  sa_free(&cmd);
-  return ok;
+bool package_release(void)
+{
+    //TODO: after implementing assets embedding refactor this
+    if (fds_dir_create_all("dist") != 0)
+    {
+        fds_log(FERROR, "Could not create dist directory");
+        return false;
+    }
+    FdsCmd cmd zeroe;
+    sa_pushm(&cmd, "tar", "-czf", RELEASE_ARCHIVE, "-C", "build", EXE_FILE, "-C",
+             ".", "assets");
+    char *command = fds_cmd_render(&cmd);
+    fds_log(FINFO, "%s", command);
+    fds_cmd_result result = fds_cmd_run_ext(command);
+    printf("%.*s", (s32)result.stderr_len, result.stderr_data);
+    bool ok = result.exit_code == 0;
+    if (ok)
+        fds_log(FINFO, "Release archive: %s", RELEASE_ARCHIVE);
+    else
+        fds_log(FERROR, "Packaging failed with exit code: %d", result.exit_code);
+    fds_cmd_result_free(&result);
+    fds_free(command);
+    sa_free(&cmd);
+    return ok;
 }
 
-void build_incremental(Config *config, Sources *sources, da_SV *headers)
+void link_executable(Config *config, FdsCmd *cmd, Sources *sources)
 {
-    FdsProcsPool pool zeroe;
-    FdsCmd cmd zeroe;
-    if (fds_dir_create_all("build") != 0)
-    {
-        fds_log(FERROR, "Could not create build directory");
-        config->is_build_successful = false;
-        return;
-    }
-    
-    if (!fds_procs_pool_init(&pool, 4))
-    {
-        fds_log(FERROR, "Could not initialize process pool");
-        config->is_build_successful = false;
-        return;
-    }
-
-
-  config->is_build_successful = true;
-  config->needs_relinking = fds_file_exists(EXE_PATH) != 0;
-
-  for (usize i = 0; i < sources->count; i++) {
-    SV src = sources->items[i].source_file;
-    SV obj = sources->items[i].object_file;
-
-        if (config->force_rebuild ||
-            fds_needs_rebuild_sv(obj, src) != 0 ||
-            fds_needs_rebuild_many_sv(obj, headers->items, headers->count) != 0)
-        {
-            config->needs_relinking = true;
-
-            sa_clear(&cmd);
-            make_compile_command(&cmd, config, src, obj);
-
-            char *command = fds_cmd_render(&cmd);
-            if (!command)
-            {
-                fds_log(FERROR, "Could not render compilation command");
-                config->is_build_successful = false;
-                break;
-            }
-
-            fds_log(FINFO, "{s}", command);
-
-            if (!fds_procs_pool_submit(&pool, command))
-            {
-                fds_log(FERROR, "Could not submit compilation job");
-                config->is_build_successful = false;
-                fds_free(command);
-                break;
-            }
-
-            fds_free(command);
-        }
-    }
-
-    // Wait for all compilation jobs and inspect their results.
-    if (!fds_procs_pool_wait(&pool))
-        config->is_build_successful = false;
-
-    for (usize i = 0; i < pool.count; i++)
-    {
-        FdsProcTaskState state = fds_procs_pool_task_state(&pool, i);
-        const fds_cmd_result *result = fds_procs_pool_result(&pool, i);
-
-        print_cmd_result(result);
-
-        if (!result)
-        {
-            fds_log(FERROR, "Compilation task {zu} has no result", i);
-            config->is_build_successful = false;
-            continue;
-        }
-
-        if (state == FDS_PROC_TASK_START_FAILED)
-        {
-            fds_log(FERROR, "Could not start compilation process");
-            config->is_build_successful = false;
-        }
-        else if (state != FDS_PROC_TASK_DONE)
-        {
-            fds_log(FERROR, "Compilation task {zu} did not complete", i);
-            config->is_build_successful = false;
-        }
-        else if (!result->success)
-        {
-            fds_log(FERROR, "Could not capture compilation process output");
-            config->is_build_successful = false;
-        }
-        else if (result->exit_code != 0)
-        {
-            fds_log(FERROR,
-                    "Compilation failed with exit code: {d}",
-                    result->exit_code);
-            config->is_build_successful = false;
-        }
-    }
-
-    fds_procs_pool_free(&pool);
-
-    if (!config->is_build_successful)
-    {
-        sa_free(&cmd);
-        return;
-    }
-
     // Link.
     if (config->needs_relinking)
     {
-        sa_clear(&cmd);
+        f64 start = fds_time_now();
+        sa_clear(cmd);
         fds_log(FINFO, "Linking everything together...");
-        sa_push_sv(&cmd, config->compiler);
-        add_additional_arguments(&cmd, config);
+        sa_push_sv(cmd, config->compiler);
+        #ifdef _WIN32
+            sa_push(cmd, "-fuse-ld=lld");
+        #endif
+        add_additional_arguments(cmd, config);
         if (config->mode == RELEASE_BUILD)
-            sa_push(&cmd, "-s");
+            sa_push(cmd, "-s");
 
         // Static libraries must come after the objects that use them.
         for (usize i = 0; i < sources->count; i++)
-            sa_push_sv(&cmd, sources->items[i].object_file);
+            sa_push_sv(cmd, sources->items[i].object_file);
 
-        add_platform_libraries(&cmd);
+        add_platform_libraries(cmd);
 
-#ifdef _WIN32
-        sa_pushm(&cmd, "-static", "-static-libgcc");
-#endif
-        sa_pushm(&cmd, "-o", EXE_PATH);
+        #ifdef _WIN32
+            sa_pushm(cmd, "-static", "-static-libgcc");
+        #endif
+        sa_pushm(cmd, "-o", EXE_PATH);
 
-        char *command = fds_cmd_render(&cmd);
+        char *command = fds_cmd_render(cmd);
         if (!command)
         {
             fds_log(FERROR, "Could not render linking command");
             config->is_build_successful = false;
-            sa_free(&cmd);
             return;
         }
 
@@ -449,13 +414,70 @@ void build_incremental(Config *config, Sources *sources, da_SV *headers)
 
         fds_cmd_result_free(&result);
         fds_free(command);
+        fds_log(FINFO, "Link took: %.5fs", fds_time_now() - start);
+
     }
-    else
+}
+
+void build_incremental(Config *config, FdsCmd *cmd, FdsProcsPool *pool, Sources *sources, da_SV *headers)
+{
+    if (fds_dir_create_all("build") != 0)
     {
-        fds_log(FINFO, "No build steps needed.");
+        fds_log(FERROR, "Could not create build directory");
+        config->is_build_successful = false;
+        return;
     }
 
-    sa_free(&cmd);
+
+    config->is_build_successful = true;
+    config->needs_relinking = fds_file_exists(EXE_PATH) != 0;
+
+    // Submit compilation jobs.
+    for (usize i = 0; i < sources->count; i++)
+    {
+        SV src = sources->items[i].source_file;
+        SV obj = sources->items[i].object_file;
+
+        if (config->force_rebuild ||
+            fds_needs_rebuild_sv(obj, src) != 0 ||
+            fds_needs_rebuild_many_sv(obj, headers->items, headers->count) != 0)
+        {
+            config->needs_relinking = true;
+            sa_clear(cmd);
+            make_compile_command(cmd, config, src, obj);
+
+            char *command = fds_cmd_render(cmd);
+            if (!command)
+            {
+                fds_log(FERROR, "Could not render compilation command");
+                config->is_build_successful = false;
+                break;
+            }
+
+            fds_log(FINFO, "{s}", command);
+
+            if (!fds_procs_pool_submit(pool, command))
+            {
+                fds_log(FERROR, "Could not submit compilation job");
+                config->is_build_successful = false;
+                fds_free(command);
+                break;
+            }
+
+            fds_free(command);
+        }
+    }
+    // Wait for all compilation jobs and inspect their results.
+    if (!fds_procs_pool_wait(pool))
+        config->is_build_successful = false;
+
+    print_pool_result(config, pool);
+
+
+    if (!config->is_build_successful)
+    {
+        return;
+    }
 }
 
 
@@ -464,8 +486,8 @@ int main(int argc, char **argv)
     FDS_REBUILD_YOURSELF(argc, argv);
 	
 	// TODO: add finding compiler before start executing commands!
-	
-	
+	FdsProcsPool pool zeroe;
+	FdsCmd cmd zeroe;
     Config config zeroe;
     Sources sources zeroe;
     da_SV headers zeroe;
@@ -473,68 +495,75 @@ int main(int argc, char **argv)
     char *compiler;
     FlagSet *f = flagset_new();
 
-  flagset_string(f, &build_type, "build_type", "dev",
-                 "Switch between dev and release mode");
-  flagset_string(f, &compiler, "compiler", "clang",
-                 "Sets compiler work with gcc and clang");
-  flagset_bool(f, &config.run_program_after_build, "run", false,
-               "When provided automatically start program after build.");
-  flagset_bool(f, &config.no_sanitaze, "no_sanitaze", false, "Disable Asan.");
-  flagset_bool(f, &config.force_rebuild, "force", false,
-               "Force rebuild everything");
-  flagset_bool(f, &config.package, "package", false,
-               "Release build packed into " RELEASE_ARCHIVE
-               " for GitHub Releases");
+    flagset_string(f, &build_type, "build_type", "dev",
+                   "Switch between dev and release mode");
+    flagset_string(f, &compiler, "compiler", "clang",
+                   "Sets compiler work with gcc and clang");
+    flagset_bool(f, &config.run_program_after_build, "run", false,
+                 "When provided automatically start program after build.");
+    flagset_bool(f, &config.no_sanitaze, "no_sanitaze", false, "Disable Asan.");
+    flagset_bool(f, &config.force_rebuild, "force", false,
+                 "Force rebuild everything");
+    flagset_bool(f, &config.package, "package", false,
+                 "Release build packed into " RELEASE_ARCHIVE
+                 " for GitHub Releases");
 
-  flagset_parse(f, argc, argv);
-  config.compiler = sv_from_cstr(compiler);
-  config.build_type = sv_from_cstr(build_type);
-  if (sv_eq(config.build_type, SV("release")) || config.package)
-    config.mode = RELEASE_BUILD;
-  else
-    config.mode = DEV_BUILD;
+    flagset_parse(f, argc, argv);
+    config.compiler = sv_from_cstr(compiler);
+    config.build_type = sv_from_cstr(build_type);
+    if (sv_eq(config.build_type, SV("release")) || config.package)
+        config.mode = RELEASE_BUILD;
+    else
+        config.mode = DEV_BUILD;
 
-  IniConfig ini = ini_parse("config.ini");
-  config.ver.major = ini_get_int(&ini, "Version", "major", 999);
-  config.ver.minor = ini_get_int(&ini, "Version", "minor", 999);
-  config.ver.patch = ini_get_int(&ini, "Version", "patch", 999);
+    IniConfig ini = ini_parse("config.ini");
+    config.ver.major = ini_get_int(&ini, "Version", "major", 999);
+    config.ver.minor = ini_get_int(&ini, "Version", "minor", 999);
+    config.ver.patch = ini_get_int(&ini, "Version", "patch", 999);
 
     ini_free(&ini);
 
-  da_push(&sources, ((Source){SV("src/main.c"), SV("build/main.o")}));
-  da_push(&sources, ((Source){SV("src/fds_translation.c"),
-                              SV("build/fds_translation.o")}));
-  da_push(&sources, ((Source){SV("src/globals.c"), SV("build/globals.o")}));
-  da_push(&sources, ((Source){SV("src/update.c"), SV("build/update.o")}));
-  da_push(&sources, ((Source){SV("src/assets.c"), SV("build/assets.o")}));
-  da_push(&sources, ((Source){SV("src/theme.c"), SV("build/theme.o")}));
-  da_push(&sources, ((Source){SV("src/ui/views.c"), SV("build/views.o")}));
-  da_push(&sources, ((Source){SV("src/ui/widgets.c"), SV("build/widgets.o")}));
-  da_push(&sources, ((Source){SV("src/news.c"), SV("build/news.o")}));
-  da_push(&sources, ((Source){SV("src/settings.c"), SV("build/settings.o")}));
-  da_push(&sources,
-          ((Source){SV("src/folder_picker.c"), SV("build/folder_picker.o")}));
-  da_push(&sources, ((Source){SV("src/updater.c"), SV("build/updater.o")}));
-  da_push(&sources, ((Source){SV("src/net.c"), SV("build/net.o")}));
-  da_push(&sources, ((Source){SV("src/files.c"), SV("build/files.o")}));
-  da_push(&sources, ((Source){SV("src/sha1.c"), SV("build/sha1.o")}));
-  da_push(&sources, ((Source){SV("src/pack.c"), SV("build/pack.o")}));
-  da_push(&sources, ((Source){SV("src/task.c"), SV("build/task.o")}));
-  da_push(&sources, ((Source){SV("src/download.c"), SV("build/download.o")}));
-  da_push(&sources, ((Source){SV("src/md5.c"), SV("build/md5.o")}));
-  da_push(&sources, ((Source){SV("src/minecraft.c"), SV("build/minecraft.o")}));
-  da_push(&sources, ((Source){SV("src/game.c"), SV("build/game.o")}));
-  da_push(&sources, ((Source){SV("src/signin.c"), SV("build/signin.o")}));
-  da_push(&sources, ((Source){SV("src/auth.c"), SV("build/auth.o")}));
+    if(!fds_procs_pool_init(&pool, 3))
+    {
+        fds_log(FERROR, "Could not init procs pool");
+        return 1;
+    }
 
-  da_push(&sources,
-          ((Source){SV(EXTERNALS_DIR "/json/json.c"), SV("build/json.o")}));
+
+    da_push(&sources, ((Source){SV("src/main.c"), SV("build/main.o")}));
+    da_push(&sources, ((Source){SV("src/fds_translation.c"),
+                                SV("build/fds_translation.o")}));
+    da_push(&sources, ((Source){SV("src/globals.c"), SV("build/globals.o")}));
+    da_push(&sources, ((Source){SV("src/update.c"), SV("build/update.o")}));
+    da_push(&sources, ((Source){SV("src/assets.c"), SV("build/assets.o")}));
+    da_push(&sources, ((Source){SV("src/theme.c"), SV("build/theme.o")}));
+    da_push(&sources, ((Source){SV("src/ui/views.c"), SV("build/views.o")}));
+    da_push(&sources, ((Source){SV("src/ui/widgets.c"), SV("build/widgets.o")}));
+    da_push(&sources, ((Source){SV("src/news.c"), SV("build/news.o")}));
+    da_push(&sources, ((Source){SV("src/settings.c"), SV("build/settings.o")}));
+    da_push(&sources,
+            ((Source){SV("src/folder_picker.c"), SV("build/folder_picker.o")}));
+    da_push(&sources, ((Source){SV("src/updater.c"), SV("build/updater.o")}));
+    da_push(&sources, ((Source){SV("src/net.c"), SV("build/net.o")}));
+    da_push(&sources, ((Source){SV("src/files.c"), SV("build/files.o")}));
+    da_push(&sources, ((Source){SV("src/sha1.c"), SV("build/sha1.o")}));
+    da_push(&sources, ((Source){SV("src/pack.c"), SV("build/pack.o")}));
+    da_push(&sources, ((Source){SV("src/task.c"), SV("build/task.o")}));
+    da_push(&sources, ((Source){SV("src/download.c"), SV("build/download.o")}));
+    da_push(&sources, ((Source){SV("src/md5.c"), SV("build/md5.o")}));
+    da_push(&sources, ((Source){SV("src/minecraft.c"), SV("build/minecraft.o")}));
+    da_push(&sources, ((Source){SV("src/game.c"), SV("build/game.o")}));
+    da_push(&sources, ((Source){SV("src/signin.c"), SV("build/signin.o")}));
+    da_push(&sources, ((Source){SV("src/auth.c"), SV("build/auth.o")}));
+
+    da_push(&sources,
+            ((Source){SV(EXTERNALS_DIR "/json/json.c"), SV("build/json.o")}));
 #ifdef _WIN32
-  da_push(&sources,
-          ((Source){SV("src/platforms/win32/win.c"), SV("build/win.o")}));
+    da_push(&sources,
+            ((Source){SV("src/platforms/win32/win.c"), SV("build/win.o")}));
 #else
-  da_push(&sources,
-          ((Source){SV("src/platforms/linux/linux.c"), SV("build/linux.o")}));
+    da_push(&sources,
+            ((Source){SV("src/platforms/linux/linux.c"), SV("build/linux.o")}));
 #endif
 
     da_push(&headers, SV("src/fds.h"));
@@ -559,34 +588,46 @@ int main(int argc, char **argv)
     da_push(&headers, SV("src/headers/auth.h"));
     da_push(&headers, SV("build/version.h"));
     da_push(&headers, SV("src/platforms/platform.h"));
+    da_push(&headers, SV("src/pch.h"));
 #ifndef _WIN32
-  da_push(&headers, SV("src/platforms/linux/linux.h"));
+    da_push(&headers, SV("src/platforms/linux/linux.h"));
 #endif
 
     if (fds_dir_create_all("build") != 0 || !write_version_header(&config))
         return 1;
+    
+    precompile_header(&config, &cmd, &pool);
 
     f64 start = fds_time_now();
-    build_incremental(&config, &sources, &headers);
-    fds_log(FINFO, "Full build took: %.3fs", fds_time_now() - start);
-    write_compile_commands(&config, &sources);
+    build_incremental(&config, &cmd, &pool, &sources, &headers);
+    f64 build_time = fds_time_now() - start;
+    
+    link_executable(&config, &cmd, &sources);
+    fds_log(FINFO, "Build took: %.5fs", build_time);
 
+    // clang -std=c23 -fsanitize=address -x c-header src/pch.h
+
+    write_compile_commands(&config, &sources);
+    
+    sa_free(&cmd);
+    fds_procs_pool_free(&pool);
     da_free(&headers);
     da_free(&sources);
     temp_arena_destroy();
 
-  if (!config.is_build_successful)
-    return 1;
-  if (config.package && !package_release())
-    return 1;
+    if (!config.is_build_successful)
+        return 1;
+    if (config.package && !package_release())
+        return 1;
 
-  if (config.run_program_after_build) {
+    if (config.run_program_after_build)
+    {
 #ifdef _WIN32
-    fds_cmd_run_detached(EXE_PATH);
+        fds_cmd_run_detached(EXE_PATH);
 #else
-    fds_cmd_run_detached("./" EXE_PATH);
+        fds_cmd_run_detached("./" EXE_PATH);
 #endif
-  }
+    }
 
-  return 0;
+    return 0;
 }
