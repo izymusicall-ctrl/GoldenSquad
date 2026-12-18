@@ -7,9 +7,10 @@
 //      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.3.1
-//  Experimental changes
-//  be careful
+//	Version: 0.3.5
+//	Development rules: see FDS_MANIFEST.md.
+//
+//
 //
 //
 //
@@ -62,7 +63,11 @@ extern "C"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
 #include <time.h>
+#include <float.h>
+#include <math.h>
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -177,7 +182,8 @@ extern "C"
 
 #define DA_FIELDS \
     usize count;  \
-    usize capacity
+    usize capacity; \
+    fds_allocator *allocator
 
 #ifdef __cplusplus
 #define FDS_THREAD_LOCAL thread_local
@@ -435,13 +441,7 @@ extern "C"
     /* SV_NULL means "no value"; an empty but valid view is created with sv_new().
     Keep this distinct from sv_from_parts(NULL, 0), which normalizes to
     EMPTY_STR. */
-    static inline SV sv_null(void)
-    {
-        // FUCKING AI
-        // I USE zero BECAUSE cross-compile with c++
-        SV sv = zero;
-        return sv;
-    }
+    SV sv_null(void);
 
 #define SV_NULL sv_null()
 
@@ -653,6 +653,41 @@ extern "C"
         usize capacity;
     } FdsProcs;
 
+
+    typedef enum
+    {
+        FDS_PROC_TASK_INVALID = -1,
+        FDS_PROC_TASK_QUEUED = 0,
+        FDS_PROC_TASK_RUNNING,
+        FDS_PROC_TASK_DONE,
+        FDS_PROC_TASK_START_FAILED,
+        FDS_PROC_TASK_CANCELLED
+    } FdsProcTaskState;
+
+    typedef struct
+    {
+        char *command_line; /* Owned copy; released when the task starts or is cancelled. */
+        FdsProc proc;
+        fds_cmd_result result;
+        usize stdout_capacity;
+        usize stderr_capacity;
+        FdsProcTaskState state;
+        bool capture_ok;
+    } FdsProcTask;
+
+    typedef struct
+    {
+        FdsProcTask *items;
+        usize count;
+        usize capacity;
+        usize max_parallel;
+        usize running_count;
+        usize completed_count;
+        bool cancelled;
+    } FdsProcsPool;
+
+#define FDS_PROCS_POOL_INIT {0}
+
     /////////////////////////////////////////////
     ////               Compression        ///////
     /////////////////////////////////////////////
@@ -837,7 +872,7 @@ extern "C"
     // ================================================================================================================
     const char *fds_shift_args(s32 *argc, char ***argv);
     void fds_log_impl(fds_log_level level, const char *file, s32 line,
-                      const char *func, const char *fmt, ...) FDS_PRINTF_FMT(5, 6);
+                      const char *func, const char *fmt, ...);
     void fds_log_set_level(fds_log_level level);
     bool fds_log_set_file(const char *path);
     // Logging functions End
@@ -874,46 +909,24 @@ extern "C"
     Flag *find_flag(FlagSet *fs, SV name);
     void set_flag_value(Flag *f, SV val);
 
-    static inline void flagset_bool(FlagSet *fs, bool *ptr, const char *name,
-                                    bool defval, const char *usage)
-    {
-        flagset_var(fs, FLAG_BOOL, ptr, name, defval ? "true" : "false", usage);
-    }
-    static inline void flagset_string(FlagSet *fs, char **ptr, const char *name,
-                                      const char *defval, const char *usage)
-    {
-        flagset_var(fs, FLAG_STRING, ptr, name, defval, usage);
-    }
-    static inline void flagset_int(FlagSet *fs, s32 *ptr, const char *name,
-                                   s32 defval, const char *usage)
-    {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d", defval);
-        flagset_var(fs, FLAG_INT, ptr, name, buf, usage);
-    }
-    static inline void flagset_float(FlagSet *fs, f32 *ptr, const char *name,
-                                     f32 defval, const char *usage)
-    {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%g", (f64)defval);
-        flagset_var(fs, FLAG_FLOAT, ptr, name, buf, usage);
-    }
-    static inline void flagset_string_list(FlagSet *fs, void *list,
-                                           const char *name, const char *usage)
-    {
-        flagset_var(fs, FLAG_STRING_LIST, list, name, "", usage);
-    }
-    static inline void flagset_int_list(FlagSet *fs, void *list, const char *name,
-                                        const char *usage)
-    {
-        flagset_var(fs, FLAG_INT_LIST, list, name, "", usage);
-    }
+    /* Inline utilities below use the FDS formatter itself. */
+    s32 fds_snprintf(char *buf, usize size, const char *fmt, ...);
 
-    static inline void flagset_float_list(FlagSet *fs, void *list, const char *name,
-                                          const char *usage)
-    {
-        flagset_var(fs, FLAG_FLOAT_LIST, list, name, "", usage);
-    }
+    void flagset_bool(FlagSet *fs, bool *ptr, const char *name,
+                                    bool defval, const char *usage);
+    void flagset_string(FlagSet *fs, char **ptr, const char *name,
+                                      const char *defval, const char *usage);
+    void flagset_int(FlagSet *fs, s32 *ptr, const char *name,
+                                   s32 defval, const char *usage);
+    void flagset_float(FlagSet *fs, f32 *ptr, const char *name,
+                                     f32 defval, const char *usage);
+    void flagset_string_list(FlagSet *fs, void *list,
+                                           const char *name, const char *usage);
+    void flagset_int_list(FlagSet *fs, void *list, const char *name,
+                                        const char *usage);
+
+    void flagset_float_list(FlagSet *fs, void *list, const char *name,
+                                          const char *usage);
 
     // Flag parser fuctions End
     // ================================================================================================================
@@ -960,7 +973,7 @@ extern "C"
     // Sort the array. If cmp == NULL, strcmp() is used.
     void sa_sort(StringArray *sa, s32 (*cmp)(const void *, const void *));
 
-    bool sa_pushf(StringArray *sa, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
+    bool sa_pushf(StringArray *sa, const char *fmt, ...);
     
     bool sa_push_sv(StringArray *sa, SV sv);
     
@@ -1077,13 +1090,231 @@ extern "C"
     SB sb_clone(const SB *sb);
 
     // Appends a string with formatting
-    void sb_appendf(SB *sb, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
+    void sb_appendf(SB *sb, const char *fmt, ...);
     // String builder fuctions End
     // ================================================================================================================
 
-    // Time utils fuctions Start
+    // Calendar date/time utilities
     // ================================================================================================================
 
+    /* FdsTime описує wall-clock дату/час; Unix-конверсії трактують його як UTC.
+     * Функції з готовим FdsTime* вимагають валідне значення, якщо не зазначено інше.
+     * Модуль не виділяє пам'ять. */
+    /* Межі підтримуваного діапазону. */
+#define FDS_TIME_MIN_YEAR  1
+#define FDS_TIME_MAX_YEAR  9999
+#define FDS_TIME_UNIX_MIN  (-62135596800LL)  /* 0001-01-01 00:00:00 UTC */
+#define FDS_TIME_UNIX_MAX  (253402300799LL)  /* 9999-12-31 23:59:59 UTC */
+
+    /* Достатній розмір буфера для будь-якого fds_time_format*. */
+#define FDS_TIME_BUF_SIZE  40
+
+    /* Дата й час без прив'язки до поясу (wall-clock). */
+    typedef struct {
+        int year;    /* 1..9999 */
+        int month;   /* 1..12 */
+        int day;     /* 1..31 */
+        int hour;    /* 0..23 */
+        int minute;  /* 0..59 */
+        int second;  /* 0..59 */
+    } FdsTime;
+
+
+
+    /* ========================================================================
+     *  Високосні роки та валідація
+     * ====================================================================== */
+
+    bool fds_time_is_leap(int y);
+
+    /* Днів у місяці (m = 1..12); для некоректного місяця повертає 0. */
+    int fds_time_days_in_month(int y, int m);
+
+    int fds_time_days_in_year(int y);
+
+    bool fds_time_is_valid(const FdsTime *t);
+
+    int fds_time_day_of_year(const FdsTime *t);
+
+    /* Створити з компонентів. false, якщо дата некоректна (out не змінюється). */
+    bool fds_time_make(FdsTime *out, int y, int mo, int d,
+                                     int h, int mi, int s);
+
+    /* ========================================================================
+     *  Календарна математика та Unix time (UTC)
+     * ====================================================================== */
+
+    /* Дні від 1970-01-01 (алгоритм H. Hinnant). */
+    int64_t fds_time_days_from_civil(int y, int m, int d);
+
+    void fds_time_civil_from_days(int64_t z, int *y, int *m, int *d);
+
+    /* FdsTime (трактується як UTC) -> Unix time. Вимагає валідний ненульовий t. */
+    int64_t fds_time_to_unix(const FdsTime *t);
+
+    /* Unix time -> FdsTime (UTC).
+     * Значення поза [FDS_TIME_UNIX_MIN, FDS_TIME_UNIX_MAX] обрізаються до меж. */
+    FdsTime fds_time_from_unix(int64_t ts);
+
+    int64_t fds_time_now_unix(void);
+    FdsTime fds_time_now_utc(void);
+
+    /* День тижня: 0 = неділя ... 6 = субота; -1 для невалідної дати. */
+    int fds_time_weekday(const FdsTime *t);
+
+    /* ========================================================================
+     *  Порівняння, різниця, додавання
+     * ====================================================================== */
+
+    /* -1 / 0 / 1 для a < b / a == b / a > b. Обидва вказівники мають бути
+     * ненульовими, а значення — валідними та в одному часовому поясі. */
+    int fds_time_compare(const FdsTime *a, const FdsTime *b);
+
+    /* a - b у секундах. Обидва вказівники мають бути ненульовими й валідними. */
+    int64_t fds_time_diff_seconds(const FdsTime *a, const FdsTime *b);
+
+    /* a - b у ПОВНИХ добах (відкидається дробова частина, до нуля).
+     * 10.11 01:00 - 09.11 23:00 = 0 днів. */
+    int64_t fds_time_diff_days(const FdsTime *a, const FdsTime *b);
+
+    /* a - b у календарних днях, час доби ігнорується.
+     * 10.11 01:00 - 09.11 23:00 = 1 день. */
+    int64_t fds_time_diff_calendar_days(const FdsTime *a, const FdsTime *b);
+
+    /* Додавання інтервалів вимагає валідний ненульовий t; результат обмежується
+     * підтримуваним діапазоном років 0001..9999. */
+    FdsTime fds_time_add_seconds(const FdsTime *t, int64_t sec);
+
+    FdsTime fds_time_add_days(const FdsTime *t, int64_t days);
+
+    /* Додати місяці (можна від'ємні). Якщо дня в новому місяці немає —
+     * береться останній день (31.01 + 1 міс = 28/29.02). Час доби зберігається.
+     * Результат обрізається до років 0001..9999. */
+    FdsTime fds_time_add_months(const FdsTime *t, int64_t months);
+
+    /* 29.02.2024 + 1 рік = 28.02.2025. */
+    FdsTime fds_time_add_years(const FdsTime *t, int64_t years);
+
+    /* ========================================================================
+     *  Часові пояси та літній час (DST)
+     *
+     *  Вбудовані правила (без tzdb):
+     *   - FDS_DST_EU: остання неділя березня 01:00 UTC -> остання неділя жовтня 01:00 UTC
+     *   - FDS_DST_US: 2-га неділя березня 02:00 -> 1-ша неділя листопада 02:00 (локально)
+     *  Це поточні правила (EU з 1996, US з 2007); для старіших дат вони
+     *  можуть не збігатися з історією. Південна півкуля не підтримується.
+     * ====================================================================== */
+
+    typedef enum { FDS_DST_NONE = 0, FDS_DST_EU, FDS_DST_US } FdsDstRule;
+
+    typedef struct {
+        const char *name;
+        int std_offset_min;   /* зсув зимового часу від UTC, хвилини */
+        FdsDstRule dst;
+    } FdsZone;
+
+    bool fds_time_zone_is_valid(const FdsZone *z);
+
+    static const FdsZone FDS_ZONE_UTC      = { "UTC",                 0,    FDS_DST_NONE };
+    static const FdsZone FDS_ZONE_KYIV     = { "Europe/Kyiv",         120,  FDS_DST_EU   };
+    static const FdsZone FDS_ZONE_WARSAW   = { "Europe/Warsaw",       60,   FDS_DST_EU   };
+    static const FdsZone FDS_ZONE_BERLIN   = { "Europe/Berlin",       60,   FDS_DST_EU   };
+    static const FdsZone FDS_ZONE_PARIS    = { "Europe/Paris",        60,   FDS_DST_EU   };
+    static const FdsZone FDS_ZONE_LONDON   = { "Europe/London",       0,    FDS_DST_EU   };
+    static const FdsZone FDS_ZONE_NEW_YORK = { "America/New_York",    -300, FDS_DST_US   };
+    static const FdsZone FDS_ZONE_CHICAGO  = { "America/Chicago",     -360, FDS_DST_US   };
+    static const FdsZone FDS_ZONE_LA       = { "America/Los_Angeles", -480, FDS_DST_US   };
+    static const FdsZone FDS_ZONE_TOKYO    = { "Asia/Tokyo",          540,  FDS_DST_NONE };
+
+    /* Зона з фіксованим зсувом без DST (напр. 330 для +05:30).
+     * Допустимий зсув: від -14:00 до +14:00; перевірити через
+     * fds_time_zone_is_valid(), якщо значення прийшло з користувацького вводу. */
+    FdsZone fds_time_zone_fixed(int offset_min);
+
+    /* Пошук у невеликому вбудованому списку назв; це не повна реалізація IANA tzdb. */
+    const FdsZone *fds_time_zone_find(const char *name);
+
+    /* n-й (1..4) або останній (n = -1) день тижня wd (0 = нд) у місяці -> число. */
+    int fds_time_nth_weekday(int y, int m, int wd, int n);
+
+    /* Межі літнього часу в UTC для року. false, якщо зона без DST. */
+    bool fds_time_zone_dst_range(const FdsZone *z, int year,
+                                               int64_t *start, int64_t *end);
+
+    /* Чи діє літній час у зоні в момент UTC ts. */
+    bool fds_time_zone_is_dst(const FdsZone *z, int64_t ts);
+
+    /* Поточний зсув від UTC (з урахуванням DST), хвилини. */
+    int fds_time_zone_offset_min(const FdsZone *z, int64_t ts);
+
+    /* UTC Unix time -> локальний час у зоні. */
+    FdsTime fds_time_utc_to_local(int64_t ts, const FdsZone *z);
+
+    /* Поточний локальний час у зоні. Не плутати з монотонним fds_time_now(). */
+    FdsTime fds_time_now_in_zone(const FdsZone *z);
+
+    typedef enum {
+        FDS_LOCAL_OK        = 0,   /* час однозначний */
+        FDS_LOCAL_AMBIGUOUS = 1,   /* година повторюється (перехід на зимовий); обрано перше входження (літнє) */
+        FDS_LOCAL_GAP       = -1,  /* такого часу немає (перехід на літній); результат зсунуто вперед */
+        FDS_LOCAL_INVALID   = -2   /* некоректна дата, зона або вихідний параметр */
+    } FdsLocalResult;
+
+    /* Локальний час у зоні -> UTC Unix time. */
+    FdsLocalResult fds_time_local_to_utc(const FdsTime *t,
+                                                       const FdsZone *z,
+                                                       int64_t *out);
+
+    /* Часовий пояс системи (з ОС): зсув у хвилинах і ознака DST для моменту ts.
+     * false при помилці (ts поза діапазоном time_t, збій localtime).
+     * На платформах без localtime_r/localtime_s fallback через localtime може
+     * використовувати спільний внутрішній буфер і бути непотокобезпечним. */
+    bool fds_time_system_offset_min(int64_t ts, int *offset_min,
+                                                  bool *is_dst);
+
+    /* ========================================================================
+     *  Парсинг
+     *
+     *  Формати:
+     *    "10.11.2027"                    — тільки дата (00:00:00)
+     *    "11.02.2025 22:09"              — дата + час (секунди необов'язкові)
+     *    "11.02.2025, 22:09:30"          — також через кому
+     *    "2025-02-11T22:09:30"           — ISO ("T" або пробіл)
+     *    "11.02.2025 22:09 +02:00"       — зі зсувом (+HH:MM, +HHMM, Z)
+     *  Роздільники дати: '.', '-', '/'. Рік у форматі Д.М.Р — рівно 4 цифри.
+     *  Пробіли на початку й в кінці ігноруються.
+     * ====================================================================== */
+
+
+
+
+
+    /* Розширений розбір: повертає час «як написано» + зсув, якщо він був.
+     * has_offset / offset_min можуть бути NULL. */
+    bool fds_time_parse_ex(const char *str, FdsTime *out,
+                                         bool *has_offset, int *offset_min);
+
+    /* Простий розбір. Якщо в рядку був зсув (+02:00 / Z), результат
+     * переводиться в UTC; інакше повертається час як написано. */
+    bool fds_time_parse(const char *str, FdsTime *out);
+
+    /* ========================================================================
+     *  Форматування (повертають як snprintf: кількість символів без '\0'
+     *  або від'ємне значення при помилці; буфер FDS_TIME_BUF_SIZE достатній)
+     * ====================================================================== */
+
+    /* "DD.MM.YYYY HH:MM:SS" */
+    int fds_time_format(char *buf, size_t size, const FdsTime *t);
+
+    /* "DD.MM.YYYY" */
+    int fds_time_format_date(char *buf, size_t size, const FdsTime *t);
+
+    /* ISO 8601: "2025-02-11T22:09:00+02:00". t має бути локальним wall-clock
+     * значенням для переданого offset_min; функція сама час не конвертує. */
+    int fds_time_format_iso(char *buf, size_t size, const FdsTime *t,
+                                          int offset_min);
+
+    // Monotonic timer utilities (independent from calendar time).
     f64 fds_time_now(void);
     void fds_sleep_ms(s32 milliseconds);
 
@@ -1359,6 +1590,31 @@ extern "C"
     // Call fds_procs_wait() after kill_all() and before free() to reap children.
     void fds_procs_free(FdsProcs *procs);
 
+
+    // Queued process pool. All pool operations must be called from one thread.
+    // Initialize a fresh/zero-initialized pool. max_parallel == 0 selects the
+    // detected CPU count (at least one).
+    bool fds_procs_pool_init(FdsProcsPool *pool, usize max_parallel);
+    // Commands are copied/rendered on submit; caller retains ownership of cmd.
+    bool fds_procs_pool_submit(FdsProcsPool *pool, const char *cmd_utf8);
+    bool fds_procs_pool_submit_sa(FdsProcsPool *pool, const FdsCmd *cmd);
+    // Starts queued jobs up to max_parallel and drains output from running jobs.
+    // Returns the number of tasks that became terminal during this call.
+    usize fds_procs_pool_update(FdsProcsPool *pool);
+    bool fds_procs_pool_is_done(const FdsProcsPool *pool);
+    // Blocks until all jobs are terminal. False means start/capture failure,
+    // cancellation, or at least one non-zero process exit code.
+    bool fds_procs_pool_wait(FdsProcsPool *pool);
+    FdsProcTaskState fds_procs_pool_task_state(const FdsProcsPool *pool,
+                                               usize task_index);
+    // Borrowed result; valid after the task reaches a terminal state.
+    const fds_cmd_result *fds_procs_pool_result(const FdsProcsPool *pool,
+                                                usize task_index);
+    // Kills and reaps running jobs, and marks queued jobs cancelled.
+    void fds_procs_pool_cancel(FdsProcsPool *pool);
+    // Releases all pool memory. Active jobs are terminated and reaped first.
+    void fds_procs_pool_free(FdsProcsPool *pool);
+
 #define fds_procs_foreach(it, procs)                                 \
     for (FdsProc *it = ((procs)->count > 0) ? (procs)->items : NULL; \
          it && it < (procs)->items + (procs)->count; ++it)
@@ -1626,6 +1882,359 @@ extern "C"
     // Procs fuctions End
     // ================================================================================================================
 
+
+    //=======================================================
+    //                 Custom & Extended Formatter
+    //=======================================================
+    // Supports common printf-style conversions (%d, %s, %.2f, %*.*s, %n, etc.)
+    // and FDS extensions. Formatting is implemented internally; floating-point
+    // output prioritizes speed and deterministic useful precision over exact
+    // bit-for-bit compatibility with every C runtime rounding edge case.
+    //   - Binary integers: %b / %B (with # for 0b/0B)
+    //   - Custom registered printers: %{name}, %{name:opts}, {name}, {name:opts},
+    //     or single-char %<c>
+    //   - Alternative typed syntax: {d}, {s:>10}, {f:.2}, {b:08}, {sv}, {sb},
+    //     {bool}, {time:iso}, {{ / }}
+    //   - C11 _Generic auto-typed syntax via fds_print / fds_println / fds_format /
+    //     fds_sb_format: {}, {:08x}, {:.2}, {0}, {1:>10}
+
+    typedef struct
+    {
+        char align;    /* '<', '>', '^', or 0 */
+        char fill;     /* fill character (default ' ') */
+        char sign;     /* '+', '-', ' ', or 0 */
+        bool alt;      /* '#' */
+        bool zero_pad; /* '0' */
+        s32 width;     /* -1 if unspecified */
+        s32 precision; /* -1 if unspecified */
+        char conv;     /* conversion specifier char, or 0 */
+        SV opts;       /* raw options slice after ':' (or empty) */
+    } FdsFmtSpec;
+
+    typedef void (*FdsFmtFn)(SB *out, const void *arg, const FdsFmtSpec *spec,
+                             void *user_data);
+
+    /* Thread-safe custom formatter registration.
+     * Single-character names (e.g. "V") can also be invoked as %V if they do not
+     * collide with standard printf specifiers. Any name can be invoked as
+     * %{name}, %{name:opts}, {name}, or {name:opts}. */
+    bool fds_fmt_register(const char *name, FdsFmtFn fn, void *user_data);
+    bool fds_fmt_unregister(const char *name);
+    void fds_fmt_clear_custom(void);
+
+    /* va_list / variadic formatting API (standard printf + extended + typed {…}) */
+    void fds_sb_vappendf(SB *sb, const char *fmt, va_list ap);
+    void fds_sb_appendf(SB *sb, const char *fmt, ...);
+    s32 fds_vsnprintf(char *buf, usize size, const char *fmt, va_list ap);
+    s32 fds_snprintf(char *buf, usize size, const char *fmt, ...);
+    char *fds_vsprintf(const char *fmt, va_list ap); /* release with fds_free() */
+    char *fds_sprintf(const char *fmt, ...);         /* release with fds_free() */
+    char *fds_temp_sprintf(const char *fmt, ...);    /* temp_arena_get() */
+    s32 fds_vfprintf(FILE *stream, const char *fmt, va_list ap);
+    s32 fds_fprintf(FILE *stream, const char *fmt, ...);
+    s32 fds_printf(const char *fmt, ...);
+
+    /* Type-safe argument wrapper for auto-typed {} / {:opts} formatting */
+    typedef enum
+    {
+        FDS_FMT_ARG_NONE = 0,
+        FDS_FMT_ARG_BOOL,
+        FDS_FMT_ARG_CHAR,
+        FDS_FMT_ARG_WCHAR,
+        FDS_FMT_ARG_WSTR,
+        FDS_FMT_ARG_S64,
+        FDS_FMT_ARG_U64,
+        FDS_FMT_ARG_F64,
+        FDS_FMT_ARG_LD,
+        FDS_FMT_ARG_CSTR,
+        FDS_FMT_ARG_PTR,
+        FDS_FMT_ARG_SV,
+        FDS_FMT_ARG_SB,
+        FDS_FMT_ARG_TIME,
+        FDS_FMT_ARG_PATH,
+        FDS_FMT_ARG_CUSTOM
+    } FdsFmtArgKind;
+
+    typedef struct
+    {
+        FdsFmtArgKind kind;
+        union
+        {
+            bool b;
+            char c;
+            wchar_t wc;
+            const wchar_t *ws;
+            s64 i;
+            u64 u;
+            f64 f;
+            long double ld;
+            const char *s;
+            const void *p;
+            SV sv;
+            const SB *sb;
+            FdsTime time;
+            FdsPath path;
+            struct { const void *ptr; FdsFmtFn fn; void *user_data; } custom;
+        } as;
+    } FdsFmtArg;
+
+    /* Custom typed values: the pointed-to object must outlive the formatting call. */
+    FdsFmtArg fds_fmt_arg_custom(const void *ptr, FdsFmtFn fn,
+                                                void *user_data);
+
+    FdsFmtArg fds_fmt_arg_passthrough(FdsFmtArg v);
+
+#define FDS_FMT_CUSTOM_PTR(ptr, fn, user_data) \
+    fds_fmt_arg_custom((const void *)(ptr), (fn), (user_data))
+/* Use with an lvalue whose lifetime covers the formatting call. */
+#define FDS_FMT_CUSTOM_REF(value, fn, user_data) \
+    FDS_FMT_CUSTOM_PTR(&(value), (fn), (user_data))
+#define FDS_FMT_ENUM(value) fds_fmt_arg_s64((s64)(value))
+#define FDS_FMT_WCHAR(value) fds_fmt_arg_wchar((wchar_t)(value))
+#define FDS_FMT_DEFINE_CUSTOM_TYPE(Type, name, formatter_fn)                 \
+    static FdsFmtArg fds_fmt_arg_##name(const Type *value)             \
+    {                                                                         \
+        return fds_fmt_arg_custom(value, (formatter_fn), NULL);                \
+    }                                                                         \
+    typedef int fds_fmt_custom_type_##name##_semicolon
+
+    FdsFmtArg fds_fmt_arg_bool(bool v);
+    FdsFmtArg fds_fmt_arg_char(char v);
+    FdsFmtArg fds_fmt_arg_wchar(wchar_t v);
+    FdsFmtArg fds_fmt_arg_wstr(const wchar_t *v);
+    FdsFmtArg fds_fmt_arg_s64(s64 v);
+    FdsFmtArg fds_fmt_arg_u64(u64 v);
+    FdsFmtArg fds_fmt_arg_f64(f64 v);
+    FdsFmtArg fds_fmt_arg_ld(long double v);
+    FdsFmtArg fds_fmt_arg_cstr(const char *v);
+    FdsFmtArg fds_fmt_arg_ptr(const void *v);
+    FdsFmtArg fds_fmt_arg_sv(SV v);
+    FdsFmtArg fds_fmt_arg_sb(const SB *v);
+    FdsFmtArg fds_fmt_arg_time(FdsTime v);
+    FdsFmtArg fds_fmt_arg_path(FdsPath v);
+
+    void fds_sb_format_args(SB *sb, const char *fmt, usize argc,
+                            const FdsFmtArg *args);
+    char *fds_format_args(const char *fmt, usize argc, const FdsFmtArg *args);
+    char *fds_temp_format_args(const char *fmt, usize argc,
+                               const FdsFmtArg *args);
+    s32 fds_fprint_args(FILE *stream, const char *fmt, usize argc,
+                        const FdsFmtArg *args, bool newline);
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define FDS_FMT_ARG(x) _Generic((x),                                          \
+    _Bool: fds_fmt_arg_bool,                                                  \
+    FdsFmtArg: fds_fmt_arg_passthrough,                                       \
+    char: fds_fmt_arg_char,                                                   \
+    signed char: fds_fmt_arg_s64,                                             \
+    short: fds_fmt_arg_s64,                                                   \
+    int: fds_fmt_arg_s64,                                                     \
+    long: fds_fmt_arg_s64,                                                    \
+    long long: fds_fmt_arg_s64,                                               \
+    unsigned char: fds_fmt_arg_u64,                                           \
+    unsigned short: fds_fmt_arg_u64,                                          \
+    unsigned int: fds_fmt_arg_u64,                                            \
+    unsigned long: fds_fmt_arg_u64,                                           \
+    unsigned long long: fds_fmt_arg_u64,                                      \
+    float: fds_fmt_arg_f64,                                                   \
+    double: fds_fmt_arg_f64,                                                  \
+    long double: fds_fmt_arg_ld,                                              \
+    char *: fds_fmt_arg_cstr,                                                 \
+    const char *: fds_fmt_arg_cstr,                                           \
+    wchar_t *: fds_fmt_arg_wstr,                                              \
+    const wchar_t *: fds_fmt_arg_wstr,                                        \
+    void *: fds_fmt_arg_ptr,                                                  \
+    const void *: fds_fmt_arg_ptr,                                            \
+    SV: fds_fmt_arg_sv,                                                       \
+    SB *: fds_fmt_arg_sb,                                                     \
+    const SB *: fds_fmt_arg_sb,                                               \
+    FdsTime: fds_fmt_arg_time,                                                \
+    FdsPath: fds_fmt_arg_path,                                                \
+    default: fds_fmt_arg_ptr)(x)
+
+#define FDS_PP_CAT_(a, b) a##b
+#define FDS_PP_CAT(a, b) FDS_PP_CAT_(a, b)
+#define FDS_PP_NARG_(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12,   \
+                     _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23,   \
+                     _24, _25, _26, _27, _28, _29, _30, _31, _32, _33, N, ...) N
+#define FDS_PP_NARG(...)                                                      \
+    FDS_PP_NARG_(__VA_ARGS__, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, \
+                 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6,  \
+                 5, 4, 3, 2, 1, 0)
+
+#define FDS_MAP_0(m, ...)
+#define FDS_MAP_1(m, x) m(x)
+#define FDS_MAP_2(m, x, ...) m(x), FDS_MAP_1(m, __VA_ARGS__)
+#define FDS_MAP_3(m, x, ...) m(x), FDS_MAP_2(m, __VA_ARGS__)
+#define FDS_MAP_4(m, x, ...) m(x), FDS_MAP_3(m, __VA_ARGS__)
+#define FDS_MAP_5(m, x, ...) m(x), FDS_MAP_4(m, __VA_ARGS__)
+#define FDS_MAP_6(m, x, ...) m(x), FDS_MAP_5(m, __VA_ARGS__)
+#define FDS_MAP_7(m, x, ...) m(x), FDS_MAP_6(m, __VA_ARGS__)
+#define FDS_MAP_8(m, x, ...) m(x), FDS_MAP_7(m, __VA_ARGS__)
+#define FDS_MAP_9(m, x, ...) m(x), FDS_MAP_8(m, __VA_ARGS__)
+#define FDS_MAP_10(m, x, ...) m(x), FDS_MAP_9(m, __VA_ARGS__)
+#define FDS_MAP_11(m, x, ...) m(x), FDS_MAP_10(m, __VA_ARGS__)
+#define FDS_MAP_12(m, x, ...) m(x), FDS_MAP_11(m, __VA_ARGS__)
+#define FDS_MAP_13(m, x, ...) m(x), FDS_MAP_12(m, __VA_ARGS__)
+#define FDS_MAP_14(m, x, ...) m(x), FDS_MAP_13(m, __VA_ARGS__)
+#define FDS_MAP_15(m, x, ...) m(x), FDS_MAP_14(m, __VA_ARGS__)
+#define FDS_MAP_16(m, x, ...) m(x), FDS_MAP_15(m, __VA_ARGS__)
+#define FDS_MAP_17(m, x, ...) m(x), FDS_MAP_16(m, __VA_ARGS__)
+#define FDS_MAP_18(m, x, ...) m(x), FDS_MAP_17(m, __VA_ARGS__)
+#define FDS_MAP_19(m, x, ...) m(x), FDS_MAP_18(m, __VA_ARGS__)
+#define FDS_MAP_20(m, x, ...) m(x), FDS_MAP_19(m, __VA_ARGS__)
+#define FDS_MAP_21(m, x, ...) m(x), FDS_MAP_20(m, __VA_ARGS__)
+#define FDS_MAP_22(m, x, ...) m(x), FDS_MAP_21(m, __VA_ARGS__)
+#define FDS_MAP_23(m, x, ...) m(x), FDS_MAP_22(m, __VA_ARGS__)
+#define FDS_MAP_24(m, x, ...) m(x), FDS_MAP_23(m, __VA_ARGS__)
+#define FDS_MAP_25(m, x, ...) m(x), FDS_MAP_24(m, __VA_ARGS__)
+#define FDS_MAP_26(m, x, ...) m(x), FDS_MAP_25(m, __VA_ARGS__)
+#define FDS_MAP_27(m, x, ...) m(x), FDS_MAP_26(m, __VA_ARGS__)
+#define FDS_MAP_28(m, x, ...) m(x), FDS_MAP_27(m, __VA_ARGS__)
+#define FDS_MAP_29(m, x, ...) m(x), FDS_MAP_28(m, __VA_ARGS__)
+#define FDS_MAP_30(m, x, ...) m(x), FDS_MAP_29(m, __VA_ARGS__)
+#define FDS_MAP_31(m, x, ...) m(x), FDS_MAP_30(m, __VA_ARGS__)
+#define FDS_MAP_32(m, x, ...) m(x), FDS_MAP_31(m, __VA_ARGS__)
+
+#define FDS_FMT_SB_0(sb, fmt) fds_sb_format_args((sb), (fmt), 0, NULL)
+#define FDS_FMT_SB_N(N, sb, fmt, ...)                                         \
+    fds_sb_format_args(                                                       \
+        (sb), (fmt), (N),                                                     \
+        ((const FdsFmtArg[]){FDS_PP_CAT(FDS_MAP_, N)(FDS_FMT_ARG, __VA_ARGS__)}))
+#define FDS_FMT_SB_SEL(N) FDS_PP_CAT(FDS_FMT_SB_CALL_, N)
+#define FDS_FMT_SB_CALL_1(sb, fmt) FDS_FMT_SB_0(sb, fmt)
+#define FDS_FMT_SB_CALL_2(sb, fmt, ...) FDS_FMT_SB_N(1, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_3(sb, fmt, ...) FDS_FMT_SB_N(2, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_4(sb, fmt, ...) FDS_FMT_SB_N(3, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_5(sb, fmt, ...) FDS_FMT_SB_N(4, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_6(sb, fmt, ...) FDS_FMT_SB_N(5, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_7(sb, fmt, ...) FDS_FMT_SB_N(6, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_8(sb, fmt, ...) FDS_FMT_SB_N(7, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_9(sb, fmt, ...) FDS_FMT_SB_N(8, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_10(sb, fmt, ...) FDS_FMT_SB_N(9, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_11(sb, fmt, ...) FDS_FMT_SB_N(10, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_12(sb, fmt, ...) FDS_FMT_SB_N(11, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_13(sb, fmt, ...) FDS_FMT_SB_N(12, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_14(sb, fmt, ...) FDS_FMT_SB_N(13, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_15(sb, fmt, ...) FDS_FMT_SB_N(14, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_16(sb, fmt, ...) FDS_FMT_SB_N(15, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_17(sb, fmt, ...) FDS_FMT_SB_N(16, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_18(sb, fmt, ...) FDS_FMT_SB_N(17, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_19(sb, fmt, ...) FDS_FMT_SB_N(18, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_20(sb, fmt, ...) FDS_FMT_SB_N(19, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_21(sb, fmt, ...) FDS_FMT_SB_N(20, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_22(sb, fmt, ...) FDS_FMT_SB_N(21, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_23(sb, fmt, ...) FDS_FMT_SB_N(22, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_24(sb, fmt, ...) FDS_FMT_SB_N(23, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_25(sb, fmt, ...) FDS_FMT_SB_N(24, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_26(sb, fmt, ...) FDS_FMT_SB_N(25, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_27(sb, fmt, ...) FDS_FMT_SB_N(26, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_28(sb, fmt, ...) FDS_FMT_SB_N(27, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_29(sb, fmt, ...) FDS_FMT_SB_N(28, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_30(sb, fmt, ...) FDS_FMT_SB_N(29, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_31(sb, fmt, ...) FDS_FMT_SB_N(30, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_32(sb, fmt, ...) FDS_FMT_SB_N(31, sb, fmt, __VA_ARGS__)
+#define FDS_FMT_SB_CALL_33(sb, fmt, ...) FDS_FMT_SB_N(32, sb, fmt, __VA_ARGS__)
+
+#define fds_sb_format(sb, ...)                                                \
+    FDS_FMT_SB_SEL(FDS_PP_NARG(__VA_ARGS__))(sb, __VA_ARGS__)
+
+#define FDS_FMT_STR_CALL_0(fn, fmt) fn((fmt), 0, NULL)
+#define FDS_FMT_STR_CALL_N(N, fn, fmt, ...)                                   \
+    fn((fmt), (N),                                                            \
+       ((const FdsFmtArg[]){FDS_PP_CAT(FDS_MAP_, N)(FDS_FMT_ARG, __VA_ARGS__)}))
+#define FDS_FMT_STR_CALL_1(fn, fmt) FDS_FMT_STR_CALL_0(fn, fmt)
+#define FDS_FMT_STR_CALL_2(fn, fmt, ...) FDS_FMT_STR_CALL_N(1, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_3(fn, fmt, ...) FDS_FMT_STR_CALL_N(2, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_4(fn, fmt, ...) FDS_FMT_STR_CALL_N(3, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_5(fn, fmt, ...) FDS_FMT_STR_CALL_N(4, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_6(fn, fmt, ...) FDS_FMT_STR_CALL_N(5, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_7(fn, fmt, ...) FDS_FMT_STR_CALL_N(6, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_8(fn, fmt, ...) FDS_FMT_STR_CALL_N(7, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_9(fn, fmt, ...) FDS_FMT_STR_CALL_N(8, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_10(fn, fmt, ...) FDS_FMT_STR_CALL_N(9, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_11(fn, fmt, ...) FDS_FMT_STR_CALL_N(10, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_12(fn, fmt, ...) FDS_FMT_STR_CALL_N(11, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_13(fn, fmt, ...) FDS_FMT_STR_CALL_N(12, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_14(fn, fmt, ...) FDS_FMT_STR_CALL_N(13, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_15(fn, fmt, ...) FDS_FMT_STR_CALL_N(14, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_16(fn, fmt, ...) FDS_FMT_STR_CALL_N(15, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_17(fn, fmt, ...) FDS_FMT_STR_CALL_N(16, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_18(fn, fmt, ...) FDS_FMT_STR_CALL_N(17, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_19(fn, fmt, ...) FDS_FMT_STR_CALL_N(18, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_20(fn, fmt, ...) FDS_FMT_STR_CALL_N(19, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_21(fn, fmt, ...) FDS_FMT_STR_CALL_N(20, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_22(fn, fmt, ...) FDS_FMT_STR_CALL_N(21, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_23(fn, fmt, ...) FDS_FMT_STR_CALL_N(22, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_24(fn, fmt, ...) FDS_FMT_STR_CALL_N(23, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_25(fn, fmt, ...) FDS_FMT_STR_CALL_N(24, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_26(fn, fmt, ...) FDS_FMT_STR_CALL_N(25, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_27(fn, fmt, ...) FDS_FMT_STR_CALL_N(26, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_28(fn, fmt, ...) FDS_FMT_STR_CALL_N(27, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_29(fn, fmt, ...) FDS_FMT_STR_CALL_N(28, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_30(fn, fmt, ...) FDS_FMT_STR_CALL_N(29, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_31(fn, fmt, ...) FDS_FMT_STR_CALL_N(30, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_32(fn, fmt, ...) FDS_FMT_STR_CALL_N(31, fn, fmt, __VA_ARGS__)
+#define FDS_FMT_STR_CALL_33(fn, fmt, ...) FDS_FMT_STR_CALL_N(32, fn, fmt, __VA_ARGS__)
+
+#define fds_format(...)                                                       \
+    FDS_PP_CAT(FDS_FMT_STR_CALL_, FDS_PP_NARG(__VA_ARGS__))(                  \
+        fds_format_args, __VA_ARGS__)
+#define fds_temp_format(...)                                                  \
+    FDS_PP_CAT(FDS_FMT_STR_CALL_, FDS_PP_NARG(__VA_ARGS__))(                  \
+        fds_temp_format_args, __VA_ARGS__)
+
+#define FDS_FMT_FP_CALL_0(stream, nl, fmt)                                    \
+    fds_fprint_args((stream), (fmt), 0, NULL, (nl))
+#define FDS_FMT_FP_CALL_N(N, stream, nl, fmt, ...)                            \
+    fds_fprint_args(                                                          \
+        (stream), (fmt), (N),                                                 \
+        ((const FdsFmtArg[]){FDS_PP_CAT(FDS_MAP_, N)(FDS_FMT_ARG, __VA_ARGS__)}), \
+        (nl))
+#define FDS_FMT_FP_CALL_1(s, nl, fmt) FDS_FMT_FP_CALL_0(s, nl, fmt)
+#define FDS_FMT_FP_CALL_2(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(1, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_3(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(2, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_4(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(3, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_5(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(4, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_6(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(5, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_7(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(6, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_8(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(7, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_9(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(8, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_10(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(9, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_11(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(10, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_12(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(11, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_13(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(12, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_14(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(13, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_15(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(14, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_16(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(15, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_17(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(16, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_18(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(17, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_19(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(18, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_20(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(19, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_21(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(20, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_22(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(21, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_23(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(22, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_24(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(23, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_25(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(24, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_26(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(25, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_27(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(26, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_28(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(27, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_29(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(28, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_30(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(29, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_31(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(30, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_32(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(31, s, nl, fmt, __VA_ARGS__)
+#define FDS_FMT_FP_CALL_33(s, nl, fmt, ...) FDS_FMT_FP_CALL_N(32, s, nl, fmt, __VA_ARGS__)
+
+#define fds_fprint(stream, ...)                                               \
+    FDS_PP_CAT(FDS_FMT_FP_CALL_, FDS_PP_NARG(__VA_ARGS__))(                   \
+        stream, false, __VA_ARGS__)
+#define fds_fprintln(stream, ...)                                             \
+    FDS_PP_CAT(FDS_FMT_FP_CALL_, FDS_PP_NARG(__VA_ARGS__))(                   \
+        stream, true, __VA_ARGS__)
+#define fds_print(...) fds_fprint(stdout, __VA_ARGS__)
+#define fds_println(...) fds_fprintln(stdout, __VA_ARGS__)
+#endif /* C11 _Generic */
+
 #ifndef FDS_MALLOC
 #define FDS_CALLOC(a, p) fds_calloc((a), (p))
 #define FDS_MALLOC(sz) fds_alloc(sz)
@@ -1654,15 +2263,7 @@ extern "C"
 #define fds_cmd_append_many(cmd, ...) sa_pushm((cmd), __VA_ARGS__)
 #define fds_cmd_free(cmd) sa_free((cmd))
 
-    static inline void _fds_auto_cleanup(void *p)
-    {
-        void **ptr_to_handle = (void **)p;
-        if (ptr_to_handle && *ptr_to_handle)
-        {
-            fds_free(*ptr_to_handle);
-            *ptr_to_handle = NULL;
-        }
-    }
+    void _fds_auto_cleanup(void *p);
 
 #if defined(__GNUC__) || defined(__clang__)
 #define fds_auto __attribute__((cleanup(_fds_auto_cleanup)))
@@ -1677,7 +2278,7 @@ extern "C"
     void temp_arena_destroy(void);
     void fds_thread_cleanup(void);
     void temp_arena_restore_mark(FixedArenaMark *mark);
-    char *temp_arena_sprintf(FixedArena *arena, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
+    char *temp_arena_sprintf(FixedArena *arena, const char *fmt, ...);
     void temp_arena_reset(void);
     FixedArena *temp_arena_get(void);
     void _temp_arena_thread_cleanup(s32 *dummy);
@@ -1789,16 +2390,8 @@ typedef struct
 
     // ---- Scoped lock (like TEMP_SCOPE) ----
     // { FDS_LOCK_SCOPE(&m); ... }  // unlocked automatically at end of the scope
-    static inline FdsMutex *_fds_lock_guard_acquire(FdsMutex *m)
-    {
-        fds_mutex_lock(m);
-        return m;
-    }
-    static inline void _fds_lock_guard_release(FdsMutex **m)
-    {
-        if (m && *m)
-            fds_mutex_unlock(*m);
-    }
+    FdsMutex *_fds_lock_guard_acquire(FdsMutex *m);
+    void _fds_lock_guard_release(FdsMutex **m);
 #define FDS_CAT_(a, b) a##b
 #define FDS_CAT(a, b) FDS_CAT_(a, b)
 #define FDS_LOCK_SCOPE(mtx)                                 \
@@ -1807,42 +2400,16 @@ typedef struct
             _fds_lock_guard_acquire(mtx)
 
     // ---- Atomics (sequentially consistent; GCC/Clang __atomic builtins) ----
-    static inline s32 fds_atomic_load_s32(const s32 *p)
-    {
-        return __atomic_load_n(p, __ATOMIC_SEQ_CST);
-    }
-    static inline void fds_atomic_store_s32(s32 *p, s32 v)
-    {
-        __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
-    }
+    s32 fds_atomic_load_s32(const s32 *p);
+    void fds_atomic_store_s32(s32 *p, s32 v);
     // Returns the value BEFORE the addition.
-    static inline s32 fds_atomic_add_s32(s32 *p, s32 v)
-    {
-        return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
-    }
+    s32 fds_atomic_add_s32(s32 *p, s32 v);
     // If *p == expected, sets *p = desired and returns true.
-    static inline bool fds_atomic_cas_s32(s32 *p, s32 expected, s32 desired)
-    {
-        return __atomic_compare_exchange_n(p, &expected, desired, false,
-                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    }
-    static inline s64 fds_atomic_load_s64(const s64 *p)
-    {
-        return __atomic_load_n(p, __ATOMIC_SEQ_CST);
-    }
-    static inline void fds_atomic_store_s64(s64 *p, s64 v)
-    {
-        __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
-    }
-    static inline s64 fds_atomic_add_s64(s64 *p, s64 v)
-    {
-        return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
-    }
-    static inline bool fds_atomic_cas_s64(s64 *p, s64 expected, s64 desired)
-    {
-        return __atomic_compare_exchange_n(p, &expected, desired, false,
-                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    }
+    bool fds_atomic_cas_s32(s32 *p, s32 expected, s32 desired);
+    s64 fds_atomic_load_s64(const s64 *p);
+    void fds_atomic_store_s64(s64 *p, s64 v);
+    s64 fds_atomic_add_s64(s64 *p, s64 v);
+    bool fds_atomic_cas_s64(s64 *p, s64 expected, s64 desired);
 
     // Frees the calling thread's default allocator and resets it. Called
     // automatically at the end of every thread started by fds_thread_create.
@@ -1862,6 +2429,7 @@ typedef struct
 #include <string.h>
 
 #include <sys/stat.h>
+#include <wchar.h>
 
 #ifdef _WIN32
 #define NOGDI
@@ -1894,6 +2462,705 @@ typedef struct
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
+
+
+/* Public utility implementations moved out of the declaration section. */
+    SV sv_null(void)
+    {
+        // FUCKING AI
+        // I USE zero BECAUSE cross-compile with c++
+        SV sv = zero;
+        return sv;
+    }
+
+    void flagset_bool(FlagSet *fs, bool *ptr, const char *name,
+                                    bool defval, const char *usage)
+    {
+        flagset_var(fs, FLAG_BOOL, ptr, name, defval ? "true" : "false", usage);
+    }
+
+    void flagset_string(FlagSet *fs, char **ptr, const char *name,
+                                      const char *defval, const char *usage)
+    {
+        flagset_var(fs, FLAG_STRING, ptr, name, defval, usage);
+    }
+
+    void flagset_int(FlagSet *fs, s32 *ptr, const char *name,
+                                   s32 defval, const char *usage)
+    {
+        char buf[32];
+        fds_snprintf(buf, sizeof(buf), "%d", defval);
+        flagset_var(fs, FLAG_INT, ptr, name, buf, usage);
+    }
+
+    void flagset_float(FlagSet *fs, f32 *ptr, const char *name,
+                                     f32 defval, const char *usage)
+    {
+        char buf[64];
+        fds_snprintf(buf, sizeof(buf), "%g", (f64)defval);
+        flagset_var(fs, FLAG_FLOAT, ptr, name, buf, usage);
+    }
+
+    void flagset_string_list(FlagSet *fs, void *list,
+                                           const char *name, const char *usage)
+    {
+        flagset_var(fs, FLAG_STRING_LIST, list, name, "", usage);
+    }
+
+    void flagset_int_list(FlagSet *fs, void *list, const char *name,
+                                        const char *usage)
+    {
+        flagset_var(fs, FLAG_INT_LIST, list, name, "", usage);
+    }
+
+    void flagset_float_list(FlagSet *fs, void *list, const char *name,
+                                          const char *usage)
+    {
+        flagset_var(fs, FLAG_FLOAT_LIST, list, name, "", usage);
+    }
+
+    static FdsTime fds_time_internal_make(int y, int mo, int d, int h, int mi, int s) {
+        FdsTime t;
+        t.year = y; t.month = mo; t.day = d;
+        t.hour = h; t.minute = mi; t.second = s;
+        return t;
+    }
+
+    bool fds_time_is_leap(int y) {
+        return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    }
+
+    int fds_time_days_in_month(int y, int m) {
+        static const int d[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+        if (m < 1 || m > 12) return 0;
+        return (m == 2 && fds_time_is_leap(y)) ? 29 : d[m - 1];
+    }
+
+    int fds_time_days_in_year(int y) {
+        return fds_time_is_leap(y) ? 366 : 365;
+    }
+
+    bool fds_time_is_valid(const FdsTime *t) {
+        if (!t) return false;
+        if (t->year < FDS_TIME_MIN_YEAR || t->year > FDS_TIME_MAX_YEAR) return false;
+        if (t->month < 1 || t->month > 12) return false;
+        if (t->day < 1 || t->day > fds_time_days_in_month(t->year, t->month)) return false;
+        if (t->hour < 0 || t->hour > 23) return false;
+        if (t->minute < 0 || t->minute > 59) return false;
+        if (t->second < 0 || t->second > 59) return false;
+        return true;
+    }
+
+    int fds_time_day_of_year(const FdsTime *t) {
+        if (!fds_time_is_valid(t)) return 0;
+        int n = t->day;
+        for (int m = 1; m < t->month; m++) n += fds_time_days_in_month(t->year, m);
+        return n;
+    }
+
+    bool fds_time_make(FdsTime *out, int y, int mo, int d,
+                                     int h, int mi, int s) {
+        if (!out) return false;
+        FdsTime t = fds_time_internal_make(y, mo, d, h, mi, s);
+        if (!fds_time_is_valid(&t)) return false;
+        *out = t;
+        return true;
+    }
+
+    int64_t fds_time_days_from_civil(int y, int m, int d) {
+        y -= m <= 2;
+        int64_t era = (y >= 0 ? y : y - 399) / 400;
+        int64_t yoe = y - era * 400;
+        int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+        int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    void fds_time_civil_from_days(int64_t z, int *y, int *m, int *d) {
+        z += 719468;
+        int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+        int64_t doe = z - era * 146097;
+        int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int64_t yy = yoe + era * 400;
+        int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        int64_t mp = (5 * doy + 2) / 153;
+        *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+        *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+        *y = (int)(yy + (*m <= 2));
+    }
+
+    int64_t fds_time_to_unix(const FdsTime *t) {
+        return fds_time_days_from_civil(t->year, t->month, t->day) * 86400
+             + t->hour * 3600 + t->minute * 60 + t->second;
+    }
+
+    FdsTime fds_time_from_unix(int64_t ts) {
+        if (ts < FDS_TIME_UNIX_MIN) ts = FDS_TIME_UNIX_MIN;
+        if (ts > FDS_TIME_UNIX_MAX) ts = FDS_TIME_UNIX_MAX;
+        int64_t days = ts / 86400;
+        int64_t rem  = ts % 86400;
+        if (rem < 0) { rem += 86400; days--; }
+        FdsTime t;
+        fds_time_civil_from_days(days, &t.year, &t.month, &t.day);
+        t.hour   = (int)(rem / 3600);
+        t.minute = (int)((rem % 3600) / 60);
+        t.second = (int)(rem % 60);
+        return t;
+    }
+
+    int64_t fds_time_now_unix(void) { return (int64_t)time(NULL); }
+
+    FdsTime fds_time_now_utc(void)  { return fds_time_from_unix(fds_time_now_unix()); }
+
+    int fds_time_weekday(const FdsTime *t) {
+        if (!fds_time_is_valid(t)) return -1;
+        int64_t d = fds_time_days_from_civil(t->year, t->month, t->day);
+        int w = (int)((d + 4) % 7);  /* 1970-01-01 = четвер */
+        return w < 0 ? w + 7 : w;
+    }
+
+    int fds_time_compare(const FdsTime *a, const FdsTime *b) {
+        if (a->year   != b->year)   return a->year   < b->year   ? -1 : 1;
+        if (a->month  != b->month)  return a->month  < b->month  ? -1 : 1;
+        if (a->day    != b->day)    return a->day    < b->day    ? -1 : 1;
+        if (a->hour   != b->hour)   return a->hour   < b->hour   ? -1 : 1;
+        if (a->minute != b->minute) return a->minute < b->minute ? -1 : 1;
+        if (a->second != b->second) return a->second < b->second ? -1 : 1;
+        return 0;
+    }
+
+    int64_t fds_time_diff_seconds(const FdsTime *a, const FdsTime *b) {
+        return fds_time_to_unix(a) - fds_time_to_unix(b);
+    }
+
+    int64_t fds_time_diff_days(const FdsTime *a, const FdsTime *b) {
+        return fds_time_diff_seconds(a, b) / 86400;
+    }
+
+    int64_t fds_time_diff_calendar_days(const FdsTime *a, const FdsTime *b) {
+        return fds_time_days_from_civil(a->year, a->month, a->day)
+             - fds_time_days_from_civil(b->year, b->month, b->day);
+    }
+
+    FdsTime fds_time_add_seconds(const FdsTime *t, int64_t sec) {
+        int64_t base = fds_time_to_unix(t);
+        if (sec > 0 && base > FDS_TIME_UNIX_MAX - sec)
+            return fds_time_from_unix(FDS_TIME_UNIX_MAX);
+        if (sec < 0 && base < FDS_TIME_UNIX_MIN - sec)
+            return fds_time_from_unix(FDS_TIME_UNIX_MIN);
+        return fds_time_from_unix(base + sec);
+    }
+
+    FdsTime fds_time_add_days(const FdsTime *t, int64_t days) {
+        int64_t day = fds_time_days_from_civil(t->year, t->month, t->day);
+        int64_t min_day = fds_time_days_from_civil(1, 1, 1);
+        int64_t max_day = fds_time_days_from_civil(9999, 12, 31);
+        if (days > 0 && day > max_day - days) day = max_day;
+        else if (days < 0 && day < min_day - days) day = min_day;
+        else day += days;
+
+        FdsTime out = *t;
+        fds_time_civil_from_days(day, &out.year, &out.month, &out.day);
+        return out;
+    }
+
+    FdsTime fds_time_add_months(const FdsTime *t, int64_t months) {
+        if (months >  120000) months =  120000;
+        if (months < -120000) months = -120000;
+        int64_t total = (int64_t)t->year * 12 + (t->month - 1) + months;
+        int64_t q = total / 12, r = total % 12;
+        if (r < 0) { r += 12; q--; }
+        int y = (int)q, m = (int)r + 1;
+        if (y < FDS_TIME_MIN_YEAR) { y = FDS_TIME_MIN_YEAR; m = 1; }
+        if (y > FDS_TIME_MAX_YEAR) { y = FDS_TIME_MAX_YEAR; m = 12; }
+        int dim = fds_time_days_in_month(y, m);
+        FdsTime out = *t;
+        out.year = y; out.month = m;
+        if (out.day > dim) out.day = dim;
+        return out;
+    }
+
+    FdsTime fds_time_add_years(const FdsTime *t, int64_t years) {
+        if (years >  10000) years =  10000;
+        if (years < -10000) years = -10000;
+        return fds_time_add_months(t, years * 12);
+    }
+
+    bool fds_time_zone_is_valid(const FdsZone *z) {
+        return z && z->std_offset_min >= -14 * 60 && z->std_offset_min <= 14 * 60 &&
+               (z->dst == FDS_DST_NONE || z->dst == FDS_DST_EU || z->dst == FDS_DST_US);
+    }
+
+    FdsZone fds_time_zone_fixed(int offset_min) {
+        FdsZone z;
+        z.name = "fixed";
+        z.std_offset_min = offset_min;
+        z.dst = FDS_DST_NONE;
+        return z;
+    }
+
+    const FdsZone *fds_time_zone_find(const char *name) {
+        if (!name) return NULL;
+        const FdsZone *all[] = {
+            &FDS_ZONE_UTC, &FDS_ZONE_KYIV, &FDS_ZONE_WARSAW, &FDS_ZONE_BERLIN,
+            &FDS_ZONE_PARIS, &FDS_ZONE_LONDON, &FDS_ZONE_NEW_YORK,
+            &FDS_ZONE_CHICAGO, &FDS_ZONE_LA, &FDS_ZONE_TOKYO
+        };
+        for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
+            if (strcmp(all[i]->name, name) == 0) return all[i];
+        if (strcmp(name, "Europe/Kiev") == 0) return &FDS_ZONE_KYIV;  /* стара назва */
+        return NULL;
+    }
+
+    int fds_time_nth_weekday(int y, int m, int wd, int n) {
+        if (y < FDS_TIME_MIN_YEAR || y > FDS_TIME_MAX_YEAR ||
+            m < 1 || m > 12 || wd < 0 || wd > 6 ||
+            (n != -1 && (n < 1 || n > 4)))
+            return 0;
+        if (n < 0) {
+            int dim = fds_time_days_in_month(y, m);
+            FdsTime last = fds_time_internal_make(y, m, dim, 0, 0, 0);
+            int w = fds_time_weekday(&last);
+            return dim - ((w - wd + 7) % 7);
+        }
+        FdsTime first = fds_time_internal_make(y, m, 1, 0, 0, 0);
+        int w = fds_time_weekday(&first);
+        return 1 + ((wd - w + 7) % 7) + 7 * (n - 1);
+    }
+
+    bool fds_time_zone_dst_range(const FdsZone *z, int year,
+                                               int64_t *start, int64_t *end) {
+        if (!fds_time_zone_is_valid(z) || !start || !end ||
+            year < FDS_TIME_MIN_YEAR || year > FDS_TIME_MAX_YEAR)
+            return false;
+        FdsTime s, e;
+        switch (z->dst) {
+        case FDS_DST_EU:
+            s = fds_time_internal_make(year, 3,  fds_time_nth_weekday(year, 3, 0, -1), 1, 0, 0);
+            e = fds_time_internal_make(year, 10, fds_time_nth_weekday(year, 10, 0, -1), 1, 0, 0);
+            *start = fds_time_to_unix(&s);
+            *end   = fds_time_to_unix(&e);
+            return true;
+        case FDS_DST_US:
+            s = fds_time_internal_make(year, 3,  fds_time_nth_weekday(year, 3, 0, 2), 2, 0, 0);
+            e = fds_time_internal_make(year, 11, fds_time_nth_weekday(year, 11, 0, 1), 1, 0, 0);
+            *start = fds_time_to_unix(&s) - z->std_offset_min * 60LL;
+            *end   = fds_time_to_unix(&e) - z->std_offset_min * 60LL;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool fds_time_zone_is_dst(const FdsZone *z, int64_t ts) {
+        if (!fds_time_zone_is_valid(z) || ts < FDS_TIME_UNIX_MIN ||
+            ts > FDS_TIME_UNIX_MAX)
+            return false;
+        int64_t s, e;
+        int year = fds_time_from_unix(ts + z->std_offset_min * 60LL).year;
+        if (!fds_time_zone_dst_range(z, year, &s, &e)) return false;
+        return ts >= s && ts < e;
+    }
+
+    int fds_time_zone_offset_min(const FdsZone *z, int64_t ts) {
+        if (!fds_time_zone_is_valid(z))
+            return 0;
+        return z->std_offset_min + (fds_time_zone_is_dst(z, ts) ? 60 : 0);
+    }
+
+    FdsTime fds_time_utc_to_local(int64_t ts, const FdsZone *z) {
+        FdsTime utc = fds_time_from_unix(ts);
+        int offset = fds_time_zone_offset_min(z, ts);
+        return fds_time_add_seconds(&utc, (int64_t)offset * 60);
+    }
+
+    FdsTime fds_time_now_in_zone(const FdsZone *z) {
+        return fds_time_utc_to_local(fds_time_now_unix(), z);
+    }
+
+    FdsLocalResult fds_time_local_to_utc(const FdsTime *t,
+                                                       const FdsZone *z,
+                                                       int64_t *out) {
+        if (!out || !fds_time_is_valid(t) || !fds_time_zone_is_valid(z))
+            return FDS_LOCAL_INVALID;
+        int64_t wall = fds_time_to_unix(t);
+        int cand[2], cc = 0;
+        if (z->dst != FDS_DST_NONE) cand[cc++] = z->std_offset_min + 60;
+        cand[cc++] = z->std_offset_min;
+
+        int64_t found[2];
+        int n = 0;
+        for (int i = 0; i < cc; i++) {
+            int64_t utc = wall - cand[i] * 60LL;
+            if (utc < FDS_TIME_UNIX_MIN || utc > FDS_TIME_UNIX_MAX)
+                continue;
+            if (fds_time_zone_offset_min(z, utc) == cand[i]) found[n++] = utc;
+        }
+        if (n == 0) {
+            int64_t utc = wall - (int64_t)z->std_offset_min * 60;
+            if (utc < FDS_TIME_UNIX_MIN) utc = FDS_TIME_UNIX_MIN;
+            if (utc > FDS_TIME_UNIX_MAX) utc = FDS_TIME_UNIX_MAX;
+            *out = utc;
+            return FDS_LOCAL_GAP;
+        }
+        *out = found[0];
+        return n == 2 ? FDS_LOCAL_AMBIGUOUS : FDS_LOCAL_OK;
+    }
+
+    bool fds_time_system_offset_min(int64_t ts, int *offset_min,
+                                                  bool *is_dst) {
+        time_t tt = (time_t)ts;
+        if ((int64_t)tt != ts) return false;   /* 32-бітний time_t */
+        struct tm lt;
+    #if defined(_WIN32)
+        { const struct tm *p = localtime(&tt);  /* на Windows CRT потокобезпечний */
+          if (!p) return false;
+          lt = *p; }
+    #elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 1) || defined(_DEFAULT_SOURCE) \
+          || defined(_BSD_SOURCE) || defined(__APPLE__)
+        if (!localtime_r(&tt, &lt)) return false;
+    #else
+        { const struct tm *p = localtime(&tt);  /* ISO C; не потокобезпечний */
+          if (!p) return false;
+          lt = *p; }
+    #endif
+        FdsTime l = fds_time_internal_make(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                                 lt.tm_hour, lt.tm_min, lt.tm_sec);
+        if (!fds_time_is_valid(&l)) return false;
+        if (offset_min) *offset_min = (int)((fds_time_to_unix(&l) - ts) / 60);
+        if (is_dst)     *is_dst = lt.tm_isdst > 0;
+        return true;
+    }
+
+    static bool fds_time_internal_parse_num(const char **p, int *out, int *digits) {
+        const char *s = *p;
+        int v = 0, n = 0;
+        while (*s >= '0' && *s <= '9') {
+            if (n >= 9) return false;
+            v = v * 10 + (*s - '0');
+            s++; n++;
+        }
+        if (n == 0) return false;
+        *out = v;
+        if (digits) *digits = n;
+        *p = s;
+        return true;
+    }
+
+    static void fds_time_internal_skip_ws(const char **p) {
+        while (**p == ' ' || **p == '\t') (*p)++;
+    }
+
+    bool fds_time_parse_ex(const char *str, FdsTime *out,
+                                         bool *has_offset, int *offset_min) {
+        if (!str || !out) return false;
+        const char *p = str;
+        FdsTime t = fds_time_internal_make(0, 0, 0, 0, 0, 0);
+        int a, b, c, da, dc;
+
+        fds_time_internal_skip_ws(&p);
+        if (!fds_time_internal_parse_num(&p, &a, &da)) return false;
+        char sep = *p;
+        if (sep != '.' && sep != '-' && sep != '/') return false;
+        p++;
+        if (!fds_time_internal_parse_num(&p, &b, NULL)) return false;
+        if (*p != sep) return false;
+        p++;
+        if (!fds_time_internal_parse_num(&p, &c, &dc)) return false;
+
+        if (da == 4) { t.year = a; t.month = b; t.day = c; }
+        else {
+            if (dc != 4) return false;
+            t.day = a; t.month = b; t.year = c;
+        }
+
+        /* Роздільник між датою і часом: пробіл, кома або 'T'. */
+        bool had_explicit_separator = false;
+        fds_time_internal_skip_ws(&p);
+        if (*p == ',') {
+            had_explicit_separator = true;
+            p++;
+            fds_time_internal_skip_ws(&p);
+        }
+        if (*p == 'T') {
+            if (had_explicit_separator) return false;
+            had_explicit_separator = true;
+            p++;
+        }
+
+        bool has_time = false, off = false;
+        int om = 0;
+
+        if (*p >= '0' && *p <= '9') {
+            int h, m, s = 0;
+            if (!fds_time_internal_parse_num(&p, &h, NULL)) return false;
+            if (*p != ':') return false;
+            p++;
+            if (!fds_time_internal_parse_num(&p, &m, NULL)) return false;
+            if (*p == ':') {
+                p++;
+                if (!fds_time_internal_parse_num(&p, &s, NULL)) return false;
+            }
+            t.hour = h; t.minute = m; t.second = s;
+            has_time = true;
+        }
+
+        if (had_explicit_separator && !has_time) return false;
+
+        if (has_time) {
+            fds_time_internal_skip_ws(&p);
+            if (*p == 'Z' || *p == 'z') {
+                off = true; om = 0; p++;
+            } else if (*p == '+' || *p == '-') {
+                int sign = (*p == '-') ? -1 : 1;
+                int hh, mm = 0, nd, nd2;
+                p++;
+                if (!fds_time_internal_parse_num(&p, &hh, &nd)) return false;
+                if (nd == 4) { mm = hh % 100; hh /= 100; }
+                else if (nd == 2) {
+                    if (*p == ':') {
+                        p++;
+                        if (!fds_time_internal_parse_num(&p, &mm, &nd2) || nd2 != 2) return false;
+                    }
+                } else return false;
+                if (hh > 14 || mm > 59 || (hh == 14 && mm != 0)) return false;
+                om = sign * (hh * 60 + mm);
+                off = true;
+            }
+        }
+
+        fds_time_internal_skip_ws(&p);
+        if (*p != '\0') return false;
+        if (!fds_time_is_valid(&t)) return false;
+
+        *out = t;
+        if (has_offset) *has_offset = off;
+        if (offset_min) *offset_min = om;
+        return true;
+    }
+
+    bool fds_time_parse(const char *str, FdsTime *out) {
+        FdsTime t;
+        bool off = false;
+        int om = 0;
+        if (!out) return false;
+        if (!fds_time_parse_ex(str, &t, &off, &om)) return false;
+        *out = off ? fds_time_add_seconds(&t, -om * 60LL) : t;
+        return true;
+    }
+
+    int fds_time_format(char *buf, size_t size, const FdsTime *t) {
+        if (!fds_time_is_valid(t) || (!buf && size != 0)) return -1;
+        return fds_snprintf(buf, size, "%02d.%02d.%04d %02d:%02d:%02d",
+                        t->day, t->month, t->year, t->hour, t->minute, t->second);
+    }
+
+    int fds_time_format_date(char *buf, size_t size, const FdsTime *t) {
+        if (!fds_time_is_valid(t) || (!buf && size != 0)) return -1;
+        return fds_snprintf(buf, size, "%02d.%02d.%04d", t->day, t->month, t->year);
+    }
+
+    int fds_time_format_iso(char *buf, size_t size, const FdsTime *t,
+                                          int offset_min) {
+        if (!fds_time_is_valid(t) || (!buf && size != 0) ||
+            offset_min < -14 * 60 || offset_min > 14 * 60)
+            return -1;
+        char sign = offset_min < 0 ? '-' : '+';
+        int a = offset_min < 0 ? -offset_min : offset_min;
+        return fds_snprintf(buf, size, "%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
+                        t->year, t->month, t->day, t->hour, t->minute, t->second,
+                        sign, a / 60, a % 60);
+    }
+
+    FdsFmtArg fds_fmt_arg_custom(const void *ptr, FdsFmtFn fn,
+                                                void *user_data)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_CUSTOM;
+        a.as.custom.ptr = ptr;
+        a.as.custom.fn = fn;
+        a.as.custom.user_data = user_data;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_passthrough(FdsFmtArg v) { return v; }
+
+    FdsFmtArg fds_fmt_arg_bool(bool v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_BOOL;
+        a.as.b = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_char(char v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_CHAR;
+        a.as.c = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_wchar(wchar_t v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_WCHAR;
+        a.as.wc = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_wstr(const wchar_t *v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_WSTR;
+        a.as.ws = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_s64(s64 v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_S64;
+        a.as.i = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_u64(u64 v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_U64;
+        a.as.u = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_f64(f64 v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_F64;
+        a.as.f = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_ld(long double v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_LD;
+        a.as.ld = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_cstr(const char *v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_CSTR;
+        a.as.s = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_ptr(const void *v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_PTR;
+        a.as.p = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_sv(SV v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_SV;
+        a.as.sv = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_sb(const SB *v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_SB;
+        a.as.sb = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_time(FdsTime v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_TIME;
+        a.as.time = v;
+        return a;
+    }
+
+    FdsFmtArg fds_fmt_arg_path(FdsPath v)
+    {
+        FdsFmtArg a = zero;
+        a.kind = FDS_FMT_ARG_PATH;
+        a.as.path = v; /* Shallow read-only view; ownership is unchanged. */
+        return a;
+    }
+
+    void _fds_auto_cleanup(void *p)
+    {
+        void **ptr_to_handle = (void **)p;
+        if (ptr_to_handle && *ptr_to_handle)
+        {
+            fds_free(*ptr_to_handle);
+            *ptr_to_handle = NULL;
+        }
+    }
+
+    FdsMutex *_fds_lock_guard_acquire(FdsMutex *m)
+    {
+        fds_mutex_lock(m);
+        return m;
+    }
+
+    void _fds_lock_guard_release(FdsMutex **m)
+    {
+        if (m && *m)
+            fds_mutex_unlock(*m);
+    }
+
+    s32 fds_atomic_load_s32(const s32 *p)
+    {
+        return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    }
+
+    void fds_atomic_store_s32(s32 *p, s32 v)
+    {
+        __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+    }
+
+    s32 fds_atomic_add_s32(s32 *p, s32 v)
+    {
+        return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+    }
+
+    bool fds_atomic_cas_s32(s32 *p, s32 expected, s32 desired)
+    {
+        return __atomic_compare_exchange_n(p, &expected, desired, false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+
+    s64 fds_atomic_load_s64(const s64 *p)
+    {
+        return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    }
+
+    void fds_atomic_store_s64(s64 *p, s64 v)
+    {
+        __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+    }
+
+    s64 fds_atomic_add_s64(s64 *p, s64 v)
+    {
+        return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+    }
+
+    bool fds_atomic_cas_s64(s64 *p, s64 expected, s64 desired)
+    {
+        return __atomic_compare_exchange_n(p, &expected, desired, false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+
 
 /////////////////////////////////////////////////////////////
 /////////////        GLOBALS                  ///////////////
@@ -2332,7 +3599,7 @@ typedef struct
 
         va_list args_copy;
         va_copy(args_copy, args);
-        vfprintf(stream, fmt, args_copy);
+        fds_vfprintf(stream, fmt, args_copy);
         va_end(args_copy);
         fputc('\n', stream);
         fflush(stream);
@@ -4203,6 +5470,306 @@ typedef struct
         return all_ok;
     }
 
+    static bool fds_procs_pool_valid(const FdsProcsPool *pool)
+    {
+        return pool && pool->max_parallel > 0 &&
+               pool->count <= pool->capacity &&
+               (pool->capacity == 0 ? pool->items == NULL : pool->items != NULL);
+    }
+
+    static bool fds_procs_pool_reserve(FdsProcsPool *pool, usize needed)
+    {
+        if (!fds_procs_pool_valid(pool) || needed < pool->count)
+            return false;
+        if (needed <= pool->capacity)
+            return true;
+        if (needed > SIZE_MAX / sizeof(*pool->items))
+            return false;
+
+        usize new_capacity = pool->capacity ? pool->capacity : 8;
+        while (new_capacity < needed)
+        {
+            if (new_capacity > SIZE_MAX / 2)
+            {
+                new_capacity = needed;
+                break;
+            }
+            new_capacity *= 2;
+        }
+        if (new_capacity > SIZE_MAX / sizeof(*pool->items))
+            return false;
+
+        FdsProcTask *items = (FdsProcTask *)FDS_REALLOC(
+            pool->items, new_capacity * sizeof(*pool->items));
+        if (!items)
+            return false;
+        pool->items = items;
+        pool->capacity = new_capacity;
+        return true;
+    }
+
+    bool fds_procs_pool_init(FdsProcsPool *pool, usize max_parallel)
+    {
+        if (!pool)
+            return false;
+        *pool = (FdsProcsPool)zero;
+        if (max_parallel == 0)
+        {
+            s32 cpu_count = fds_cpu_count();
+            max_parallel = cpu_count > 0 ? (usize)cpu_count : 1;
+        }
+        pool->max_parallel = max_parallel;
+        return true;
+    }
+
+    static bool fds_procs_pool_submit_owned(FdsProcsPool *pool, char *command_line)
+    {
+        if (!command_line)
+            return false;
+        if (!fds_procs_pool_valid(pool) || pool->cancelled ||
+            pool->count == SIZE_MAX ||
+            !fds_procs_pool_reserve(pool, pool->count + 1))
+        {
+            FDS_FREE(command_line);
+            return false;
+        }
+
+        FdsProcTask task = zero;
+        task.command_line = command_line;
+        task.result.exit_code = -1;
+        task.state = FDS_PROC_TASK_QUEUED;
+        pool->items[pool->count++] = task;
+        return true;
+    }
+
+    bool fds_procs_pool_submit(FdsProcsPool *pool, const char *cmd_utf8)
+    {
+        if (!cmd_utf8 || !cmd_utf8[0])
+            return false;
+        return fds_procs_pool_submit_owned(pool, fds_strdup(cmd_utf8));
+    }
+
+    bool fds_procs_pool_submit_sa(FdsProcsPool *pool, const FdsCmd *cmd)
+    {
+        if (!cmd)
+            return false;
+        return fds_procs_pool_submit_owned(pool, fds_cmd_render(cmd));
+    }
+
+    static void fds_procs_pool_start_queued(FdsProcsPool *pool)
+    {
+        for (usize i = 0; i < pool->count && pool->running_count < pool->max_parallel; ++i)
+        {
+            FdsProcTask *task = &pool->items[i];
+            if (task->state != FDS_PROC_TASK_QUEUED)
+                continue;
+
+            FdsProc proc = fds_proc_start_ex(task->command_line, FDS_PROC_PIPE);
+            FDS_FREE(task->command_line);
+            task->command_line = NULL;
+            if (!proc.is_valid)
+            {
+                task->state = FDS_PROC_TASK_START_FAILED;
+                task->result.exit_code = -1;
+                task->result.success = false;
+                pool->completed_count++;
+                continue;
+            }
+
+            task->proc = proc;
+            task->state = FDS_PROC_TASK_RUNNING;
+            task->result.stdout_data = (char *)FDS_CALLOC(1, 1);
+            task->result.stderr_data = (char *)FDS_CALLOC(1, 1);
+            task->stdout_capacity = task->result.stdout_data ? 1 : 0;
+            task->stderr_capacity = task->result.stderr_data ? 1 : 0;
+            task->capture_ok = task->result.stdout_data && task->result.stderr_data;
+            task->result.success = task->capture_ok;
+            /* Pool tasks do not expose stdin; EOF prevents commands waiting forever. */
+            fds_proc_close_stdin(&task->proc);
+            pool->running_count++;
+        }
+    }
+
+    static void fds_procs_pool_capture_stream(FdsProcTask *task, bool is_stdout,
+                                              char *chunk, usize chunk_size)
+    {
+        char **buffer = is_stdout ? &task->result.stdout_data : &task->result.stderr_data;
+        usize *length = is_stdout ? &task->result.stdout_len : &task->result.stderr_len;
+        usize *capacity = is_stdout ? &task->stdout_capacity : &task->stderr_capacity;
+        if (!task->capture_ok || !*buffer)
+            return;
+        if (!fds_append_pipe_data(buffer, length, capacity, chunk, chunk_size))
+            task->capture_ok = false;
+    }
+
+    usize fds_procs_pool_update(FdsProcsPool *pool)
+    {
+        if (!fds_procs_pool_valid(pool))
+            return 0;
+
+        usize completed_before = pool->completed_count;
+        fds_procs_pool_start_queued(pool);
+        char chunk[4096];
+
+        for (usize i = 0; i < pool->count; ++i)
+        {
+            FdsProcTask *task = &pool->items[i];
+            if (task->state != FDS_PROC_TASK_RUNNING)
+                continue;
+
+            if (task->proc.stdout_open)
+            {
+                usize drained = 0;
+                while (drained < 64 * KB)
+                {
+                    usize request = sizeof(chunk);
+                    if (request > 64 * KB - drained)
+                        request = 64 * KB - drained;
+                    isize n = fds_proc_read_stdout(&task->proc, chunk, request);
+                    if (n <= 0)
+                        break;
+                    fds_procs_pool_capture_stream(task, true, chunk, (usize)n);
+                    drained += (usize)n;
+                }
+            }
+            if (task->proc.stderr_open)
+            {
+                usize drained = 0;
+                while (drained < 64 * KB)
+                {
+                    usize request = sizeof(chunk);
+                    if (request > 64 * KB - drained)
+                        request = 64 * KB - drained;
+                    isize n = fds_proc_read_stderr(&task->proc, chunk, request);
+                    if (n <= 0)
+                        break;
+                    fds_procs_pool_capture_stream(task, false, chunk, (usize)n);
+                    drained += (usize)n;
+                }
+            }
+
+            bool running = fds_proc_is_running(&task->proc);
+            if (!running && !task->proc.stdout_open && !task->proc.stderr_open)
+            {
+                task->result.exit_code = task->proc.exit_code;
+                task->result.success = task->capture_ok &&
+                                        task->result.stdout_data &&
+                                        task->result.stderr_data;
+                fds_proc_close(&task->proc);
+                task->state = FDS_PROC_TASK_DONE;
+                pool->running_count--;
+                pool->completed_count++;
+            }
+        }
+
+        /* Refill slots released by tasks completed in this update. */
+        fds_procs_pool_start_queued(pool);
+        return pool->completed_count - completed_before;
+    }
+
+    bool fds_procs_pool_is_done(const FdsProcsPool *pool)
+    {
+        return fds_procs_pool_valid(pool) &&
+               pool->completed_count == pool->count && pool->running_count == 0;
+    }
+
+    bool fds_procs_pool_wait(FdsProcsPool *pool)
+    {
+        if (!fds_procs_pool_valid(pool))
+            return false;
+        while (!fds_procs_pool_is_done(pool))
+        {
+            fds_procs_pool_update(pool);
+            if (!fds_procs_pool_is_done(pool))
+                fds_sleep_ms(1);
+        }
+
+        bool all_ok = !pool->cancelled;
+        for (usize i = 0; i < pool->count; ++i)
+        {
+            const FdsProcTask *task = &pool->items[i];
+            if (task->state != FDS_PROC_TASK_DONE || !task->result.success ||
+                task->result.exit_code != 0)
+                all_ok = false;
+        }
+        return all_ok;
+    }
+
+    FdsProcTaskState fds_procs_pool_task_state(const FdsProcsPool *pool,
+                                               usize task_index)
+    {
+        if (!fds_procs_pool_valid(pool) || task_index >= pool->count)
+            return FDS_PROC_TASK_INVALID;
+        return pool->items[task_index].state;
+    }
+
+    const fds_cmd_result *fds_procs_pool_result(const FdsProcsPool *pool,
+                                                usize task_index)
+    {
+        if (!fds_procs_pool_valid(pool) || task_index >= pool->count)
+            return NULL;
+        const FdsProcTask *task = &pool->items[task_index];
+        if (task->state != FDS_PROC_TASK_DONE &&
+            task->state != FDS_PROC_TASK_START_FAILED &&
+            task->state != FDS_PROC_TASK_CANCELLED)
+            return NULL;
+        return &task->result;
+    }
+
+    void fds_procs_pool_cancel(FdsProcsPool *pool)
+    {
+        if (!fds_procs_pool_valid(pool) || pool->cancelled)
+            return;
+        pool->cancelled = true;
+
+        for (usize i = 0; i < pool->count; ++i)
+        {
+            FdsProcTask *task = &pool->items[i];
+            if (task->state == FDS_PROC_TASK_QUEUED)
+            {
+                FDS_FREE(task->command_line);
+                task->command_line = NULL;
+                task->state = FDS_PROC_TASK_CANCELLED;
+                task->result.success = false;
+                pool->completed_count++;
+            }
+            else if (task->state == FDS_PROC_TASK_RUNNING)
+            {
+                (void)fds_proc_kill(&task->proc);
+                (void)fds_proc_wait(&task->proc);
+                task->result.exit_code = task->proc.exit_code;
+                task->result.success = false;
+                fds_proc_close(&task->proc);
+                task->state = FDS_PROC_TASK_CANCELLED;
+                pool->running_count--;
+                pool->completed_count++;
+            }
+        }
+    }
+
+    void fds_procs_pool_free(FdsProcsPool *pool)
+    {
+        if (!pool)
+            return;
+        if (pool->items && pool->count <= pool->capacity)
+        {
+            for (usize i = 0; i < pool->count; ++i)
+            {
+                FdsProcTask *task = &pool->items[i];
+                if (task->state == FDS_PROC_TASK_RUNNING && task->proc.is_valid)
+                {
+                    (void)fds_proc_kill(&task->proc);
+                    (void)fds_proc_wait(&task->proc);
+                    fds_proc_close(&task->proc);
+                }
+                FDS_FREE(task->command_line);
+                fds_cmd_result_free(&task->result);
+            }
+        }
+        FDS_FREE(pool->items);
+        *pool = (FdsProcsPool)zero;
+    }
+
     // Procs functions End
     // ================================================================================================================
 
@@ -4725,44 +6292,33 @@ typedef struct
         if (!sa_state_valid(sa) || !fmt)
             return false;
 
-        va_list args, args_copy;
-        va_start(args, fmt);
-        va_copy(args_copy, args);
-
-        int len = vsnprintf(NULL, 0, fmt, args);
-        va_end(args);
-        if (len < 0)
-        {
-            va_end(args_copy);
-            return false;
-        }
-
-        usize capacity;
-        if (!safe_add((usize)len, 1, &capacity))
-        {
-            va_end(args_copy);
-            return false;
-        }
         fds_allocator *allocator = sa_get_allocator(sa);
         if (!allocator)
+            return false;
+
+        SB sb = sb_new_a(allocator);
+        va_list args;
+        va_start(args, fmt);
+        fds_sb_vappendf(&sb, fmt, args);
+        va_end(args);
+
+        usize len = sb.count;
+        usize capacity;
+        if (!safe_add(len, 1, &capacity))
         {
-            va_end(args_copy);
+            sb_free(&sb);
             return false;
         }
         char *buf = (char *)fds_alloc_a(allocator, capacity);
         if (!buf)
         {
-            va_end(args_copy);
+            sb_free(&sb);
             return false;
         }
-
-        int written = vsnprintf(buf, capacity, fmt, args_copy);
-        va_end(args_copy);
-        if (written != len)
-        {
-            FDS_FREE(buf);
-            return false;
-        }
+        if (len > 0 && sb.items)
+            memcpy(buf, sb.items, len);
+        buf[len] = '\0';
+        sb_free(&sb);
 
         // We add buf directly (without repeated strdup)
         if (sa->size == sa->capacity && !sa_grow(sa))
@@ -5752,6 +7308,20 @@ typedef struct
         return true;
     }
 
+    /* Sentinel marking SB storage that belongs to the caller's stack. */
+#define FDS_SB_EXTERNAL_MARKER ((fds_allocator *)(uintptr_t)1)
+
+    static void sb_init_external_storage(SB *sb, char *storage, usize capacity)
+    {
+        if (!sb || !storage || capacity == 0)
+            return;
+        *sb = (SB)zero;
+        sb->items = storage;
+        sb->capacity = capacity;
+        sb->allocator = FDS_SB_EXTERNAL_MARKER;
+        storage[0] = '\0';
+    }
+
     static fds_allocator *sb_get_allocator(SB *sb)
     {
         if (!sb)
@@ -5768,6 +7338,26 @@ typedef struct
             return false;
         if (capacity <= sb->capacity)
             return sb->items != NULL || capacity == 0;
+
+        if (sb->allocator == FDS_SB_EXTERNAL_MARKER)
+        {
+            fds_allocator *allocator = fds_allocator_current();
+            if (!allocator)
+                return false;
+            char *new_items = (char *)fds_alloc_a(allocator, capacity);
+            if (!new_items)
+            {
+                fds_log(FERROR, "Out of memory while growing external StringBuilder");
+                return false;
+            }
+            if (sb->count)
+                memcpy(new_items, sb->items, sb->count);
+            new_items[sb->count] = '\0';
+            sb->items = new_items;
+            sb->capacity = capacity;
+            sb->allocator = allocator;
+            return true;
+        }
 
         fds_allocator *allocator = sb_get_allocator(sb);
         if (!allocator)
@@ -5928,7 +7518,8 @@ typedef struct
     {
         if (!sb)
             return;
-        FDS_FREE(sb->items);
+        if (sb->allocator != FDS_SB_EXTERNAL_MARKER)
+            FDS_FREE(sb->items);
         sb->items = NULL;
         sb->count = 0;
         sb->capacity = 0;
@@ -6137,47 +7728,8 @@ typedef struct
 
         va_list args;
         va_start(args, fmt);
-        va_list copy;
-        va_copy(copy, args);
-        int len = vsnprintf(NULL, 0, fmt, copy);
-        va_end(copy);
-        if (len < 0)
-        {
-            va_end(args);
-            return;
-        }
-        if (len == 0)
-        {
-            va_end(args);
-            return;
-        }
-
-        usize capacity;
-        if (!safe_add((usize)len, 1, &capacity))
-        {
-            va_end(args);
-            fds_log(FERROR, "StringBuilder format size overflow");
-            return;
-        }
-        fds_allocator *allocator = sb_get_allocator(sb);
-        if (!allocator)
-        {
-            va_end(args);
-            return;
-        }
-        char *formatted = (char *)fds_alloc_a(allocator, capacity);
-        if (!formatted)
-        {
-            va_end(args);
-            fds_log(FERROR, "Out of memory while formatting StringBuilder");
-            return;
-        }
-
-        int written = vsnprintf(formatted, capacity, fmt, args);
+        fds_sb_vappendf(sb, fmt, args);
         va_end(args);
-        if (written == len)
-            sb_append_n(sb, formatted, (usize)len);
-        FDS_FREE(formatted);
     }
 
     // String builder functions End
@@ -6234,6 +7786,166 @@ typedef struct
             }                                                                     \
         }                                                                         \
     } while (0)
+
+/* Allocator-aware dynamic array operations. These require DA_FIELDS and an
+ * array initialized with da_a_init(). Do not mix da_a_* and da_* operations. */
+#define da_a_init(da, alloc_arg)                                                  \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_a_init_target = (da);                                  \
+        fds_allocator *_da_a_init_allocator = (alloc_arg);                        \
+        if (_da_a_init_target)                                                    \
+        {                                                                         \
+            _da_a_init_target->count = 0;                                         \
+            _da_a_init_target->capacity = 0;                                      \
+            _da_a_init_target->items = NULL;                                     \
+            _da_a_init_target->allocator = _da_a_init_allocator                  \
+                ? _da_a_init_allocator : fds_allocator_current();                \
+        }                                                                         \
+    } while (0)
+
+#define da_a_realloc(da, new_cap)                                                 \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_a_realloc_target = (da);                               \
+        usize _da_a_new_cap = (usize)(new_cap);                                   \
+        if (!FDS_DA_VALID(_da_a_realloc_target))                                  \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_realloc");     \
+            break;                                                                \
+        }                                                                         \
+        if (_da_a_new_cap < _da_a_realloc_target->count)                          \
+        {                                                                         \
+            fds_log(FFATAL, "Cannot shrink dynamic array below its count");     \
+            break;                                                                \
+        }                                                                         \
+        if (_da_a_new_cap == _da_a_realloc_target->capacity)                      \
+            break;                                                                \
+        if (_da_a_new_cap == 0)                                                   \
+        {                                                                         \
+            if (_da_a_realloc_target->count != 0)                                 \
+            {                                                                     \
+                fds_log(FFATAL, "Cannot clear capacity of a nonempty array");   \
+                break;                                                            \
+            }                                                                     \
+            fds_free_a(_da_a_realloc_target->allocator,                           \
+                       _da_a_realloc_target->items);                              \
+            _da_a_realloc_target->items = NULL;                                  \
+            _da_a_realloc_target->capacity = 0;                                  \
+        }                                                                         \
+        else if (_da_a_new_cap > SIZE_MAX / sizeof(*_da_a_realloc_target->items))\
+        {                                                                         \
+            fds_log(FFATAL, "Dynamic array size overflow");                     \
+            break;                                                                \
+        }                                                                         \
+        else                                                                      \
+        {                                                                         \
+            void *_da_a_ptr = fds_realloc_a(                                      \
+                _da_a_realloc_target->allocator, _da_a_realloc_target->items,     \
+                _da_a_new_cap * sizeof(*_da_a_realloc_target->items));            \
+            if (!_da_a_ptr)                                                       \
+            {                                                                     \
+                fds_log(FFATAL, "Out of memory");                               \
+                break;                                                            \
+            }                                                                     \
+            _da_a_realloc_target->items =                                        \
+                (__typeof__(_da_a_realloc_target->items))_da_a_ptr;              \
+            _da_a_realloc_target->capacity = _da_a_new_cap;                      \
+        }                                                                         \
+    } while (0)
+
+#define da_a_reserve(da, cap)                                                     \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_a_reserve_target = (da);                               \
+        usize _da_a_reserve_capacity = (usize)(cap);                              \
+        if (!FDS_DA_VALID(_da_a_reserve_target))                                  \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_reserve");     \
+            break;                                                                \
+        }                                                                         \
+        if (_da_a_reserve_capacity > _da_a_reserve_target->capacity)              \
+        {                                                                         \
+            da_a_realloc(_da_a_reserve_target, _da_a_reserve_capacity);           \
+            if (_da_a_reserve_target->capacity < _da_a_reserve_capacity)          \
+                break;                                                            \
+        }                                                                         \
+    } while (0)
+
+/* Compatibility helper retained from the earlier explicit-allocator API. */
+#define da_reserve_a(da, cap, alloc_arg)                                         \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_reserve_a = (da);                                      \
+        fds_allocator *_da_reserve_a_allocator = (alloc_arg);                     \
+        usize _da_reserve_a_capacity = (usize)(cap);                              \
+        if (!_da_reserve_a)                                                       \
+            break;                                                                \
+        if (!_da_reserve_a_allocator)                                             \
+            _da_reserve_a_allocator = fds_allocator_current();                    \
+        if (!FDS_DA_VALID(_da_reserve_a) ||                                       \
+            _da_reserve_a_capacity < _da_reserve_a->count)                        \
+        {                                                                         \
+            fds_log(FERROR, "Invalid dynamic array reserve request");           \
+            break;                                                                \
+        }                                                                         \
+        if (_da_reserve_a->allocator != _da_reserve_a_allocator)                  \
+        {                                                                         \
+            usize _da_reserve_a_new_cap = _da_reserve_a_capacity;                 \
+            if (_da_reserve_a_new_cap < _da_reserve_a->capacity)                  \
+                _da_reserve_a_new_cap = _da_reserve_a->capacity;                  \
+            if (_da_reserve_a_new_cap > SIZE_MAX / sizeof(*_da_reserve_a->items)) \
+            {                                                                     \
+                fds_log(FERROR, "Dynamic array reserve size overflow");         \
+                break;                                                            \
+            }                                                                     \
+            void *_da_reserve_a_new_items = NULL;                                 \
+            if (_da_reserve_a_new_cap > 0)                                        \
+            {                                                                     \
+                _da_reserve_a_new_items = fds_alloc_a(                           \
+                    _da_reserve_a_allocator,                                      \
+                    _da_reserve_a_new_cap * sizeof(*_da_reserve_a->items));       \
+                if (!_da_reserve_a_new_items)                                     \
+                {                                                                 \
+                    fds_log(FERROR, "Out of memory reserving dynamic array");   \
+                    break;                                                        \
+                }                                                                 \
+                if (_da_reserve_a->count > 0)                                     \
+                    memcpy(_da_reserve_a_new_items, _da_reserve_a->items,         \
+                           _da_reserve_a->count * sizeof(*_da_reserve_a->items)); \
+            }                                                                     \
+            fds_free_a(_da_reserve_a->allocator, _da_reserve_a->items);           \
+            _da_reserve_a->items =                                                \
+                (__typeof__(_da_reserve_a->items))_da_reserve_a_new_items;        \
+            _da_reserve_a->capacity = _da_reserve_a_new_cap;                      \
+            _da_reserve_a->allocator = _da_reserve_a_allocator;                   \
+        }                                                                         \
+        else if (_da_reserve_a_capacity > _da_reserve_a->capacity)                \
+        {                                                                         \
+            da_a_reserve(_da_reserve_a, _da_reserve_a_capacity);                  \
+        }                                                                         \
+    } while (0)
+
+#define da_a_free(da)                                                             \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da_a = (da);                                              \
+        if (_da_a)                                                                \
+        {                                                                         \
+            fds_free_a(_da_a->allocator, _da_a->items);                           \
+            _da_a->items = NULL;                                                  \
+            _da_a->count = 0;                                                     \
+            _da_a->capacity = 0;                                                  \
+        }                                                                         \
+    } while (0)
+
+#define da_a_clear(da) ((da)->count = 0)
+#define da_a_empty(da) ((da)->count == 0)
+#define da_a_back(da) da_back(da)
+#define da_a_front(da) da_front(da)
+#define da_a_at(da, index) da_at((da), (index))
+#define da_a_foreach(Type, it, da) da_foreach(Type, it, da)
+#define da_a_foreach_reverse(Type, it, da) da_foreach_reverse(Type, it, da)
 
 // ============================================================
 // Iterative macros
@@ -6313,46 +8025,6 @@ typedef struct
             da_realloc(_da_reserve_target, _reserve_capacity);                                                \
             if (_da_reserve_target->capacity < _reserve_capacity)                                             \
                 break;                                                            \
-        }                                                                         \
-    } while (0)
-
-/* Reserve storage from an explicit allocator. Existing elements are copied
- * when this call changes the array's allocator; subsequent da_* operations
- * keep using the allocator recorded in the allocation header. */
-#define da_reserve_a(da, cap, allocator)                                          \
-    do                                                                            \
-    {                                                                             \
-        __typeof__(da) _da_reserve_a_target = (da);                                \
-        usize _da_reserve_a_capacity = (usize)(cap);                               \
-        fds_allocator *_da_reserve_a_allocator = (allocator);                     \
-        if (!FDS_DA_VALID(_da_reserve_a_target))                                   \
-        {                                                                         \
-            fds_log(FFATAL, "Invalid dynamic array state in da_reserve_a");      \
-            break;                                                                \
-        }                                                                         \
-        if (_da_reserve_a_capacity > _da_reserve_a_target->capacity)               \
-        {                                                                         \
-            if (_da_reserve_a_capacity > SIZE_MAX / sizeof(*_da_reserve_a_target->items)) \
-            {                                                                     \
-                fds_log(FERROR, "Dynamic array reserve size overflow");           \
-                break;                                                            \
-            }                                                                     \
-            usize _da_reserve_a_bytes =                                            \
-                _da_reserve_a_capacity * sizeof(*_da_reserve_a_target->items);     \
-            void *_da_reserve_a_ptr = fds_alloc_a(                                 \
-                _da_reserve_a_allocator, _da_reserve_a_bytes);                     \
-            if (!_da_reserve_a_ptr)                                                \
-            {                                                                     \
-                fds_log(FERROR, "Out of memory reserving dynamic array");         \
-                break;                                                            \
-            }                                                                     \
-            if (_da_reserve_a_target->count > 0)                                   \
-                memcpy(_da_reserve_a_ptr, _da_reserve_a_target->items,             \
-                       _da_reserve_a_target->count * sizeof(*_da_reserve_a_target->items)); \
-            FDS_FREE(_da_reserve_a_target->items);                                 \
-            _da_reserve_a_target->items =                                          \
-                (__typeof__(_da_reserve_a_target->items))_da_reserve_a_ptr;        \
-            _da_reserve_a_target->capacity = _da_reserve_a_capacity;               \
         }                                                                         \
     } while (0)
 
@@ -6593,6 +8265,253 @@ typedef struct
         }                                                                         \
         usize _old_count = _da->count;                                            \
         da_reserve(_da, _new_size);                                               \
+        if (_da->capacity < _new_size)                                            \
+            break;                                                                \
+        _da->count = _new_size;                                                   \
+        if (_new_size > _old_count)                                               \
+            memset(_da->items + _old_count, 0,                                    \
+                   (_new_size - _old_count) * sizeof(*_da->items));               \
+    } while (0)
+
+
+/* Allocator-aware counterparts of the remaining da_* operations. */
+#define da_a_pop(da) (assert(FDS_DA_VALID(da) && (da)->count > 0),                \
+                    (da)->items[--(da)->count])
+
+#define da_a_insert(da, index, value)                                               \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _index = (usize)(index);                                            \
+        __typeof__(*_da->items) _value = (value);                                 \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_insert");         \
+            break;                                                                \
+        }                                                                         \
+        if (_index > _da->count || _da->count == SIZE_MAX)                       \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array insert");                      \
+            break;                                                                \
+        }                                                                         \
+        if (_da->count == _da->capacity)                                           \
+        {                                                                         \
+            usize _cap = _da->capacity ? _da->capacity : 4;                       \
+            if (_cap < _da->count + 1)                                            \
+                _cap = _da->count + 1;                                            \
+            else if (_cap <= SIZE_MAX / 2)                                        \
+                _cap *= 2;                                                        \
+            else                                                                  \
+                _cap = _da->count + 1;                                            \
+            da_a_realloc(_da, _cap);                                                \
+            if (_da->capacity < _da->count + 1)                                   \
+                break;                                                            \
+        }                                                                         \
+        memmove(&_da->items[_index + 1], &_da->items[_index],                     \
+                (_da->count - _index) * sizeof(*_da->items));                     \
+        _da->items[_index] = _value;                                              \
+        ++_da->count;                                                             \
+    } while (0)
+
+#define da_a_remove(da, index)                                                      \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _index = (usize)(index);                                            \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_remove");         \
+            break;                                                                \
+        }                                                                         \
+        if (_index >= _da->count)                                                 \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array remove");                     \
+            break;                                                                \
+        }                                                                         \
+        memmove(&_da->items[_index], &_da->items[_index + 1],                     \
+                (_da->count - _index - 1) * sizeof(*_da->items));                 \
+        --_da->count;                                                             \
+    } while (0)
+
+#define da_a_swap_remove(da, index)                                                 \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _index = (usize)(index);                                            \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_swap_remove");    \
+            break;                                                                \
+        }                                                                         \
+        if (_index >= _da->count)                                                 \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array swap-remove");                \
+            break;                                                                \
+        }                                                                         \
+        _da->items[_index] = _da->items[_da->count - 1];                          \
+        --_da->count;                                                             \
+    } while (0)
+
+#define da_a_clone(dst, src)                                                        \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(dst) _dst = (dst);                                             \
+        __typeof__(src) _src = (src);                                             \
+        if (!FDS_DA_VALID(_dst) || !FDS_DA_VALID(_src))                            \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_clone");          \
+            break;                                                                \
+        }                                                                         \
+        if (_dst != _src)                                                         \
+        {                                                                         \
+            usize _count = _src->count;                                           \
+            da_a_reserve(_dst, _count);                                             \
+            if (_dst->capacity < _count)                                          \
+                break;                                                            \
+            if (_count > 0)                                                       \
+                memmove(_dst->items, _src->items,                                \
+                        _count * sizeof(*_src->items));                          \
+            _dst->count = _count;                                                 \
+        }                                                                         \
+    } while (0)
+
+#define da_a_append(da, ptr, cnt)                                                   \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        const __typeof__(*_da->items) *_src = (ptr);                              \
+        usize _cnt = (usize)(cnt);                                                \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_append");         \
+            break;                                                                \
+        }                                                                         \
+        if (_cnt > 0)                                                             \
+        {                                                                         \
+            usize _new_count;                                                     \
+            if (!_src || _cnt > SIZE_MAX / sizeof(*_da->items) ||                \
+                _da->count > SIZE_MAX / sizeof(*_da->items) ||                    \
+                !safe_add(_da->count, _cnt, &_new_count))                         \
+            {                                                                     \
+                fds_log(FFATAL, "Invalid or oversized dynamic array append");    \
+                break;                                                            \
+            }                                                                     \
+            bool _self = false;                                                   \
+            usize _offset = 0;                                                    \
+            if (_da->items)                                                       \
+            {                                                                     \
+                uintptr_t _base = (uintptr_t)_da->items;                          \
+                uintptr_t _address = (uintptr_t)_src;                            \
+                if (_address >= _base &&                                          \
+                    _address - _base <= _da->count * sizeof(*_da->items))        \
+                {                                                                 \
+                    uintptr_t _diff = _address - _base;                          \
+                    if (_diff % sizeof(*_da->items) != 0)                        \
+                    {                                                             \
+                        fds_log(FFATAL, "Misaligned dynamic array append source"); \
+                        break;                                                    \
+                    }                                                             \
+                    _offset = (usize)(_diff / sizeof(*_da->items));               \
+                    if (_offset > _da->count || _cnt > _da->count - _offset)      \
+                    {                                                             \
+                        fds_log(FFATAL, "Invalid dynamic array append range");   \
+                        break;                                                    \
+                    }                                                             \
+                    _self = true;                                                 \
+                }                                                                 \
+            }                                                                     \
+            da_a_reserve(_da, _new_count);                                          \
+            if (_da->capacity < _new_count)                                       \
+                break;                                                            \
+            if (_self)                                                            \
+                _src = _da->items + _offset;                                      \
+            memmove(_da->items + _da->count, _src,                                \
+                    _cnt * sizeof(*_da->items));                                  \
+            _da->count = _new_count;                                              \
+        }                                                                         \
+    } while (0)
+
+#define da_a_push(da, value)                                                        \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        __typeof__(*_da->items) _value = (value);                                 \
+        usize _need;                                                              \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_push");           \
+            break;                                                                \
+        }                                                                         \
+        if (!safe_add(_da->count, 1, &_need))                                    \
+        {                                                                         \
+            fds_log(FFATAL, "Dynamic array count overflow");                     \
+            break;                                                                \
+        }                                                                         \
+        if (_need > _da->capacity)                                                \
+        {                                                                         \
+            usize _cap = _da->capacity ? _da->capacity : 4;                       \
+            while (_cap < _need)                                                  \
+            {                                                                     \
+                if (_cap > SIZE_MAX / 2)                                          \
+                {                                                                 \
+                    _cap = _need;                                                 \
+                    break;                                                        \
+                }                                                                 \
+                _cap *= 2;                                                        \
+            }                                                                     \
+            da_a_realloc(_da, _cap);                                                \
+            if (_da->capacity < _need)                                            \
+                break;                                                            \
+        }                                                                         \
+        _da->items[_da->count++] = _value;                                        \
+    } while (0)
+
+#define da_a_grow(da, extra)                                                        \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _extra = (usize)(extra);                                            \
+        usize _need;                                                              \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_grow");           \
+            break;                                                                \
+        }                                                                         \
+        if (!safe_add(_da->count, _extra, &_need))                               \
+        {                                                                         \
+            fds_log(FFATAL, "Dynamic array count overflow");                     \
+            break;                                                                \
+        }                                                                         \
+        if (_need > _da->capacity)                                                \
+        {                                                                         \
+            usize _cap = _da->capacity ? _da->capacity : 4;                       \
+            while (_cap < _need)                                                  \
+            {                                                                     \
+                if (_cap > SIZE_MAX / 2)                                          \
+                {                                                                 \
+                    _cap = _need;                                                 \
+                    break;                                                        \
+                }                                                                 \
+                _cap *= 2;                                                        \
+            }                                                                     \
+            da_a_realloc(_da, _cap);                                                \
+            if (_da->capacity < _need)                                            \
+                break;                                                            \
+        }                                                                         \
+    } while (0)
+
+#define da_a_resize(da, size)                                                      \
+    do                                                                            \
+    {                                                                             \
+        __typeof__(da) _da = (da);                                                \
+        usize _new_size = (usize)(size);                                          \
+        if (!FDS_DA_VALID(_da))                                                   \
+        {                                                                         \
+            fds_log(FFATAL, "Invalid dynamic array state in da_a_resize");         \
+            break;                                                                \
+        }                                                                         \
+        usize _old_count = _da->count;                                            \
+        da_a_reserve(_da, _new_size);                                               \
         if (_da->capacity < _new_size)                                            \
             break;                                                                \
         _da->count = _new_size;                                                   \
@@ -7643,41 +9562,13 @@ typedef struct
         if (!arena || !fmt)
             return NULL;
 
+        SB sb = sb_new();
         va_list args;
         va_start(args, fmt);
-        va_list args_copy;
-        va_copy(args_copy, args);
-        int needed = vsnprintf(NULL, 0, fmt, args_copy);
-        va_end(args_copy);
-        if (needed < 0)
-        {
-            va_end(args);
-            return NULL;
-        }
-
-        usize size;
-        if (!safe_add((usize)needed, 1, &size))
-        {
-            va_end(args);
-            fds_log(FERROR, "Temporary formatted string size overflow");
-            return NULL;
-        }
-
-        FixedArenaMark mark = fixed_arena_mark(arena);
-        char *buf = (char *)fixed_arena_alloc(arena, size);
-        if (!buf)
-        {
-            va_end(args);
-            return NULL;
-        }
-
-        int written = vsnprintf(buf, size, fmt, args);
+        fds_sb_vappendf(&sb, fmt, args);
         va_end(args);
-        if (written != needed)
-        {
-            fixed_arena_restore(arena, mark);
-            return NULL;
-        }
+        char *buf = fixed_arena_strndup(arena, sb.items ? sb.items : "", sb.count);
+        sb_free(&sb);
         return buf;
     }
     void temp_arena_restore_mark(FixedArenaMark *mark)
@@ -8495,7 +10386,7 @@ typedef struct
                      s32 value)
     {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%d", (int)value);
+        fds_snprintf(buf, sizeof(buf), "%d", (int)value);
         return ini_set(config, section, key, buf);
     }
 
@@ -8505,7 +10396,7 @@ typedef struct
         char buf[64];
         for (int digits = 6; digits <= 9; ++digits)
         {
-            snprintf(buf, sizeof(buf), "%.*g", digits, (double)value);
+            fds_snprintf(buf, sizeof(buf), "%.*g", digits, (double)value);
             if (strtof(buf, NULL) == value) break;
         }
         return ini_set(config, section, key, buf);
@@ -10938,16 +12829,16 @@ typedef struct
     static void fds_resolve_binary_path(const char *argv0, char *out,
                                         usize out_sz)
     {
-        snprintf(out, out_sz, "%s", argv0 ? argv0 : "");
+        fds_snprintf(out, out_sz, "%s", argv0 ? argv0 : "");
 #ifdef _WIN32
         usize n = strlen(out);
         s32 has_exe = (n >= 4 && _stricmp(out + n - 4, ".exe") == 0);
         if (!has_exe)
         {
             char with_exe[1024];
-            snprintf(with_exe, sizeof(with_exe), "%s.exe", out);
+            fds_snprintf(with_exe, sizeof(with_exe), "%s.exe", out);
             if (fds_file_exists(with_exe) == 0 || fds_file_exists(out) != 0)
-                snprintf(out, out_sz, "%s", with_exe);
+                fds_snprintf(out, out_sz, "%s", with_exe);
         }
 #endif
     }
@@ -11024,8 +12915,8 @@ typedef struct
 
         char temp_binary_path[KB + 8];
         char old_binary_path[KB + 8];
-        snprintf(temp_binary_path, sizeof(temp_binary_path), "%s.tmp", binary_path);
-        snprintf(old_binary_path, sizeof(old_binary_path), "%s.old", binary_path);
+        fds_snprintf(temp_binary_path, sizeof(temp_binary_path), "%s.tmp", binary_path);
+        fds_snprintf(old_binary_path, sizeof(old_binary_path), "%s.old", binary_path);
 
         const char *cc = getenv("CC");
         if (!cc || !cc[0])
@@ -13623,6 +15514,2213 @@ typedef struct
 
     // FdsPath wrappers End
     // ================================================================================================================
+
+
+    //=======================================================
+    //          Custom & Extended Formatter Implementation
+    //=======================================================
+
+    typedef struct
+    {
+        char *name;
+        FdsFmtFn fn;
+        void *user_data;
+    } FdsFmtRegistryEntry;
+
+    static FdsMutex fds_fmt_registry_mutex = FDS_MUTEX_INIT;
+    static FdsFmtRegistryEntry *fds_fmt_registry = NULL;
+    static usize fds_fmt_registry_count = 0;
+    static usize fds_fmt_registry_cap = 0;
+
+    bool fds_fmt_register(const char *name, FdsFmtFn fn, void *user_data)
+    {
+        if (!name || !name[0] || !fn)
+            return false;
+
+        for (const char *p = name; *p; ++p)
+        {
+            unsigned char c = (unsigned char)*p;
+            if (c == '{' || c == '}' || c == ':' || c == '%' || c <= ' ')
+                return false;
+        }
+
+        FDS_LOCK_SCOPE(&fds_fmt_registry_mutex);
+        for (usize i = 0; i < fds_fmt_registry_count; ++i)
+        {
+            if (strcmp(fds_fmt_registry[i].name, name) == 0)
+            {
+                fds_fmt_registry[i].fn = fn;
+                fds_fmt_registry[i].user_data = user_data;
+                return true;
+            }
+        }
+
+        if (fds_fmt_registry_count == fds_fmt_registry_cap)
+        {
+            usize new_cap = fds_fmt_registry_cap ? fds_fmt_registry_cap * 2 : 16;
+            if (new_cap < fds_fmt_registry_cap ||
+                new_cap > SIZE_MAX / sizeof(FdsFmtRegistryEntry))
+                return false;
+
+            FdsFmtRegistryEntry *new_arr = (FdsFmtRegistryEntry *)FDS_REALLOC(
+                fds_fmt_registry, new_cap * sizeof(FdsFmtRegistryEntry));
+            if (!new_arr)
+                return false;
+            fds_fmt_registry = new_arr;
+            fds_fmt_registry_cap = new_cap;
+        }
+
+        usize len = strlen(name);
+        if (len == SIZE_MAX)
+            return false;
+        char *copy = (char *)FDS_MALLOC(len + 1);
+        if (!copy)
+            return false;
+        memcpy(copy, name, len + 1);
+
+        fds_fmt_registry[fds_fmt_registry_count].name = copy;
+        fds_fmt_registry[fds_fmt_registry_count].fn = fn;
+        fds_fmt_registry[fds_fmt_registry_count].user_data = user_data;
+        fds_fmt_registry_count++;
+        return true;
+    }
+
+    bool fds_fmt_unregister(const char *name)
+    {
+        if (!name || !name[0])
+            return false;
+
+        FDS_LOCK_SCOPE(&fds_fmt_registry_mutex);
+        for (usize i = 0; i < fds_fmt_registry_count; ++i)
+        {
+            if (strcmp(fds_fmt_registry[i].name, name) == 0)
+            {
+                FDS_FREE(fds_fmt_registry[i].name);
+                fds_fmt_registry[i] = fds_fmt_registry[fds_fmt_registry_count - 1];
+                fds_fmt_registry_count--;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void fds_fmt_clear_custom(void)
+    {
+        FDS_LOCK_SCOPE(&fds_fmt_registry_mutex);
+        for (usize i = 0; i < fds_fmt_registry_count; ++i)
+            FDS_FREE(fds_fmt_registry[i].name);
+        FDS_FREE(fds_fmt_registry);
+        fds_fmt_registry = NULL;
+        fds_fmt_registry_count = 0;
+        fds_fmt_registry_cap = 0;
+    }
+
+    static bool fds_fmt_lookup_custom(SV name, FdsFmtFn *out_fn,
+                                      void **out_user_data)
+    {
+        if (name.count == 0 || !name.data)
+            return false;
+
+        FDS_LOCK_SCOPE(&fds_fmt_registry_mutex);
+        for (usize i = 0; i < fds_fmt_registry_count; ++i)
+        {
+            if (sv_eq_cstr(name, fds_fmt_registry[i].name))
+            {
+                *out_fn = fds_fmt_registry[i].fn;
+                *out_user_data = fds_fmt_registry[i].user_data;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void fds_fmt_emit_aligned(SB *out, const char *str, usize len,
+                                     const FdsFmtSpec *spec)
+    {
+        if (!out || (len > 0 && !str))
+            return;
+
+        s32 width = spec ? spec->width : -1;
+        usize total = len;
+        if (width > 0 && (usize)width > total)
+            total = (usize)width;
+        usize pad = total - len;
+        char fill = (spec && spec->fill) ? spec->fill : ' ';
+        char align = (spec && spec->align) ? spec->align : '>';
+
+        /* Preserve views into the same SB if growing it reallocates storage. */
+        usize source_offset = 0;
+        bool source_is_internal = sb_source_offset(out, str, len, &source_offset);
+        if (!sb_grow(out, total))
+            return;
+
+        char *dst = out->items + out->count;
+        const char *src = source_is_internal ? out->items + source_offset : str;
+
+        if (align == '<')
+        {
+            if (len) memmove(dst, src, len);
+            if (pad) memset(dst + len, (unsigned char)fill, pad);
+        }
+        else if (align == '^')
+        {
+            usize left = pad / 2;
+            usize right = pad - left;
+            if (len) memmove(dst + left, src, len);
+            if (left) memset(dst, (unsigned char)fill, left);
+            if (right) memset(dst + left + len, (unsigned char)fill, right);
+        }
+        else
+        {
+            if (len) memmove(dst + pad, src, len);
+            if (pad) memset(dst, (unsigned char)fill, pad);
+        }
+
+        out->count += total;
+        out->items[out->count] = '\0';
+    }
+
+    static void fds_fmt_invoke_custom(SB *out, FdsFmtFn fn, void *user_data,
+                                      const void *arg, const FdsFmtSpec *spec)
+    {
+        if (!fn || !out)
+            return;
+        if (spec && spec->width > 0)
+        {
+            char storage[256];
+            SB tmp;
+            sb_init_external_storage(&tmp, storage, sizeof(storage));
+            FdsFmtSpec inner = *spec;
+            inner.width = -1;
+            inner.align = 0;
+            inner.fill = ' ';
+            inner.zero_pad = false;
+            fn(&tmp, arg, &inner, user_data);
+            fds_fmt_emit_aligned(out, tmp.items ? tmp.items : "", tmp.count, spec);
+            sb_free(&tmp);
+        }
+        else
+            fn(out, arg, spec, user_data);
+    }
+
+    static void fds_fmt_format_uint_impl(SB *out, u64 val, bool is_negative,
+                                         bool signed_conversion, u32 base,
+                                         bool upper, const FdsFmtSpec *spec)
+    {
+        char digits[68];
+        usize dlen = 0;
+        const char *alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+
+        if (val == 0)
+        {
+            if (!(spec && spec->precision == 0))
+                digits[dlen++] = '0';
+        }
+        else
+        {
+            u64 v = val;
+            if (base == 2)
+            {
+                while (v)
+                {
+                    digits[dlen++] = alphabet[v & 1u];
+                    v >>= 1;
+                }
+            }
+            else if (base == 8)
+            {
+                while (v)
+                {
+                    digits[dlen++] = alphabet[v & 7u];
+                    v >>= 3;
+                }
+            }
+            else if (base == 16)
+            {
+                while (v)
+                {
+                    digits[dlen++] = alphabet[v & 15u];
+                    v >>= 4;
+                }
+            }
+            else if (base == 10)
+            {
+                static const char pairs[] =
+                    "0001020304050607080910111213141516171819"
+                    "2021222324252627282930313233343536373839"
+                    "4041424344454647484950515253545556575859"
+                    "6061626364656667686970717273747576777879"
+                    "8081828384858687888990919293949596979899";
+                while (v >= 100)
+                {
+                    u32 pair = (u32)(v % 100u) * 2u;
+                    v /= 100u;
+                    digits[dlen++] = pairs[pair + 1u];
+                    digits[dlen++] = pairs[pair];
+                }
+                if (v >= 10)
+                {
+                    u32 pair = (u32)v * 2u;
+                    digits[dlen++] = pairs[pair + 1u];
+                    digits[dlen++] = pairs[pair];
+                }
+                else
+                    digits[dlen++] = (char)('0' + v);
+            }
+            else
+            {
+                while (v > 0)
+                {
+                    digits[dlen++] = alphabet[v % base];
+                    v /= base;
+                }
+            }
+        }
+
+        /* Reverse digits in place */
+        for (usize i = 0; i < dlen / 2; ++i)
+        {
+            char t = digits[i];
+            digits[i] = digits[dlen - 1 - i];
+            digits[dlen - 1 - i] = t;
+        }
+
+        char prefix[4] = {0};
+        usize plen = 0;
+        if (is_negative)
+            prefix[plen++] = '-';
+        else if (signed_conversion && spec && spec->sign == '+')
+            prefix[plen++] = '+';
+        else if (signed_conversion && spec && spec->sign == ' ')
+            prefix[plen++] = ' ';
+
+        if (spec && spec->alt)
+        {
+            if (base == 16 && val != 0)
+            {
+                prefix[plen++] = '0';
+                prefix[plen++] = upper ? 'X' : 'x';
+            }
+            else if (base == 2 && val != 0)
+            {
+                prefix[plen++] = '0';
+                prefix[plen++] = upper ? 'B' : 'b';
+            }
+            else if (base == 8)
+            {
+                if (!(dlen > 0 && digits[0] == '0'))
+                    prefix[plen++] = '0';
+            }
+        }
+
+        usize zero_prec = 0;
+        if (spec && spec->precision > 0 && (usize)spec->precision > dlen)
+        {
+            if (base == 8 && plen > 0 && prefix[plen - 1] == '0')
+                plen--;
+            zero_prec = (usize)spec->precision - dlen;
+        }
+
+        usize core_len = plen + zero_prec + dlen;
+        s32 width = spec ? spec->width : -1;
+        usize pad = (width > 0 && (usize)width > core_len)
+                        ? ((usize)width - core_len)
+                        : 0;
+
+        char align = (spec && spec->align) ? spec->align : '>';
+        char fill = (spec && spec->fill) ? spec->fill : ' ';
+        bool zero_pad = spec && spec->zero_pad && spec->precision < 0 &&
+                        align == '>' && fill == ' ';
+
+        /* Reserve once and write the complete field directly into SB storage. */
+        usize total = core_len + pad;
+        if (!sb_grow(out, total))
+            return;
+
+        char *dst = out->items + out->count;
+        usize pos = 0;
+        if (zero_pad)
+        {
+            if (plen) memcpy(dst + pos, prefix, plen);
+            pos += plen;
+            if (pad + zero_prec)
+                memset(dst + pos, '0', pad + zero_prec);
+            pos += pad + zero_prec;
+            if (dlen) memcpy(dst + pos, digits, dlen);
+            pos += dlen;
+        }
+        else if (align == '<')
+        {
+            if (plen) memcpy(dst + pos, prefix, plen);
+            pos += plen;
+            if (zero_prec) memset(dst + pos, '0', zero_prec);
+            pos += zero_prec;
+            if (dlen) memcpy(dst + pos, digits, dlen);
+            pos += dlen;
+            if (pad) memset(dst + pos, (unsigned char)fill, pad);
+            pos += pad;
+        }
+        else if (align == '^')
+        {
+            usize left = pad / 2;
+            usize right = pad - left;
+            if (left) memset(dst + pos, (unsigned char)fill, left);
+            pos += left;
+            if (plen) memcpy(dst + pos, prefix, plen);
+            pos += plen;
+            if (zero_prec) memset(dst + pos, '0', zero_prec);
+            pos += zero_prec;
+            if (dlen) memcpy(dst + pos, digits, dlen);
+            pos += dlen;
+            if (right) memset(dst + pos, (unsigned char)fill, right);
+            pos += right;
+        }
+        else
+        {
+            if (pad) memset(dst + pos, (unsigned char)fill, pad);
+            pos += pad;
+            if (plen) memcpy(dst + pos, prefix, plen);
+            pos += plen;
+            if (zero_prec) memset(dst + pos, '0', zero_prec);
+            pos += zero_prec;
+            if (dlen) memcpy(dst + pos, digits, dlen);
+            pos += dlen;
+        }
+
+        out->count += pos;
+        out->items[out->count] = '\0';
+    }
+
+    static void fds_fmt_format_uint(SB *out, u64 val, bool is_negative,
+                                    u32 base, bool upper,
+                                    const FdsFmtSpec *spec)
+    {
+        fds_fmt_format_uint_impl(out, val, is_negative, false, base, upper, spec);
+    }
+
+    static void fds_fmt_format_s64(SB *out, s64 val, const FdsFmtSpec *spec)
+    {
+        bool neg = val < 0;
+        u64 mag = neg ? ((u64)(-(val + 1)) + 1ULL) : (u64)val;
+        fds_fmt_format_uint_impl(out, mag, neg, true, 10, false, spec);
+    }
+
+    static void fds_fmt_format_cstr(SB *out, const char *s,
+                                    const FdsFmtSpec *spec)
+    {
+        if (!s)
+            s = "(null)";
+        usize len = strlen(s);
+        if (spec && spec->precision >= 0 && (usize)spec->precision < len)
+            len = (usize)spec->precision;
+        fds_fmt_emit_aligned(out, s, len, spec);
+    }
+
+    static void fds_fmt_format_sv(SB *out, SV sv, const FdsFmtSpec *spec)
+    {
+        const char *s = sv.data ? sv.data : "";
+        usize len = sv.count;
+        if (spec && spec->precision >= 0 && (usize)spec->precision < len)
+            len = (usize)spec->precision;
+        fds_fmt_emit_aligned(out, s, len, spec);
+    }
+
+    static void fds_fmt_format_char(SB *out, char c, const FdsFmtSpec *spec)
+    {
+        fds_fmt_emit_aligned(out, &c, 1, spec);
+    }
+
+    static void fds_fmt_format_bool(SB *out, bool b, const FdsFmtSpec *spec)
+    {
+        if (spec && spec->alt)
+        {
+            fds_fmt_format_cstr(out, b ? "1" : "0", spec);
+            return;
+        }
+        bool upper = (spec && (spec->conv == 'X' ||
+                               sv_eq_cstr(spec->opts, "upper")));
+        const char *str = upper ? (b ? "TRUE" : "FALSE") : (b ? "true" : "false");
+        fds_fmt_format_cstr(out, str, spec);
+    }
+
+    static void fds_fmt_format_time(SB *out, const FdsTime *t,
+                                    const FdsFmtSpec *spec)
+    {
+        if (!t || !fds_time_is_valid(t))
+        {
+            fds_fmt_format_cstr(out, "(invalid time)", spec);
+            return;
+        }
+        char buf[FDS_TIME_BUF_SIZE];
+        int n = -1;
+        if (spec && sv_eq_cstr(spec->opts, "date"))
+            n = fds_time_format_date(buf, sizeof(buf), t);
+        else if (spec && sv_eq_cstr(spec->opts, "iso"))
+            n = fds_time_format_iso(buf, sizeof(buf), t, 0);
+        else
+            n = fds_time_format(buf, sizeof(buf), t);
+
+        if (n > 0)
+            fds_fmt_emit_aligned(out, buf, (usize)n, spec);
+        else
+            fds_fmt_format_cstr(out, "(invalid time)", spec);
+    }
+
+    static void fds_fmt_format_path(SB *out, const FdsPath *path,
+                                    const FdsFmtSpec *spec)
+    {
+        if (!path)
+        {
+            fds_fmt_format_cstr(out, "(null path)", spec);
+            return;
+        }
+        FdsPathStyle style = FDS_PATH_NATIVE;
+        if (spec && sv_eq_cstr(spec->opts, "posix"))
+            style = FDS_PATH_POSIX;
+        else if (spec && sv_eq_cstr(spec->opts, "windows"))
+            style = FDS_PATH_WINDOWS;
+
+        char *text = fds_path_format(path, style);
+        if (!text)
+        {
+            fds_fmt_format_cstr(out, "(invalid path)", spec);
+            return;
+        }
+        fds_fmt_format_cstr(out, text, spec);
+        FDS_FREE(text);
+    }
+
+#ifndef DBL_DECIMAL_DIG
+#define DBL_DECIMAL_DIG 17
+#endif
+#ifndef LDBL_DECIMAL_DIG
+#define LDBL_DECIMAL_DIG DECIMAL_DIG
+#endif
+#ifndef DECIMAL_DIG
+#define DECIMAL_DIG 21
+#endif
+#define FDS_FMT_FLOAT_DIGITS (DECIMAL_DIG + 2)
+
+    static void fds_fmt_append_repeat(SB *out, char ch, usize count)
+    {
+        if (!out || count == 0 || !sb_grow(out, count))
+            return;
+        memset(out->items + out->count, (unsigned char)ch, count);
+        out->count += count;
+        out->items[out->count] = '\0';
+    }
+
+    static usize fds_fmt_u32_digits(u32 value, char *dst, u32 min_digits)
+    {
+        char rev[16];
+        usize n = 0;
+        do
+        {
+            rev[n++] = (char)('0' + value % 10u);
+            value /= 10u;
+        } while (value && n < sizeof(rev));
+        while (n < min_digits && n < sizeof(rev))
+            rev[n++] = '0';
+        for (usize i = 0; i < n; ++i)
+            dst[i] = rev[n - 1 - i];
+        return n;
+    }
+
+    static void fds_fmt_append_exponent(SB *out, char marker, int exponent,
+                                        u32 min_digits)
+    {
+        char tmp[20];
+        usize n = 0;
+        tmp[n++] = marker;
+        u32 magnitude;
+        if (exponent < 0)
+        {
+            tmp[n++] = '-';
+            magnitude = (u32)(-(s64)exponent);
+        }
+        else
+        {
+            tmp[n++] = '+';
+            magnitude = (u32)exponent;
+        }
+        n += fds_fmt_u32_digits(magnitude, tmp + n, min_digits);
+        if (!sb_grow(out, n))
+            return;
+        memcpy(out->items + out->count, tmp, n);
+        out->count += n;
+        out->items[out->count] = '\0';
+    }
+
+    static void fds_fmt_normalize10(long double value, long double *mantissa,
+                                    int *exponent)
+    {
+        int e = 0;
+        while (value >= 1.0e256L) { value /= 1.0e256L; e += 256; }
+        while (value > 0.0L && value < 1.0e-256L) { value *= 1.0e256L; e -= 256; }
+        while (value >= 1.0e64L) { value /= 1.0e64L; e += 64; }
+        while (value > 0.0L && value < 1.0e-64L) { value *= 1.0e64L; e -= 64; }
+        while (value >= 1.0e16L) { value /= 1.0e16L; e += 16; }
+        while (value > 0.0L && value < 1.0e-16L) { value *= 1.0e16L; e -= 16; }
+        while (value >= 10.0L) { value *= 0.1L; ++e; }
+        while (value > 0.0L && value < 1.0L) { value *= 10.0L; --e; }
+        if (value >= 10.0L) { value *= 0.1L; ++e; }
+        *mantissa = value;
+        *exponent = e;
+    }
+
+    static void fds_fmt_decimal_digits(long double mantissa, usize count,
+                                       unsigned char *digits)
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            unsigned d = (unsigned)mantissa;
+            if (d > 9u) d = 9u;
+            digits[i] = (unsigned char)d;
+            mantissa = (mantissa - (long double)d) * 10.0L;
+            if (mantissa < 0.0L) mantissa = 0.0L;
+        }
+    }
+
+    static void fds_fmt_round_decimal(unsigned char *digits, usize count,
+                                      unsigned guard, int *exponent)
+    {
+        if (guard < 5u || count == 0)
+            return;
+        for (usize i = count; i > 0; --i)
+        {
+            if (digits[i - 1] < 9u)
+            {
+                ++digits[i - 1];
+                for (usize j = i; j < count; ++j)
+                    digits[j] = 0;
+                return;
+            }
+            digits[i - 1] = 0;
+        }
+        digits[0] = 1;
+        ++(*exponent);
+    }
+
+    static void fds_fmt_prepare_decimal(long double mantissa, int *exponent,
+                                        int requested, int max_digits,
+                                        unsigned char *digits, usize *used)
+    {
+        if (requested <= 0)
+        {
+            *used = 0;
+            return;
+        }
+        *used = (usize)(requested < max_digits ? requested : max_digits);
+        if (mantissa == 0.0L)
+        {
+            memset(digits, 0, *used);
+            return;
+        }
+        if (requested <= max_digits)
+        {
+            fds_fmt_decimal_digits(mantissa, *used + 1, digits);
+            fds_fmt_round_decimal(digits, *used, digits[*used], exponent);
+        }
+        else
+        {
+            fds_fmt_decimal_digits(mantissa, *used, digits);
+        }
+    }
+
+    static void fds_fmt_append_fixed_body(SB *out,
+                                          const unsigned char *digits,
+                                          usize used, int exponent,
+                                          int precision, bool alt)
+    {
+        usize integer_count = exponent >= 0 ? (usize)exponent + 1u : 1u;
+        usize dot_count = (precision > 0 || alt) ? 1u : 0u;
+        usize frac_count = precision > 0 ? (usize)precision : 0u;
+        usize total;
+        if (!safe_add(integer_count, dot_count, &total) ||
+            !safe_add(total, frac_count, &total) || !sb_grow(out, total))
+            return;
+
+        char *dst = out->items + out->count;
+        usize pos = 0;
+        if (exponent < 0)
+            dst[pos++] = '0';
+        else
+        {
+            usize copy = integer_count < used ? integer_count : used;
+            for (usize i = 0; i < copy; ++i)
+                dst[pos++] = (char)('0' + digits[i]);
+            if (integer_count > copy)
+            {
+                memset(dst + pos, '0', integer_count - copy);
+                pos += integer_count - copy;
+            }
+        }
+        if (dot_count)
+            dst[pos++] = '.';
+        if (frac_count)
+        {
+            int source_index = exponent + 1;
+            usize leading_zeroes = source_index < 0 ? (usize)(-source_index) : 0u;
+            if (leading_zeroes > frac_count) leading_zeroes = frac_count;
+            if (leading_zeroes)
+            {
+                memset(dst + pos, '0', leading_zeroes);
+                pos += leading_zeroes;
+            }
+            usize available = frac_count - leading_zeroes;
+            usize first_source = source_index > 0 ? (usize)source_index : 0u;
+            usize source_available = first_source < used ? used - first_source : 0u;
+            usize copy = available < source_available ? available : source_available;
+            for (usize i = 0; i < copy; ++i)
+                dst[pos++] = (char)('0' + digits[first_source + i]);
+            if (available > copy)
+            {
+                memset(dst + pos, '0', available - copy);
+                pos += available - copy;
+            }
+        }
+        out->count += pos;
+        out->items[out->count] = '\0';
+    }
+
+    static void fds_fmt_append_scientific_body(SB *out,
+                                               const unsigned char *digits,
+                                               usize used, int precision,
+                                               int exponent, bool alt,
+                                               char conv)
+    {
+        usize frac_count = precision > 0 ? (usize)precision : 0u;
+        usize dot_count = (precision > 0 || alt) ? 1u : 0u;
+        usize total;
+        if (!safe_add(1u, dot_count, &total) ||
+            !safe_add(total, frac_count, &total) || !sb_grow(out, total))
+            return;
+        char *dst = out->items + out->count;
+        usize pos = 0;
+        dst[pos++] = used ? (char)('0' + digits[0]) : '0';
+        if (dot_count) dst[pos++] = '.';
+        usize source = used > 1 ? used - 1 : 0;
+        usize copy = frac_count < source ? frac_count : source;
+        for (usize i = 0; i < copy; ++i)
+            dst[pos++] = (char)('0' + digits[i + 1]);
+        if (frac_count > copy)
+        {
+            memset(dst + pos, '0', frac_count - copy);
+            pos += frac_count - copy;
+        }
+        out->count += pos;
+        out->items[out->count] = '\0';
+        fds_fmt_append_exponent(out, (conv == 'E' || conv == 'G') ? 'E' : 'e',
+                                exponent, 2);
+    }
+
+    static void fds_fmt_trim_fraction(SB *out)
+    {
+        if (!out || !out->items) return;
+        usize exp_pos = out->count;
+        usize dot_pos = SIZE_MAX;
+        for (usize i = 0; i < out->count; ++i)
+        {
+            if (out->items[i] == 'e' || out->items[i] == 'E')
+            {
+                exp_pos = i;
+                break;
+            }
+            if (out->items[i] == '.') dot_pos = i;
+        }
+        if (dot_pos == SIZE_MAX) return;
+        usize end = exp_pos;
+        while (end > dot_pos + 1 && out->items[end - 1] == '0') --end;
+        if (end == dot_pos + 1) end = dot_pos;
+        if (end < exp_pos)
+        {
+            memmove(out->items + end, out->items + exp_pos, out->count - exp_pos);
+            out->count -= exp_pos - end;
+            out->items[out->count] = '\0';
+        }
+    }
+
+    static char fds_fmt_float_sign(long double value, const FdsFmtSpec *spec)
+    {
+        if (signbit(value)) return '-';
+        if (spec && spec->sign == '+') return '+';
+        if (spec && spec->sign == ' ') return ' ';
+        return 0;
+    }
+
+    static void fds_fmt_emit_float(SB *out, const SB *body, char sign,
+                                   const FdsFmtSpec *spec)
+    {
+        usize body_len = body ? body->count : 0;
+        usize core_len = body_len + (sign ? 1u : 0u);
+        s32 width = spec ? spec->width : -1;
+        usize pad = (width > 0 && (usize)width > core_len)
+                        ? (usize)width - core_len : 0;
+        char align = (spec && spec->align) ? spec->align : '>';
+        char fill = (spec && spec->fill) ? spec->fill : ' ';
+        bool zero_pad = spec && spec->zero_pad && align == '>' && fill == ' ';
+        usize total = core_len + pad;
+        if (!sb_grow(out, total)) return;
+        char *dst = out->items + out->count;
+        usize pos = 0;
+        if (zero_pad)
+        {
+            if (sign) dst[pos++] = sign;
+            if (pad) memset(dst + pos, '0', pad);
+            pos += pad;
+            if (body_len) memcpy(dst + pos, body->items, body_len);
+            pos += body_len;
+        }
+        else if (align == '<')
+        {
+            if (sign) dst[pos++] = sign;
+            if (body_len) memcpy(dst + pos, body->items, body_len);
+            pos += body_len;
+            if (pad) memset(dst + pos, (unsigned char)fill, pad);
+            pos += pad;
+        }
+        else if (align == '^')
+        {
+            usize left = pad / 2u, right = pad - left;
+            if (left) memset(dst + pos, (unsigned char)fill, left);
+            pos += left;
+            if (sign) dst[pos++] = sign;
+            if (body_len) memcpy(dst + pos, body->items, body_len);
+            pos += body_len;
+            if (right) memset(dst + pos, (unsigned char)fill, right);
+            pos += right;
+        }
+        else
+        {
+            if (pad) memset(dst + pos, (unsigned char)fill, pad);
+            pos += pad;
+            if (sign) dst[pos++] = sign;
+            if (body_len) memcpy(dst + pos, body->items, body_len);
+            pos += body_len;
+        }
+        out->count += pos;
+        out->items[out->count] = '\0';
+    }
+
+    static void fds_fmt_format_hex_float(SB *body, long double value,
+                                         char conv, const FdsFmtSpec *spec,
+                                         int mantissa_bits)
+    {
+        bool upper = conv == 'A';
+        bool explicit_precision = spec && spec->precision >= 0;
+        int exact_digits = (mantissa_bits - 1 + 3) / 4;
+        int precision = explicit_precision ? spec->precision : exact_digits;
+        unsigned char digits[FDS_FMT_FLOAT_DIGITS + 2] = {0};
+        usize used = (usize)(precision < exact_digits ? precision : exact_digits);
+        int exponent = 0;
+        unsigned first = 0;
+        long double fraction = 0.0L;
+        if (value != 0.0L)
+        {
+            /* Normalize without frexpl: this keeps the formatter independent of
+             * libm while avoiding thousands of single-bit scaling iterations. */
+            const long double two_to_512 = 0x1p512L;
+            const long double two_to_minus_512 = 0x1p-512L;
+            while (value >= two_to_512)
+            {
+                value *= two_to_minus_512;
+                exponent += 512;
+            }
+            while (value < two_to_minus_512)
+            {
+                value *= two_to_512;
+                exponent -= 512;
+            }
+            while (value >= 2.0L) { value *= 0.5L; ++exponent; }
+            while (value < 1.0L) { value *= 2.0L; --exponent; }
+            first = 1u;
+            fraction = value - 1.0L;
+        }
+        for (usize i = 0; i < used; ++i)
+        {
+            fraction *= 16.0L;
+            unsigned d = (unsigned)fraction;
+            if (d > 15u) d = 15u;
+            digits[i] = (unsigned char)d;
+            fraction -= (long double)d;
+        }
+        if (explicit_precision && precision <= exact_digits)
+        {
+            fraction *= 16.0L;
+            unsigned guard = (unsigned)fraction;
+            if (guard >= 8u && precision > 0)
+            {
+                bool carry = true;
+                for (usize j = used; j > 0 && carry; --j)
+                {
+                    if (digits[j - 1] < 15u) { ++digits[j - 1]; carry = false; }
+                    else digits[j - 1] = 0;
+                }
+                if (carry) ++exponent;
+            }
+            else if (guard >= 8u && precision == 0)
+                ++exponent;
+        }
+        if (!explicit_precision)
+        {
+            while (used > 0 && digits[used - 1] == 0u) --used;
+            precision = (int)used;
+        }
+        sb_append(body, upper ? "0X" : "0x");
+        sb_append_char(body, (char)((first < 10u) ? ('0' + first)
+                                    : ((upper ? 'A' : 'a') + first - 10u)));
+        if (precision > 0 || (spec && spec->alt)) sb_append_char(body, '.');
+        const char *hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+        for (usize i = 0; i < used; ++i)
+            sb_append_char(body, hex[digits[i] & 15u]);
+        if ((usize)precision > used)
+            fds_fmt_append_repeat(body, '0', (usize)precision - used);
+        fds_fmt_append_exponent(body, upper ? 'P' : 'p', exponent, 1);
+    }
+
+    static void fds_fmt_format_float(SB *out, long double value, char conv,
+                                     const FdsFmtSpec *spec, int mantissa_bits,
+                                     int max_digits)
+    {
+        FdsFmtSpec local = spec ? *spec : (FdsFmtSpec){0};
+        bool upper = conv == 'F' || conv == 'E' || conv == 'G' || conv == 'A';
+        bool negative = signbit(value) != 0;
+        char sign = fds_fmt_float_sign(value, spec);
+        char body_storage[256];
+        SB body;
+        sb_init_external_storage(&body, body_storage, sizeof(body_storage));
+
+        if (isnan(value))
+            sb_append(&body, upper ? "NAN" : "nan");
+        else if (isinf(value))
+            sb_append(&body, upper ? "INF" : "inf");
+        else
+        {
+            long double magnitude = negative ? -value : value;
+            if (conv == 'a' || conv == 'A')
+                fds_fmt_format_hex_float(&body, magnitude, conv, &local, mantissa_bits);
+            else
+            {
+                int precision = local.precision >= 0 ? local.precision : 6;
+                if (conv == 'g' || conv == 'G')
+                    if (precision == 0) precision = 1;
+
+                /* Fast common %.0f..%.6f path; scaled magnitude stays below 2^53. */
+                if ((conv == 'f' || conv == 'F') && precision <= 6 &&
+                    magnitude <= 1000000000.0L)
+                {
+                    static const u64 scales[] = {1ULL, 10ULL, 100ULL, 1000ULL,
+                                                  10000ULL, 100000ULL, 1000000ULL};
+                    u64 scale = scales[precision];
+                    u64 rounded = (u64)(magnitude * (long double)scale + 0.5L);
+                    u64 integer_part = rounded / scale;
+                    u32 fraction_part = (u32)(rounded % scale);
+                    fds_fmt_format_uint(&body, integer_part, false, 10, false, NULL);
+                    if (precision > 0 || local.alt) sb_append_char(&body, '.');
+                    if (precision > 0)
+                    {
+                        char frac[16];
+                        usize n = fds_fmt_u32_digits(fraction_part, frac, (u32)precision);
+                        sb_append_n(&body, frac, n);
+                    }
+                }
+                else
+                {
+                    long double mantissa = 0.0L;
+                    int exponent = 0;
+                    if (magnitude != 0.0L)
+                        fds_fmt_normalize10(magnitude, &mantissa, &exponent);
+                    unsigned char digits[FDS_FMT_FLOAT_DIGITS + 2] = {0};
+                    usize used = 0;
+                    bool general = conv == 'g' || conv == 'G';
+                    bool scientific = conv == 'e' || conv == 'E';
+                    int requested = general ? precision
+                                   : scientific ? precision + 1
+                                                : exponent + 1 + precision;
+                    if (!general && !scientific && requested <= 0 && magnitude != 0.0L)
+                    {
+                        if (requested == 0)
+                        {
+                            unsigned char first_digit = 0;
+                            fds_fmt_decimal_digits(mantissa, 1, &first_digit);
+                            if (first_digit >= 5u)
+                            {
+                                digits[0] = 1;
+                                used = 1;
+                                exponent = -precision;
+                            }
+                            else
+                                exponent = 0;
+                        }
+                        else
+                            exponent = 0;
+                    }
+                    else
+                        fds_fmt_prepare_decimal(mantissa, &exponent, requested,
+                                                max_digits, digits, &used);
+
+                    if (general)
+                    {
+                        scientific = exponent < -4 || exponent >= precision;
+                        if (scientific)
+                        {
+                            fds_fmt_append_scientific_body(&body, digits, used,
+                                precision - 1, exponent, local.alt, conv);
+                            if (!local.alt) fds_fmt_trim_fraction(&body);
+                        }
+                        else
+                        {
+                            int frac = precision - (exponent + 1);
+                            if (frac < 0) frac = 0;
+                            fds_fmt_append_fixed_body(&body, digits, used, exponent,
+                                                      frac, local.alt);
+                            if (!local.alt) fds_fmt_trim_fraction(&body);
+                        }
+                    }
+                    else if (scientific)
+                        fds_fmt_append_scientific_body(&body, digits, used,
+                                                       precision, exponent,
+                                                       local.alt, conv);
+                    else
+                        fds_fmt_append_fixed_body(&body, digits, used, exponent,
+                                                  precision, local.alt);
+                }
+            }
+        }
+        fds_fmt_emit_float(out, &body, sign, spec);
+        /* body may have grown from the inline buffer; it is always heap-owned if grown. */
+        sb_free(&body);
+    }
+
+    static void fds_fmt_format_f64(SB *out, f64 val, char conv,
+                                    const FdsFmtSpec *spec)
+    {
+        fds_fmt_format_float(out, (long double)val, conv, spec,
+                             DBL_MANT_DIG, DBL_DECIMAL_DIG);
+    }
+
+    static void fds_fmt_format_ld(SB *out, long double val, char conv,
+                                   const FdsFmtSpec *spec)
+    {
+        fds_fmt_format_float(out, val, conv, spec,
+                             LDBL_MANT_DIG, LDBL_DECIMAL_DIG);
+    }
+
+    static void fds_fmt_format_ptr(SB *out, const void *ptr,
+                                   const FdsFmtSpec *spec)
+    {
+        uintptr_t value = (uintptr_t)ptr;
+        char digits[sizeof(uintptr_t) * 2u];
+        char buffer[2u + sizeof(uintptr_t) * 2u];
+        usize n = 0;
+        const char *hex = "0123456789abcdef";
+        do
+        {
+            digits[n++] = hex[value & 0x0fu];
+            value >>= 4;
+        } while (value && n < sizeof(digits));
+        usize len = 0;
+        buffer[len++] = '0';
+        buffer[len++] = 'x';
+        while (n) buffer[len++] = digits[--n];
+
+        if (spec && spec->zero_pad && spec->align != '<' && spec->align != '^' &&
+            (!spec->fill || spec->fill == ' ') && spec->width > 0 &&
+            (usize)spec->width > len)
+        {
+            usize pad = (usize)spec->width - len;
+            if (!sb_grow(out, (usize)spec->width)) return;
+            char *dst = out->items + out->count;
+            dst[0] = '0'; dst[1] = 'x';
+            memset(dst + 2, '0', pad);
+            memcpy(dst + 2 + pad, buffer + 2, len - 2);
+            out->count += (usize)spec->width;
+            out->items[out->count] = '\0';
+        }
+        else
+            fds_fmt_emit_aligned(out, buffer, len, spec);
+    }
+
+    static void fds_fmt_format_wchar(SB *out, wint_t wc,
+                                     const FdsFmtSpec *spec)
+    {
+        char bytes[MB_LEN_MAX];
+        mbstate_t state = {0};
+        size_t n = (wc == WEOF) ? (size_t)-1 : wcrtomb(bytes, (wchar_t)wc, &state);
+        if (n == (size_t)-1)
+        {
+            const char replacement = '?';
+            fds_fmt_emit_aligned(out, &replacement, 1, spec);
+            return;
+        }
+        fds_fmt_emit_aligned(out, bytes, (usize)n, spec);
+    }
+
+    static void fds_fmt_format_wstr(SB *out, const wchar_t *ws,
+                                    const FdsFmtSpec *spec)
+    {
+        if (!ws)
+        {
+            fds_fmt_format_cstr(out, "(null)", spec);
+            return;
+        }
+        char local_buf[256];
+        SB tmp;
+        sb_init_external_storage(&tmp, local_buf, sizeof(local_buf));
+        mbstate_t state = {0};
+        usize limit = (spec && spec->precision >= 0) ? (usize)spec->precision : SIZE_MAX;
+        for (const wchar_t *p = ws; *p; ++p)
+        {
+            char bytes[MB_LEN_MAX];
+            size_t n = wcrtomb(bytes, *p, &state);
+            if (n == (size_t)-1)
+            {
+                const char replacement = '?';
+                if (tmp.count >= limit) break;
+                sb_append_char(&tmp, replacement);
+                memset(&state, 0, sizeof(state));
+                continue;
+            }
+            if ((usize)n > limit - tmp.count) break;
+            sb_append_n(&tmp, bytes, (usize)n);
+        }
+        fds_fmt_emit_aligned(out, tmp.items, tmp.count, spec);
+        sb_free(&tmp);
+    }
+
+    static bool fds_fmt_is_ident_start(char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
+
+    static bool fds_fmt_is_ident_char(char c)
+    {
+        return fds_fmt_is_ident_start(c) || (c >= '0' && c <= '9');
+    }
+
+    static void fds_fmt_parse_opts(SV opts, FdsFmtSpec *spec, va_list *ap_opt)
+    {
+        spec->align = 0;
+        spec->fill = ' ';
+        spec->sign = 0;
+        spec->alt = false;
+        spec->zero_pad = false;
+        spec->width = -1;
+        spec->precision = -1;
+        spec->conv = 0;
+        spec->opts = opts;
+
+        if (opts.count == 0 || !opts.data)
+            return;
+
+        const char *p = opts.data;
+        const char *end = opts.data + opts.count;
+
+        if (p + 1 < end && (p[1] == '<' || p[1] == '>' || p[1] == '^'))
+        {
+            spec->fill = p[0];
+            spec->align = p[1];
+            p += 2;
+        }
+        else if (p < end && (p[0] == '<' || p[0] == '>' || p[0] == '^'))
+        {
+            spec->align = p[0];
+            p += 1;
+        }
+
+        if (p < end && (*p == '+' || *p == '-' || *p == ' '))
+        {
+            if (*p != '-')
+                spec->sign = *p;
+            p++;
+        }
+
+        if (p < end && *p == '#')
+        {
+            spec->alt = true;
+            p++;
+        }
+
+        if (p < end && *p == '0')
+        {
+            spec->zero_pad = true;
+            p++;
+        }
+
+        if (p < end && *p == '*' && ap_opt)
+        {
+            int w = va_arg(*ap_opt, int);
+            if (w < 0)
+            {
+                spec->align = '<';
+                /* -INT_MIN is not representable as int. */
+                w = (w == INT_MIN) ? INT_MAX : -w;
+            }
+            spec->width = w;
+            p++;
+        }
+        else if (p < end && *p >= '0' && *p <= '9')
+        {
+            s32 w = 0;
+            while (p < end && *p >= '0' && *p <= '9')
+            {
+                if (w < 1000000)
+                    w = w * 10 + (*p - '0');
+                p++;
+            }
+            spec->width = w;
+        }
+
+        if (p < end && *p == '.')
+        {
+            p++;
+            if (p < end && *p == '*' && ap_opt)
+            {
+                int pr = va_arg(*ap_opt, int);
+                spec->precision = pr >= 0 ? pr : -1;
+                p++;
+            }
+            else
+            {
+                s32 pr = 0;
+                while (p < end && *p >= '0' && *p <= '9')
+                {
+                    if (pr < 1000000)
+                        pr = pr * 10 + (*p - '0');
+                    p++;
+                }
+                spec->precision = pr;
+            }
+        }
+
+        if (p < end && isalpha((unsigned char)*p))
+        {
+            spec->conv = *p;
+        }
+    }
+
+    typedef enum
+    {
+        FDS_FMT_LEN_NONE = 0,
+        FDS_FMT_LEN_HH,
+        FDS_FMT_LEN_H,
+        FDS_FMT_LEN_L,
+        FDS_FMT_LEN_LL,
+        FDS_FMT_LEN_J,
+        FDS_FMT_LEN_Z,
+        FDS_FMT_LEN_T,
+        FDS_FMT_LEN_CAP_L
+    } FdsFmtLenMod;
+
+    static s64 fds_fmt_va_signed(va_list *ap, FdsFmtLenMod lm)
+    {
+        switch (lm)
+        {
+        case FDS_FMT_LEN_HH: return (signed char)va_arg(*ap, int);
+        case FDS_FMT_LEN_H: return (short)va_arg(*ap, int);
+        case FDS_FMT_LEN_L: return (s64)va_arg(*ap, long);
+        case FDS_FMT_LEN_LL: return (s64)va_arg(*ap, long long);
+        case FDS_FMT_LEN_J: return (s64)va_arg(*ap, intmax_t);
+        case FDS_FMT_LEN_Z: return (s64)va_arg(*ap, isize);
+        case FDS_FMT_LEN_T: return (s64)va_arg(*ap, ptrdiff_t);
+        default: return (s64)va_arg(*ap, int);
+        }
+    }
+
+    static u64 fds_fmt_va_unsigned(va_list *ap, FdsFmtLenMod lm)
+    {
+        switch (lm)
+        {
+        case FDS_FMT_LEN_HH:
+#if UCHAR_MAX <= INT_MAX
+            return (unsigned char)va_arg(*ap, int);
+#else
+            return (unsigned char)va_arg(*ap, unsigned int);
+#endif
+        case FDS_FMT_LEN_H:
+#if USHRT_MAX <= INT_MAX
+            return (unsigned short)va_arg(*ap, int);
+#else
+            return (unsigned short)va_arg(*ap, unsigned int);
+#endif
+        case FDS_FMT_LEN_L: return (u64)va_arg(*ap, unsigned long);
+        case FDS_FMT_LEN_LL: return (u64)va_arg(*ap, unsigned long long);
+        case FDS_FMT_LEN_J: return (u64)va_arg(*ap, uintmax_t);
+        case FDS_FMT_LEN_Z: return (u64)va_arg(*ap, usize);
+        case FDS_FMT_LEN_T: return (u64)(usize)va_arg(*ap, ptrdiff_t);
+        default: return (u64)va_arg(*ap, unsigned int);
+        }
+    }
+
+    static bool fds_fmt_dispatch_named_va(SB *out, SV name, SV opts, va_list *ap)
+    {
+        FdsFmtSpec spec = zero;
+        fds_fmt_parse_opts(opts, &spec, ap);
+
+        if (sv_eq_cstr(name, "d") || sv_eq_cstr(name, "i") ||
+            sv_eq_cstr(name, "i32") || sv_eq_cstr(name, "i16") ||
+            sv_eq_cstr(name, "i8"))
+        {
+            s64 v = (s64)va_arg(*ap, int);
+            char c = spec.conv;
+            if (c == 'x' || c == 'X')
+                fds_fmt_format_uint(out, (u64)(u32)v, false, 16, c == 'X', &spec);
+            else if (c == 'o')
+                fds_fmt_format_uint(out, (u64)(u32)v, false, 8, false, &spec);
+            else if (c == 'b' || c == 'B')
+                fds_fmt_format_uint(out, (u64)(u32)v, false, 2, c == 'B', &spec);
+            else
+                fds_fmt_format_s64(out, v, &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "ld"))
+        {
+            fds_fmt_format_s64(out, (s64)va_arg(*ap, long), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "lld") || sv_eq_cstr(name, "i64"))
+        {
+            fds_fmt_format_s64(out, (s64)va_arg(*ap, long long), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "zd") || sv_eq_cstr(name, "isize"))
+        {
+            fds_fmt_format_s64(out, (s64)va_arg(*ap, isize), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "td"))
+        {
+            fds_fmt_format_s64(out, (s64)va_arg(*ap, ptrdiff_t), &spec);
+            return true;
+        }
+
+        if (sv_eq_cstr(name, "u") || sv_eq_cstr(name, "u32") ||
+            sv_eq_cstr(name, "u16") || sv_eq_cstr(name, "u8"))
+        {
+            u64 v = (u64)va_arg(*ap, unsigned int);
+            char c = spec.conv;
+            u32 base = (c == 'x' || c == 'X') ? 16 : (c == 'o' ? 8 : ((c == 'b' || c == 'B') ? 2 : 10));
+            fds_fmt_format_uint(out, v, false, base, c == 'X' || c == 'B', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "lu"))
+        {
+            u64 v = (u64)va_arg(*ap, unsigned long);
+            char c = spec.conv;
+            u32 base = (c == 'x' || c == 'X') ? 16 : (c == 'o' ? 8 : ((c == 'b' || c == 'B') ? 2 : 10));
+            fds_fmt_format_uint(out, v, false, base, c == 'X' || c == 'B', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "llu") || sv_eq_cstr(name, "u64"))
+        {
+            u64 v = (u64)va_arg(*ap, unsigned long long);
+            char c = spec.conv;
+            u32 base = (c == 'x' || c == 'X') ? 16 : (c == 'o' ? 8 : ((c == 'b' || c == 'B') ? 2 : 10));
+            fds_fmt_format_uint(out, v, false, base, c == 'X' || c == 'B', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "zu") || sv_eq_cstr(name, "usize"))
+        {
+            u64 v = (u64)va_arg(*ap, usize);
+            char c = spec.conv;
+            u32 base = (c == 'x' || c == 'X') ? 16 : (c == 'o' ? 8 : ((c == 'b' || c == 'B') ? 2 : 10));
+            fds_fmt_format_uint(out, v, false, base, c == 'X' || c == 'B', &spec);
+            return true;
+        }
+
+        if (sv_eq_cstr(name, "x") || sv_eq_cstr(name, "X"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned int), false, 16,
+                                sv_eq_cstr(name, "X") || spec.conv == 'X', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "lx") || sv_eq_cstr(name, "lX"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned long), false, 16,
+                                sv_eq_cstr(name, "lX") || spec.conv == 'X', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "llx") || sv_eq_cstr(name, "llX"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned long long), false,
+                                16, sv_eq_cstr(name, "llX") || spec.conv == 'X',
+                                &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "o"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned int), false, 8,
+                                false, &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "lo"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned long), false, 8,
+                                false, &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "llo"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned long long), false,
+                                8, false, &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "b") || sv_eq_cstr(name, "B"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned int), false, 2,
+                                sv_eq_cstr(name, "B") || spec.conv == 'B', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "lb") || sv_eq_cstr(name, "lB"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned long), false, 2,
+                                sv_eq_cstr(name, "lB") || spec.conv == 'B', &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "llb") || sv_eq_cstr(name, "llB"))
+        {
+            fds_fmt_format_uint(out, (u64)va_arg(*ap, unsigned long long), false,
+                                2, sv_eq_cstr(name, "llB") || spec.conv == 'B',
+                                &spec);
+            return true;
+        }
+
+        if (sv_eq_cstr(name, "f") || sv_eq_cstr(name, "F") ||
+            sv_eq_cstr(name, "e") || sv_eq_cstr(name, "E") ||
+            sv_eq_cstr(name, "g") || sv_eq_cstr(name, "G") ||
+            sv_eq_cstr(name, "a") || sv_eq_cstr(name, "A") ||
+            sv_eq_cstr(name, "f32") || sv_eq_cstr(name, "f64"))
+        {
+            f64 v = va_arg(*ap, double);
+            char c = spec.conv ? spec.conv
+                               : (name.count == 1 ? name.data[0] : 'f');
+            fds_fmt_format_f64(out, v, c, &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "Lf"))
+        {
+            long double v = va_arg(*ap, long double);
+            char c = spec.conv ? spec.conv : 'f';
+            fds_fmt_format_ld(out, v, c, &spec);
+            return true;
+        }
+
+        if (sv_eq_cstr(name, "s"))
+        {
+            fds_fmt_format_cstr(out, va_arg(*ap, const char *), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "c"))
+        {
+            fds_fmt_format_char(out, (char)va_arg(*ap, int), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "p"))
+        {
+            fds_fmt_format_ptr(out, va_arg(*ap, const void *), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "sv"))
+        {
+            fds_fmt_format_sv(out, va_arg(*ap, SV), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "sb"))
+        {
+            const SB *sb = va_arg(*ap, const SB *);
+            fds_fmt_format_sv(out, sb ? sb_to_sv(sb) : sv_new(), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "bool"))
+        {
+            fds_fmt_format_bool(out, va_arg(*ap, int) != 0, &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "time"))
+        {
+            fds_fmt_format_time(out, va_arg(*ap, const FdsTime *), &spec);
+            return true;
+        }
+        if (sv_eq_cstr(name, "path"))
+        {
+            fds_fmt_format_path(out, va_arg(*ap, const FdsPath *), &spec);
+            return true;
+        }
+
+        FdsFmtFn fn = NULL;
+        void *ud = NULL;
+        if (fds_fmt_lookup_custom(name, &fn, &ud))
+        {
+            const void *arg = va_arg(*ap, const void *);
+            fds_fmt_invoke_custom(out, fn, ud, arg, &spec);
+            return true;
+        }
+
+        return false;
+    }
+
+    void fds_sb_vappendf(SB *sb, const char *fmt, va_list ap)
+    {
+        if (!sb || !fmt)
+            return;
+
+        va_list args;
+        va_copy(args, ap);
+
+        usize start_count = sb->count;
+        const char *p = fmt;
+
+        while (*p)
+        {
+            if (*p == '{')
+            {
+                if (p[1] == '{')
+                {
+                    sb_append_char(sb, '{');
+                    p += 2;
+                    continue;
+                }
+                if (fds_fmt_is_ident_start(p[1]))
+                {
+                    const char *name_start = p + 1;
+                    const char *q = name_start;
+                    while (fds_fmt_is_ident_char(*q))
+                        q++;
+                    if (*q == '}' || *q == ':')
+                    {
+                        SV name = sv_from_parts(name_start, (usize)(q - name_start));
+                        SV opts = sv_new();
+                        const char *end = q;
+                        if (*q == ':')
+                        {
+                            const char *opts_start = q + 1;
+                            const char *r = opts_start;
+                            while (*r && *r != '}')
+                                r++;
+                            if (*r == '}')
+                            {
+                                opts = sv_from_parts(opts_start, (usize)(r - opts_start));
+                                end = r;
+                            }
+                            else
+                            {
+                                end = NULL;
+                            }
+                        }
+                        if (end && *end == '}')
+                        {
+                            if (fds_fmt_dispatch_named_va(sb, name, opts, &args))
+                            {
+                                p = end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                sb_append_char(sb, '{');
+                p++;
+                continue;
+            }
+
+            if (*p == '}' && p[1] == '}')
+            {
+                sb_append_char(sb, '}');
+                p += 2;
+                continue;
+            }
+
+            if (*p != '%')
+            {
+                const char *chunk = p;
+                while (*p && *p != '%' && *p != '{' &&
+                       !(*p == '}' && p[1] == '}'))
+                    p++;
+                sb_append_n(sb, chunk, (usize)(p - chunk));
+                continue;
+            }
+
+            p++; /* skip '%' */
+            if (*p == '%')
+            {
+                sb_append_char(sb, '%');
+                p++;
+                continue;
+            }
+            if (*p == '\0')
+            {
+                sb_append_char(sb, '%');
+                break;
+            }
+
+            if (*p == '{')
+            {
+                const char *name_start = p + 1;
+                const char *q = name_start;
+                while (*q && *q != ':' && *q != '}')
+                    q++;
+                if (*q == '}' || *q == ':')
+                {
+                    SV name = sv_from_parts(name_start, (usize)(q - name_start));
+                    SV opts = sv_new();
+                    const char *end = q;
+                    if (*q == ':')
+                    {
+                        const char *opts_start = q + 1;
+                        const char *r = opts_start;
+                        while (*r && *r != '}')
+                            r++;
+                        if (*r == '}')
+                        {
+                            opts = sv_from_parts(opts_start, (usize)(r - opts_start));
+                            end = r;
+                        }
+                        else
+                        {
+                            end = NULL;
+                        }
+                    }
+                    if (end && *end == '}' &&
+                        fds_fmt_dispatch_named_va(sb, name, opts, &args))
+                    {
+                        p = end + 1;
+                        continue;
+                    }
+                }
+                sb_append_char(sb, '%');
+                continue;
+            }
+
+            FdsFmtSpec spec = zero;
+            spec.fill = ' ';
+            spec.align = '>';
+            spec.width = -1;
+            spec.precision = -1;
+
+            for (;;)
+            {
+                if (*p == '-')
+                    spec.align = '<';
+                else if (*p == '+')
+                    spec.sign = '+';
+                else if (*p == ' ')
+                {
+                    if (spec.sign != '+')
+                        spec.sign = ' ';
+                }
+                else if (*p == '#')
+                    spec.alt = true;
+                else if (*p == '0')
+                    spec.zero_pad = true;
+                else
+                    break;
+                p++;
+            }
+
+            if (*p == '*')
+            {
+                int w = va_arg(args, int);
+                if (w < 0)
+                {
+                    spec.align = '<';
+                    /* -INT_MIN is not representable as int. */
+                    w = (w == INT_MIN) ? INT_MAX : -w;
+                }
+                spec.width = w;
+                p++;
+            }
+            else if (*p >= '0' && *p <= '9')
+            {
+                s32 w = 0;
+                while (*p >= '0' && *p <= '9')
+                {
+                    if (w < 1000000)
+                        w = w * 10 + (*p - '0');
+                    p++;
+                }
+                spec.width = w;
+            }
+
+            if (*p == '.')
+            {
+                p++;
+                if (*p == '*')
+                {
+                    int pr = va_arg(args, int);
+                    spec.precision = pr >= 0 ? pr : -1;
+                    p++;
+                }
+                else
+                {
+                    s32 pr = 0;
+                    while (*p >= '0' && *p <= '9')
+                    {
+                        if (pr < 1000000)
+                            pr = pr * 10 + (*p - '0');
+                        p++;
+                    }
+                    spec.precision = pr;
+                }
+            }
+
+            FdsFmtLenMod lm = FDS_FMT_LEN_NONE;
+            if (*p == 'h')
+            {
+                p++;
+                if (*p == 'h')
+                {
+                    lm = FDS_FMT_LEN_HH;
+                    p++;
+                }
+                else
+                    lm = FDS_FMT_LEN_H;
+            }
+            else if (*p == 'l')
+            {
+                p++;
+                if (*p == 'l')
+                {
+                    lm = FDS_FMT_LEN_LL;
+                    p++;
+                }
+                else
+                    lm = FDS_FMT_LEN_L;
+            }
+            else if (*p == 'j')
+            {
+                lm = FDS_FMT_LEN_J;
+                p++;
+            }
+            else if (*p == 'z')
+            {
+                lm = FDS_FMT_LEN_Z;
+                p++;
+            }
+            else if (*p == 't')
+            {
+                lm = FDS_FMT_LEN_T;
+                p++;
+            }
+            else if (*p == 'L')
+            {
+                lm = FDS_FMT_LEN_CAP_L;
+                p++;
+            }
+
+            char conv = *p;
+            if (conv == '\0')
+                break;
+            p++;
+            spec.conv = conv;
+
+            switch (conv)
+            {
+            case 'd':
+            case 'i':
+                fds_fmt_format_s64(sb, fds_fmt_va_signed(&args, lm), &spec);
+                break;
+            case 'u':
+            case 'o':
+            case 'x':
+            case 'X':
+            case 'b':
+            case 'B':
+            {
+                FdsFmtSpec unsigned_spec = spec;
+                unsigned_spec.sign = 0; /* printf ignores '+' and ' ' for unsigned conversions */
+                u32 base = (conv == 'o') ? 8u
+                           : (conv == 'x' || conv == 'X') ? 16u
+                           : (conv == 'b' || conv == 'B') ? 2u : 10u;
+                fds_fmt_format_uint(sb, fds_fmt_va_unsigned(&args, lm), false,
+                                    base, conv == 'X' || conv == 'B',
+                                    &unsigned_spec);
+                break;
+            }
+            case 'f':
+            case 'F':
+            case 'e':
+            case 'E':
+            case 'g':
+            case 'G':
+            case 'a':
+            case 'A':
+                if (lm == FDS_FMT_LEN_CAP_L)
+                    fds_fmt_format_ld(sb, va_arg(args, long double), conv, &spec);
+                else
+                    fds_fmt_format_f64(sb, va_arg(args, double), conv, &spec);
+                break;
+            case 'c':
+                if (lm == FDS_FMT_LEN_L)
+                {
+                    /* wint_t may undergo integer promotion when passed through
+                     * ..., e.g. unsigned short -> int on Windows. Read the
+                     * promoted type to avoid va_arg undefined behavior. */
+#if WINT_MAX <= INT_MAX
+                    wint_t wc = (wint_t)va_arg(args, int);
+#else
+                    wint_t wc = va_arg(args, wint_t);
+#endif
+                    fds_fmt_format_wchar(sb, wc, &spec);
+                }
+                else
+                    fds_fmt_format_char(sb, (char)va_arg(args, int), &spec);
+                break;
+            case 's':
+                if (lm == FDS_FMT_LEN_L)
+                    fds_fmt_format_wstr(sb, va_arg(args, const wchar_t *), &spec);
+                else
+                    fds_fmt_format_cstr(sb, va_arg(args, const char *), &spec);
+                break;
+            case 'p':
+                fds_fmt_format_ptr(sb, va_arg(args, const void *), &spec);
+                break;
+            case 'n':
+            {
+                usize written = sb->count - start_count;
+                switch (lm)
+                {
+                case FDS_FMT_LEN_HH: *va_arg(args, signed char *) = (signed char)written; break;
+                case FDS_FMT_LEN_H: *va_arg(args, short *) = (short)written; break;
+                case FDS_FMT_LEN_L: *va_arg(args, long *) = (long)written; break;
+                case FDS_FMT_LEN_LL: *va_arg(args, long long *) = (long long)written; break;
+                case FDS_FMT_LEN_J: *va_arg(args, intmax_t *) = (intmax_t)written; break;
+                case FDS_FMT_LEN_Z: *va_arg(args, isize *) = (isize)written; break;
+                case FDS_FMT_LEN_T: *va_arg(args, ptrdiff_t *) = (ptrdiff_t)written; break;
+                default: *va_arg(args, int *) = (int)written; break;
+                }
+                break;
+            }
+            default:
+            {
+                char cname[2] = {conv, '\0'};
+                FdsFmtFn fn = NULL;
+                void *ud = NULL;
+                if (fds_fmt_lookup_custom(sv_from_parts(cname, 1), &fn, &ud))
+                {
+                    const void *arg = va_arg(args, const void *);
+                    fds_fmt_invoke_custom(sb, fn, ud, arg, &spec);
+                }
+                else
+                {
+                    sb_append_char(sb, '%');
+                    sb_append_char(sb, conv);
+                }
+                break;
+            }
+            }
+        }
+
+        va_end(args);
+    }
+
+    void fds_sb_appendf(SB *sb, const char *fmt, ...)
+    {
+        if (!sb || !fmt)
+            return;
+        va_list ap;
+        va_start(ap, fmt);
+        fds_sb_vappendf(sb, fmt, ap);
+        va_end(ap);
+    }
+
+    s32 fds_vsnprintf(char *buf, usize size, const char *fmt, va_list ap)
+    {
+        if (!fmt)
+            return -1;
+        char stack_storage[512];
+        SB sb;
+        sb_init_external_storage(&sb, stack_storage, sizeof(stack_storage));
+        fds_sb_vappendf(&sb, fmt, ap);
+        usize total = sb.count;
+        if (buf && size > 0)
+        {
+            usize copy_len = total < (size - 1) ? total : (size - 1);
+            if (copy_len > 0 && sb.items)
+                memcpy(buf, sb.items, copy_len);
+            buf[copy_len] = '\0';
+        }
+        sb_free(&sb);
+        return total > (usize)INT32_MAX ? INT32_MAX : (s32)total;
+    }
+
+    s32 fds_snprintf(char *buf, usize size, const char *fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        s32 res = fds_vsnprintf(buf, size, fmt, ap);
+        va_end(ap);
+        return res;
+    }
+
+    char *fds_vsprintf(const char *fmt, va_list ap)
+    {
+        if (!fmt)
+            return NULL;
+        SB sb = sb_new();
+        fds_sb_vappendf(&sb, fmt, ap);
+        return sb_to_cstr(&sb);
+    }
+
+    char *fds_sprintf(const char *fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        char *res = fds_vsprintf(fmt, ap);
+        va_end(ap);
+        return res;
+    }
+
+    char *fds_temp_sprintf(const char *fmt, ...)
+    {
+        if (!fmt)
+            return NULL;
+        SB sb = sb_new();
+        va_list ap;
+        va_start(ap, fmt);
+        fds_sb_vappendf(&sb, fmt, ap);
+        va_end(ap);
+        char *res = fixed_arena_strndup(temp_arena_get(),
+                                        sb.items ? sb.items : "", sb.count);
+        sb_free(&sb);
+        return res;
+    }
+
+    s32 fds_vfprintf(FILE *stream, const char *fmt, va_list ap)
+    {
+        if (!stream || !fmt)
+            return -1;
+        char stack_storage[512];
+        SB sb;
+        sb_init_external_storage(&sb, stack_storage, sizeof(stack_storage));
+        fds_sb_vappendf(&sb, fmt, ap);
+        usize total = sb.count;
+        if (total > 0 && sb.items)
+        {
+            if (fwrite(sb.items, 1, total, stream) != total)
+            {
+                sb_free(&sb);
+                return -1;
+            }
+        }
+        sb_free(&sb);
+        return total > (usize)INT32_MAX ? INT32_MAX : (s32)total;
+    }
+
+    s32 fds_fprintf(FILE *stream, const char *fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        s32 res = fds_vfprintf(stream, fmt, ap);
+        va_end(ap);
+        return res;
+    }
+
+    s32 fds_printf(const char *fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        s32 res = fds_vfprintf(stdout, fmt, ap);
+        va_end(ap);
+        return res;
+    }
+
+    static void fds_fmt_emit_arg(SB *out, const FdsFmtArg *arg,
+                                 const FdsFmtSpec *spec)
+    {
+        char conv = spec ? spec->conv : 0;
+        switch (arg->kind)
+        {
+        case FDS_FMT_ARG_BOOL:
+            if (conv == 'd' || conv == 'i' || conv == 'u')
+                fds_fmt_format_s64(out, arg->as.b ? 1 : 0, spec);
+            else
+                fds_fmt_format_bool(out, arg->as.b, spec);
+            break;
+        case FDS_FMT_ARG_CHAR:
+            if (conv == 'd' || conv == 'i')
+                fds_fmt_format_s64(out, (s64)arg->as.c, spec);
+            else if (conv == 'x' || conv == 'X')
+                fds_fmt_format_uint(out, (u64)(u8)arg->as.c, false, 16,
+                                    conv == 'X', spec);
+            else if (conv == 'b' || conv == 'B')
+                fds_fmt_format_uint(out, (u64)(u8)arg->as.c, false, 2,
+                                    conv == 'B', spec);
+            else
+                fds_fmt_format_char(out, arg->as.c, spec);
+            break;
+        case FDS_FMT_ARG_WCHAR:
+            fds_fmt_format_wchar(out, (wint_t)arg->as.wc, spec);
+            break;
+        case FDS_FMT_ARG_WSTR:
+            fds_fmt_format_wstr(out, arg->as.ws, spec);
+            break;
+        case FDS_FMT_ARG_S64:
+            if (conv == 'x' || conv == 'X')
+                fds_fmt_format_uint(out, (u64)arg->as.i, false, 16,
+                                    conv == 'X', spec);
+            else if (conv == 'o')
+                fds_fmt_format_uint(out, (u64)arg->as.i, false, 8, false, spec);
+            else if (conv == 'b' || conv == 'B')
+                fds_fmt_format_uint(out, (u64)arg->as.i, false, 2,
+                                    conv == 'B', spec);
+            else if (conv == 'c')
+                fds_fmt_format_char(out, (char)arg->as.i, spec);
+            else if (conv == 'f' || conv == 'F' || conv == 'e' ||
+                     conv == 'E' || conv == 'g' || conv == 'G')
+                fds_fmt_format_f64(out, (f64)arg->as.i, conv, spec);
+            else
+                fds_fmt_format_s64(out, arg->as.i, spec);
+            break;
+        case FDS_FMT_ARG_U64:
+        {
+            u32 base = (conv == 'x' || conv == 'X')
+                           ? 16
+                           : (conv == 'o' ? 8
+                                          : ((conv == 'b' || conv == 'B') ? 2 : 10));
+            fds_fmt_format_uint(out, arg->as.u, false, base,
+                                conv == 'X' || conv == 'B', spec);
+            break;
+        }
+        case FDS_FMT_ARG_F64:
+        {
+            char c = (conv == 'f' || conv == 'F' || conv == 'e' ||
+                      conv == 'E' || conv == 'g' || conv == 'G' ||
+                      conv == 'a' || conv == 'A')
+                         ? conv
+                         : 'g';
+            if (spec && spec->precision >= 0 && conv == 0)
+                c = 'f';
+            fds_fmt_format_f64(out, arg->as.f, c, spec);
+            break;
+        }
+        case FDS_FMT_ARG_LD:
+        {
+            char c = (conv == 'f' || conv == 'F' || conv == 'e' ||
+                      conv == 'E' || conv == 'g' || conv == 'G' ||
+                      conv == 'a' || conv == 'A')
+                         ? conv
+                         : 'g';
+            if (spec && spec->precision >= 0 && conv == 0)
+                c = 'f';
+            fds_fmt_format_ld(out, arg->as.ld, c, spec);
+            break;
+        }
+        case FDS_FMT_ARG_CSTR:
+            if (conv == 'p')
+                fds_fmt_format_ptr(out, arg->as.s, spec);
+            else
+                fds_fmt_format_cstr(out, arg->as.s, spec);
+            break;
+        case FDS_FMT_ARG_PTR:
+            fds_fmt_format_ptr(out, arg->as.p, spec);
+            break;
+        case FDS_FMT_ARG_SV:
+            fds_fmt_format_sv(out, arg->as.sv, spec);
+            break;
+        case FDS_FMT_ARG_SB:
+            fds_fmt_format_sv(out, arg->as.sb ? sb_to_sv(arg->as.sb) : sv_new(),
+                              spec);
+            break;
+        case FDS_FMT_ARG_TIME:
+            fds_fmt_format_time(out, &arg->as.time, spec);
+            break;
+        case FDS_FMT_ARG_PATH:
+            fds_fmt_format_path(out, &arg->as.path, spec);
+            break;
+        case FDS_FMT_ARG_CUSTOM:
+            if (arg->as.custom.fn)
+                fds_fmt_invoke_custom(out, arg->as.custom.fn,
+                                      arg->as.custom.user_data,
+                                      arg->as.custom.ptr, spec);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void fds_sb_format_args(SB *sb, const char *fmt, usize argc,
+                            const FdsFmtArg *args)
+    {
+        if (!sb || !fmt)
+            return;
+
+        usize next_idx = 0;
+        const char *p = fmt;
+
+        while (*p)
+        {
+            if (*p == '{')
+            {
+                if (p[1] == '{')
+                {
+                    sb_append_char(sb, '{');
+                    p += 2;
+                    continue;
+                }
+
+                const char *q = p + 1;
+                while (*q && *q != '}' && *q != '{' && *q != '\n')
+                    q++;
+
+                if (*q == '}')
+                {
+                    SV inner = sv_from_parts(p + 1, (usize)(q - (p + 1)));
+                    SV head = inner;
+                    SV opts = sv_new();
+                    usize colon = sv_find_char(inner, ':');
+                    if (colon != SV_NPOS)
+                    {
+                        head = sv_from_parts(inner.data, colon);
+                        opts = sv_from_parts(inner.data + colon + 1,
+                                             inner.count - colon - 1);
+                    }
+
+                    FdsFmtSpec spec = zero;
+                    fds_fmt_parse_opts(opts, &spec, NULL);
+
+                    if (head.count == 0)
+                    {
+                        if (next_idx < argc && args)
+                        {
+                            fds_fmt_emit_arg(sb, &args[next_idx++], &spec);
+                            p = q + 1;
+                            continue;
+                        }
+                    }
+                    else if (is_integer(head) && head.data[0] >= '0' &&
+                             head.data[0] <= '9')
+                    {
+                        usize idx = (usize)sv_to_int(head);
+                        if (idx < argc && args)
+                        {
+                            fds_fmt_emit_arg(sb, &args[idx], &spec);
+                            p = q + 1;
+                            continue;
+                        }
+                    }
+                    else if (fds_fmt_is_ident_start(head.data[0]))
+                    {
+                        bool valid_ident = true;
+                        for (usize i = 1; i < head.count; ++i)
+                        {
+                            if (!fds_fmt_is_ident_char(head.data[i]))
+                            {
+                                valid_ident = false;
+                                break;
+                            }
+                        }
+                        if (valid_ident)
+                        {
+                            FdsFmtFn fn = NULL;
+                            void *ud = NULL;
+                            if (fds_fmt_lookup_custom(head, &fn, &ud))
+                            {
+                                if (next_idx < argc && args)
+                                {
+                                    const FdsFmtArg *a = &args[next_idx++];
+                                    const void *ptr =
+                                        (a->kind == FDS_FMT_ARG_PTR)
+                                            ? a->as.p
+                                            : (a->kind == FDS_FMT_ARG_CSTR
+                                                   ? (const void *)a->as.s
+                                                   : (a->kind == FDS_FMT_ARG_SB
+                                                          ? (const void *)a->as.sb
+                                                          : (a->kind == FDS_FMT_ARG_CUSTOM
+                                                                 ? a->as.custom.ptr
+                                                                 : (const void *)&a->as)));
+                                    fds_fmt_invoke_custom(sb, fn, ud, ptr, &spec);
+                                    p = q + 1;
+                                    continue;
+                                }
+                            }
+                            else if (sv_eq_cstr(head, "time") && next_idx < argc &&
+                                     args)
+                            {
+                                const FdsFmtArg *a = &args[next_idx++];
+                                if (a->kind == FDS_FMT_ARG_TIME)
+                                    fds_fmt_format_time(sb, &a->as.time, &spec);
+                                else if (a->kind == FDS_FMT_ARG_PTR)
+                                    fds_fmt_format_time(
+                                        sb, (const FdsTime *)a->as.p, &spec);
+                                p = q + 1;
+                                continue;
+                            }
+                            else if (sv_eq_cstr(head, "path") && next_idx < argc &&
+                                     args)
+                            {
+                                const FdsFmtArg *a = &args[next_idx++];
+                                if (a->kind == FDS_FMT_ARG_PATH)
+                                    fds_fmt_format_path(sb, &a->as.path, &spec);
+                                else if (a->kind == FDS_FMT_ARG_PTR)
+                                    fds_fmt_format_path(sb, (const FdsPath *)a->as.p, &spec);
+                                p = q + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                sb_append_char(sb, '{');
+                p++;
+                continue;
+            }
+
+            if (*p == '}' && p[1] == '}')
+            {
+                sb_append_char(sb, '}');
+                p += 2;
+                continue;
+            }
+
+            const char *chunk = p;
+            while (*p && *p != '{' && !(*p == '}' && p[1] == '}'))
+                p++;
+            sb_append_n(sb, chunk, (usize)(p - chunk));
+        }
+    }
+
+    char *fds_format_args(const char *fmt, usize argc, const FdsFmtArg *args)
+    {
+        if (!fmt)
+            return NULL;
+        SB sb = sb_new();
+        fds_sb_format_args(&sb, fmt, argc, args);
+        return sb_to_cstr(&sb);
+    }
+
+    char *fds_temp_format_args(const char *fmt, usize argc,
+                               const FdsFmtArg *args)
+    {
+        if (!fmt)
+            return NULL;
+        SB sb = sb_new();
+        fds_sb_format_args(&sb, fmt, argc, args);
+        char *res = fixed_arena_strndup(temp_arena_get(),
+                                        sb.items ? sb.items : "", sb.count);
+        sb_free(&sb);
+        return res;
+    }
+
+    s32 fds_fprint_args(FILE *stream, const char *fmt, usize argc,
+                        const FdsFmtArg *args, bool newline)
+    {
+        if (!stream || !fmt)
+            return -1;
+        SB sb = sb_new();
+        fds_sb_format_args(&sb, fmt, argc, args);
+        if (newline)
+            sb_append_char(&sb, '\n');
+        usize total = sb.count;
+        if (total > 0 && sb.items)
+        {
+            if (fwrite(sb.items, 1, total, stream) != total)
+            {
+                sb_free(&sb);
+                return -1;
+            }
+        }
+        sb_free(&sb);
+        return total > (usize)INT32_MAX ? INT32_MAX : (s32)total;
+    }
 
 #endif // FDS_IMPL
 
