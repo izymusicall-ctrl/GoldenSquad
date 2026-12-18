@@ -1,7 +1,7 @@
 #undef FDS_REBUILD_CFLAGS
 #undef FDS_REBUILD_CC
-#define FDS_REBUILD_CFLAGS                                                     \
-  "-g -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
+#define FDS_REBUILD_CFLAGS \
+    "-g -Wall -Wextra -pedantic -pipe -Wno-language-extension-token"
 #define FDS_REBUILD_CC "clang"
 
 #define SHORT_LOG
@@ -98,15 +98,20 @@ typedef struct {
   Version ver;
 } Config;
 
-void add_standard_build_arguments(FdsCmd *cmd, build_mode mode) {
-  sa_push(cmd, "-std=c23");
 
-  sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-pipe");
-  if (mode == DEV_BUILD) {
-    sa_pushm(cmd, "-ggdb3", "-O0");
-  } else {
-    sa_push(cmd, "-O2");
-  }
+void add_standard_build_arguments(FdsCmd *cmd, build_mode mode)
+{
+    sa_push(cmd, "-std=c23");
+
+    sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-pipe");
+    if (mode == DEV_BUILD)
+    {
+        sa_pushm(cmd, "-ggdb3", "-O0");
+    }
+    else
+    {
+        sa_push(cmd, "-O2");
+    }
 }
 
 void add_additional_arguments(FdsCmd *cmd, const Config *config) {
@@ -139,18 +144,50 @@ void make_compile_command(FdsCmd *cmd, const Config *config, SV source,
   FixedArenaMark mark = temp_mark();
   sa_push_sv(cmd, config->compiler);
 
-  add_standard_build_arguments(cmd, config->mode);
-  add_additional_arguments(cmd, config);
-  sa_push(cmd, "-c");
-  sa_pushm(cmd, "-I", RAYLIB_DIR "/include");
-  sa_pushm(cmd, "-I", "src/headers");
-  sa_pushm(cmd, "-I", "src");
-  sa_pushm(cmd, "-I", EXTERNALS_DIR);
-  sa_pushm(cmd, "-I", "build");
-  sa_push_sv(cmd, source);
-  sa_push(cmd, "-o");
-  sa_push_sv(cmd, object_file);
-  temp_restore(mark);
+    add_standard_build_arguments(cmd, config->mode);
+    add_additional_arguments(cmd, config);
+    sa_push(cmd, "-c");
+    sa_pushm(cmd, "-I", RAYLIB_DIR "/include");
+    sa_pushm(cmd, "-I", "src/headers");
+    sa_pushm(cmd, "-I", "src");
+    sa_pushm(cmd, "-I", EXTERNALS_DIR);
+    sa_pushm(cmd, "-I", "build");
+    sa_push_sv(cmd, source);
+    sa_push(cmd, "-o");
+    sa_push_sv(cmd, object_file);
+    temp_restore(mark);
+}
+
+void precompile_header(Config *config, FdsCmd *cmd, FdsProcsPool *pool)
+{
+    if(config->force_rebuild || fds_needs_rebuild("build/pch.pch", "src/fds.h"))
+    {
+        sa_clear(cmd);
+
+        sa_push_sv(cmd, config->compiler);
+        if (sv_eq(config->compiler, SV("clang")) && config->mode == DEV_BUILD)
+        {
+            if (!config->no_sanitaze)
+            {
+                sa_pushm(cmd, "-fsanitize=address", "-fsanitize=undefined");
+            }
+        }
+        if(config->mode == RELEASE_BUILD)
+        {
+            sa_push(cmd, "-O2");
+        }
+        sa_push(cmd, "-std=c23");
+        sa_pushm(cmd, "-x", "c-header");
+        sa_push(cmd, "src/pch.h");
+        sa_pushm(cmd, "-o", "build/pch.pch");
+        char* cmd_rendered = fds_cmd_render(cmd);
+        fds_log(FINFO, "{s}", cmd_rendered);
+        fds_procs_pool_submit(pool, cmd_rendered);
+        fds_free(cmd_rendered);
+        if (!fds_procs_pool_wait(pool))
+            config->is_build_successful = false;
+        print_pool_result(config, pool);
+    }
 }
 
 // clangd and other editor tooling read this to learn the include paths and
@@ -259,15 +296,24 @@ bool package_release(void) {
   return ok;
 }
 
-void build_incremental(Config *config, Sources *sources, da_SV *headers) {
-  if (fds_dir_create_all("build") != 0) {
-    fds_log(FERROR, "Could not create build directory");
-    config->is_build_successful = false;
-    return;
-  }
+void build_incremental(Config *config, Sources *sources, da_SV *headers)
+{
+    FdsProcsPool pool zeroe;
+    FdsCmd cmd zeroe;
+    if (fds_dir_create_all("build") != 0)
+    {
+        fds_log(FERROR, "Could not create build directory");
+        config->is_build_successful = false;
+        return;
+    }
+    
+    if (!fds_procs_pool_init(&pool, 4))
+    {
+        fds_log(FERROR, "Could not initialize process pool");
+        config->is_build_successful = false;
+        return;
+    }
 
-  FdsProcs procs zeroe;
-  FdsCmd cmd zeroe;
 
   config->is_build_successful = true;
   config->needs_relinking = fds_file_exists(EXE_PATH) != 0;
@@ -276,91 +322,156 @@ void build_incremental(Config *config, Sources *sources, da_SV *headers) {
     SV src = sources->items[i].source_file;
     SV obj = sources->items[i].object_file;
 
-    if (config->force_rebuild || fds_needs_rebuild_sv(obj, src) != 0 ||
-        fds_needs_rebuild_many_sv(obj, headers->items, headers->count) != 0) {
-      sa_clear(&cmd);
-      config->needs_relinking = true;
-      make_compile_command(&cmd, config, src, obj);
+        if (config->force_rebuild ||
+            fds_needs_rebuild_sv(obj, src) != 0 ||
+            fds_needs_rebuild_many_sv(obj, headers->items, headers->count) != 0)
+        {
+            config->needs_relinking = true;
 
-      char *command = fds_cmd_render(&cmd);
-      fds_log(FINFO, "%s", command);
+            sa_clear(&cmd);
+            make_compile_command(&cmd, config, src, obj);
 
-      fds_procs_start(&procs, command);
+            char *command = fds_cmd_render(&cmd);
+            if (!command)
+            {
+                fds_log(FERROR, "Could not render compilation command");
+                config->is_build_successful = false;
+                break;
+            }
 
-      fds_free(command);
+            fds_log(FINFO, "{s}", command);
+
+            if (!fds_procs_pool_submit(&pool, command))
+            {
+                fds_log(FERROR, "Could not submit compilation job");
+                config->is_build_successful = false;
+                fds_free(command);
+                break;
+            }
+
+            fds_free(command);
+        }
     }
-  }
 
-  if (procs.count != 0) {
-    fds_cmd_result *results = New(fds_cmd_result, procs.count);
-
-    fds_procs_wait_results(&procs, results);
-    for (usize i = 0; i < procs.count; i++) {
-      fds_cmd_result *result = &results[i];
-      if (result->stdout_len > 0)
-        printf("%.*s", (s32)result->stdout_len, result->stdout_data);
-      if (result->stderr_len > 0)
-        printf("%.*s", (s32)result->stderr_len, result->stderr_data);
-
-      if (result->exit_code != 0) {
-        fds_log(FERROR, "Build failed with exit code: %d", result->exit_code);
+    // Wait for all compilation jobs and inspect their results.
+    if (!fds_procs_pool_wait(&pool))
         config->is_build_successful = false;
-      }
-      fds_cmd_result_free(result);
+
+    for (usize i = 0; i < pool.count; i++)
+    {
+        FdsProcTaskState state = fds_procs_pool_task_state(&pool, i);
+        const fds_cmd_result *result = fds_procs_pool_result(&pool, i);
+
+        print_cmd_result(result);
+
+        if (!result)
+        {
+            fds_log(FERROR, "Compilation task {zu} has no result", i);
+            config->is_build_successful = false;
+            continue;
+        }
+
+        if (state == FDS_PROC_TASK_START_FAILED)
+        {
+            fds_log(FERROR, "Could not start compilation process");
+            config->is_build_successful = false;
+        }
+        else if (state != FDS_PROC_TASK_DONE)
+        {
+            fds_log(FERROR, "Compilation task {zu} did not complete", i);
+            config->is_build_successful = false;
+        }
+        else if (!result->success)
+        {
+            fds_log(FERROR, "Could not capture compilation process output");
+            config->is_build_successful = false;
+        }
+        else if (result->exit_code != 0)
+        {
+            fds_log(FERROR,
+                    "Compilation failed with exit code: {d}",
+                    result->exit_code);
+            config->is_build_successful = false;
+        }
     }
-    fds_free(results);
-  }
-  fds_procs_free(&procs);
 
-  if (!config->is_build_successful)
-    return;
+    fds_procs_pool_free(&pool);
 
-  if (config->needs_relinking) {
-    sa_clear(&cmd);
-    fds_log(FINFO, "Linking everything together...");
-    sa_push_sv(&cmd, config->compiler);
-
-    add_additional_arguments(&cmd, config);
-    if (config->mode == RELEASE_BUILD) {
-      sa_push(&cmd, "-s");
+    if (!config->is_build_successful)
+    {
+        sa_free(&cmd);
+        return;
     }
-    // Static libraries must come after the objects that use them.
-    for (usize i = 0; i < sources->count; i++)
-      sa_push_sv(&cmd, sources->items[i].object_file);
 
-    add_platform_libraries(&cmd);
+    // Link.
+    if (config->needs_relinking)
+    {
+        sa_clear(&cmd);
+        fds_log(FINFO, "Linking everything together...");
+        sa_push_sv(&cmd, config->compiler);
+        add_additional_arguments(&cmd, config);
+        if (config->mode == RELEASE_BUILD)
+            sa_push(&cmd, "-s");
+
+        // Static libraries must come after the objects that use them.
+        for (usize i = 0; i < sources->count; i++)
+            sa_push_sv(&cmd, sources->items[i].object_file);
+
+        add_platform_libraries(&cmd);
+
 #ifdef _WIN32
-    sa_pushm(&cmd, "-static", "-static-libgcc");
+        sa_pushm(&cmd, "-static", "-static-libgcc");
 #endif
-    sa_pushm(&cmd, "-o", EXE_PATH);
-    char *command = fds_cmd_render(&cmd);
-    fds_log(FINFO, "%s", command);
+        sa_pushm(&cmd, "-o", EXE_PATH);
 
-    fds_cmd_result result = fds_cmd_run_ext(command);
-    printf("%.*s", (s32)result.stderr_len, result.stderr_data);
-    if (result.exit_code != 0) {
-      fds_log(FERROR, "Linking failed with exit code: %d", result.exit_code);
-      config->is_build_successful = false;
+        char *command = fds_cmd_render(&cmd);
+        if (!command)
+        {
+            fds_log(FERROR, "Could not render linking command");
+            config->is_build_successful = false;
+            sa_free(&cmd);
+            return;
+        }
+
+        fds_log(FINFO, "%s", command);
+
+        fds_cmd_result result = fds_cmd_run_ext(command);
+
+        print_cmd_result(&result);
+        
+        if (result.exit_code != 0)
+        {
+            fds_log(FERROR,
+                    "Linking failed with exit code: %d",
+                    result.exit_code);
+            config->is_build_successful = false;
+        }
+
+        fds_cmd_result_free(&result);
+        fds_free(command);
     }
-    fds_cmd_result_free(&result);
-    fds_free(command);
-  } else {
-    fds_log(FINFO, "No build steps needed.");
-  }
-  sa_free(&cmd);
+    else
+    {
+        fds_log(FINFO, "No build steps needed.");
+    }
+
+    sa_free(&cmd);
 }
 
-int main(int argc, char **argv) {
-  FDS_REBUILD_YOURSELF(argc, argv);
 
-  // TODO: add finding compiler before start executing commands!
-
-  Config config zeroe;
-  Sources sources zeroe;
-  da_SV headers zeroe;
-  char *build_type;
-  char *compiler;
-  FlagSet *f = flagset_new();
+int main(int argc, char **argv)
+{
+    FDS_REBUILD_YOURSELF(argc, argv);
+	
+	// TODO: add finding compiler before start executing commands!
+	
+	
+    Config config zeroe;
+    Sources sources zeroe;
+    da_SV headers zeroe;
+    char *build_type;
+    char *compiler;
+    FlagSet *f = flagset_new();
 
   flagset_string(f, &build_type, "build_type", "dev",
                  "Switch between dev and release mode");
@@ -388,7 +499,7 @@ int main(int argc, char **argv) {
   config.ver.minor = ini_get_int(&ini, "Version", "minor", 999);
   config.ver.patch = ini_get_int(&ini, "Version", "patch", 999);
 
-  ini_free(&ini);
+    ini_free(&ini);
 
   da_push(&sources, ((Source){SV("src/main.c"), SV("build/main.o")}));
   da_push(&sources, ((Source){SV("src/fds_translation.c"),
@@ -426,43 +537,43 @@ int main(int argc, char **argv) {
           ((Source){SV("src/platforms/linux/linux.c"), SV("build/linux.o")}));
 #endif
 
-  da_push(&headers, SV("src/fds.h"));
-  da_push(&headers, SV("src/headers/app.h"));
-  da_push(&headers, SV("src/headers/assets.h"));
-  da_push(&headers, SV("src/headers/theme.h"));
-  da_push(&headers, SV("src/headers/views.h"));
-  da_push(&headers, SV("src/headers/widgets.h"));
-  da_push(&headers, SV("src/headers/news.h"));
-  da_push(&headers, SV("src/headers/settings.h"));
-  da_push(&headers, SV("src/headers/folder_picker.h"));
-  da_push(&headers, SV("src/headers/updater.h"));
-  da_push(&headers, SV("src/headers/files.h"));
-  da_push(&headers, SV("src/headers/sha1.h"));
-  da_push(&headers, SV("src/headers/pack.h"));
-  da_push(&headers, SV("src/headers/task.h"));
-  da_push(&headers, SV("src/headers/download.h"));
-  da_push(&headers, SV("src/headers/md5.h"));
-  da_push(&headers, SV("src/headers/minecraft.h"));
-  da_push(&headers, SV("src/headers/game.h"));
-  da_push(&headers, SV("src/headers/signin.h"));
-  da_push(&headers, SV("src/headers/auth.h"));
-  da_push(&headers, SV("build/version.h"));
-  da_push(&headers, SV("src/platforms/platform.h"));
+    da_push(&headers, SV("src/fds.h"));
+    da_push(&headers, SV("src/headers/app.h"));
+    da_push(&headers, SV("src/headers/assets.h"));
+    da_push(&headers, SV("src/headers/theme.h"));
+    da_push(&headers, SV("src/headers/views.h"));
+    da_push(&headers, SV("src/headers/widgets.h"));
+    da_push(&headers, SV("src/headers/news.h"));
+    da_push(&headers, SV("src/headers/settings.h"));
+    da_push(&headers, SV("src/headers/folder_picker.h"));
+    da_push(&headers, SV("src/headers/updater.h"));
+    da_push(&headers, SV("src/headers/files.h"));
+    da_push(&headers, SV("src/headers/sha1.h"));
+    da_push(&headers, SV("src/headers/pack.h"));
+    da_push(&headers, SV("src/headers/task.h"));
+    da_push(&headers, SV("src/headers/download.h"));
+    da_push(&headers, SV("src/headers/md5.h"));
+    da_push(&headers, SV("src/headers/minecraft.h"));
+    da_push(&headers, SV("src/headers/game.h"));
+    da_push(&headers, SV("src/headers/signin.h"));
+    da_push(&headers, SV("src/headers/auth.h"));
+    da_push(&headers, SV("build/version.h"));
+    da_push(&headers, SV("src/platforms/platform.h"));
 #ifndef _WIN32
   da_push(&headers, SV("src/platforms/linux/linux.h"));
 #endif
 
-  if (fds_dir_create_all("build") != 0 || !write_version_header(&config))
-    return 1;
+    if (fds_dir_create_all("build") != 0 || !write_version_header(&config))
+        return 1;
 
-  f64 start = fds_time_now();
-  build_incremental(&config, &sources, &headers);
-  fds_log(FINFO, "Full build took: %.3fs", fds_time_now() - start);
-  write_compile_commands(&config, &sources);
+    f64 start = fds_time_now();
+    build_incremental(&config, &sources, &headers);
+    fds_log(FINFO, "Full build took: %.3fs", fds_time_now() - start);
+    write_compile_commands(&config, &sources);
 
-  da_free(&headers);
-  da_free(&sources);
-  temp_arena_destroy();
+    da_free(&headers);
+    da_free(&sources);
+    temp_arena_destroy();
 
   if (!config.is_build_successful)
     return 1;

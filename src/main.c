@@ -15,16 +15,18 @@
 bool app_init(App *a)
 {
     assets_locate();
-    a->nickname =  sb_from_cstr("GoldenPlayer");
+    a->draft_ram = RAM_DEFAULT;
+    a->ram =       RAM_DEFAULT;
     // Room for the longest password up front: a buffer that grows would leave
     // copies of it behind in freed memory.
-    a->password = sb_from_cstr("");
-    sb_reserve(&a->password, PASSWORD_LIMIT + 1);
-    a->password_repeat = sb_from_cstr("");
+    a->password = sb_new();
+    a->draft_path_text = sb_new();
+    a->password_repeat = sb_new();
+    a->nickname =  sb_from_cstr("GoldenPlayer");
     sb_reserve(&a->password_repeat, PASSWORD_LIMIT + 1);
-    a->draft_path_text = sb_from_cstr("");
-    a->ram =       RAM_DEFAULT;
-    a->draft_ram = RAM_DEFAULT;
+    sb_reserve(&a->password,        PASSWORD_LIMIT + 1);
+
+
     if (!settings_default_install_dir(&a->install_dir))
         fds_log(FWARN, "No default install folder, the player has to choose one");
     settings_load(a);
@@ -40,6 +42,7 @@ bool app_init(App *a)
     SetTargetFPS(FPS);
     assets_load(&a->assets);
     news_load(&a->feed, NEWS_DIR);
+    
     updater_start(GetApplicationDirectory());
     a->splash = true;
     a->splash_epoch = GetTime();

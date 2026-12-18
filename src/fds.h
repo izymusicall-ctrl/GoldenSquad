@@ -940,7 +940,7 @@ extern "C"
 
     // Returned strings are FDS allocations; release them with fds_free().
     char *fds_strdup(const char *s);
-    char *fds_strdup_a(fds_allocator *allocator, const char *s);
+    char *fds_strdup_a(fds_allocator *alloc, const char *s);
 
     // Work with many arrays
     bool sa_copy(StringArray *dst, const StringArray *src); // deep copy
@@ -986,7 +986,7 @@ extern "C"
      * an already initialized array; sa_free() is safe on a zero-initialized value.
      * The selected allocator must outlive the StringArray. */
     bool sa_new(StringArray *sa, usize initial_cap);
-    bool sa_new_a(StringArray *sa, usize initial_cap, fds_allocator *allocator);
+    bool sa_new_a(StringArray *sa, usize initial_cap, fds_allocator *alloc);
     void sa_free(StringArray *sa);
 
     // --- Adding / removing ---
@@ -1050,11 +1050,11 @@ extern "C"
 
     // Create SB from a regular string. The allocator must outlive the SB.
     SB sb_from_cstr(const char *str);
-    SB sb_from_cstr_a(const char *str, fds_allocator *allocator);
+    SB sb_from_cstr_a(const char *str, fds_allocator *alloc);
 
     // Create an empty SB
     SB sb_new(void);
-    SB sb_new_a(fds_allocator *allocator);
+    SB sb_new_a(fds_allocator *alloc);
 
     // Attach sv to sb
     void sb_append_sv(SB *sb, SV sv);
@@ -1374,7 +1374,7 @@ extern "C"
     SV sb_to_sv(const SB *sb);
 
     SB sv_to_sb(SV sv);
-    SB sv_to_sb_a(SV sv, fds_allocator *allocator);
+    SB sv_to_sb_a(SV sv, fds_allocator *alloc);
 
     // String conversation fuctions End
     // ================================================================================================================
@@ -2747,6 +2747,7 @@ typedef struct
             *start = fds_time_to_unix(&s) - z->std_offset_min * 60LL;
             *end   = fds_time_to_unix(&e) - z->std_offset_min * 60LL;
             return true;
+        case FDS_DST_NONE:
         default:
             return false;
         }
@@ -6292,11 +6293,10 @@ typedef struct
         if (!sa_state_valid(sa) || !fmt)
             return false;
 
-        fds_allocator *allocator = sa_get_allocator(sa);
-        if (!allocator)
+        fds_allocator *alloc = sa_get_allocator(sa);
+        if (!alloc)
             return false;
-
-        SB sb = sb_new_a(allocator);
+        SB sb = sb_new_a(alloc);
         va_list args;
         va_start(args, fmt);
         fds_sb_vappendf(&sb, fmt, args);
@@ -6309,7 +6309,7 @@ typedef struct
             sb_free(&sb);
             return false;
         }
-        char *buf = (char *)fds_alloc_a(allocator, capacity);
+        char *buf = (char *)fds_alloc_a(alloc, capacity);
         if (!buf)
         {
             sb_free(&sb);
@@ -6337,10 +6337,10 @@ typedef struct
         usize allocation_size;
         if (!safe_add(sv.count, 1, &allocation_size))
             return false;
-        fds_allocator *allocator = sa_get_allocator(sa);
-        if (!allocator)
+        fds_allocator *alloc = sa_get_allocator(sa);
+        if (!alloc)
             return false;
-        char *copy = (char *)fds_alloc_a(allocator, allocation_size);
+        char *copy = (char *)fds_alloc_a(alloc, allocation_size);
         if (!copy)
             return false;
         if (sa->size == sa->capacity && !sa_grow(sa))
@@ -6420,8 +6420,8 @@ typedef struct
         // The initial capacity is the same as that of the source, but at least 1
         usize cap = src->size > 0 ? src->size : 1;
         StringArray copy = {0};
-        fds_allocator *allocator = dst->allocator ? dst->allocator : fds_allocator_current();
-        if (!sa_new_a(&copy, cap, allocator))
+        fds_allocator *alloc = dst->allocator ? dst->allocator : fds_allocator_current();
+        if (!sa_new_a(&copy, cap, alloc))
             return false;
 
         for (usize i = 0; i < src->size; i++)
@@ -6466,7 +6466,7 @@ typedef struct
     // ------------------------------------------------------------
     // Internal function: Creates a new string without trailing spaces
     // ------------------------------------------------------------
-    static char *trim_whitespace(fds_allocator *allocator, const char *s)
+    static char *trim_whitespace(fds_allocator *alloc, const char *s)
     {
         if (!s)
             return NULL;
@@ -6485,7 +6485,7 @@ typedef struct
         usize allocation_size;
         if (!safe_add(len, 1, &allocation_size))
             return NULL;
-        char *trimmed = (char *)fds_alloc_a(allocator, allocation_size);
+        char *trimmed = (char *)fds_alloc_a(alloc, allocation_size);
         if (!trimmed)
             return NULL;
 
@@ -6734,7 +6734,7 @@ typedef struct
         }
     }
     // --- Internal: duplicate a string safely ---
-    char *fds_strdup_a(fds_allocator *allocator, const char *s)
+    char *fds_strdup_a(fds_allocator *alloc, const char *s)
     {
         if (!s)
             return NULL;
@@ -6742,7 +6742,7 @@ typedef struct
         usize size;
         if (!safe_add(len, 1, &size))
             return NULL;
-        char *copy = (char *)fds_alloc_a(allocator, size);
+        char *copy = (char *)fds_alloc_a(alloc, size);
         if (copy)
             memcpy(copy, s, len + 1);
         return copy;
@@ -6783,10 +6783,10 @@ typedef struct
         if (new_cap > SIZE_MAX / sizeof(*sa->data))
             return false;
 
-        fds_allocator *allocator = sa_get_allocator(sa);
-        if (!allocator)
+        fds_allocator *alloc = sa_get_allocator(sa);
+        if (!alloc)
             return false;
-        char **tmp = (char **)fds_realloc_a(allocator, sa->data,
+        char **tmp = (char **)fds_realloc_a(alloc, sa->data,
                                             new_cap * sizeof(*sa->data));
         if (!tmp)
             return false;
@@ -6795,7 +6795,7 @@ typedef struct
         return true;
     }
 
-    bool sa_new_a(StringArray *sa, usize initial_cap, fds_allocator *allocator)
+    bool sa_new_a(StringArray *sa, usize initial_cap, fds_allocator *alloc)
     {
         if (!sa)
             return false;
@@ -6803,7 +6803,7 @@ typedef struct
         sa->data = NULL;
         sa->size = 0;
         sa->capacity = 0;
-        sa->allocator = allocator ? allocator : fds_allocator_current();
+        sa->allocator = alloc ? alloc : fds_allocator_current();
         if (!sa->allocator)
             return false;
 
@@ -6850,10 +6850,10 @@ typedef struct
         if (!sa_state_valid(sa) || !str)
             return false;
 
-        fds_allocator *allocator = sa_get_allocator(sa);
-        if (!allocator)
+        fds_allocator *alloc = sa_get_allocator(sa);
+        if (!alloc)
             return false;
-        char *copy = fds_strdup_a(allocator, str);
+        char *copy = fds_strdup_a(alloc, str);
         if (!copy)
             return false;
         if (sa->size == sa->capacity && !sa_grow(sa))
@@ -6880,10 +6880,10 @@ typedef struct
             return false;
         if (sa->size == sa->capacity && !sa_grow(sa))
             return false;
-        fds_allocator *allocator = sa_get_allocator(sa);
-        if (!allocator)
+        fds_allocator *alloc = sa_get_allocator(sa);
+        if (!alloc)
             return false;
-        char *copy = fds_strdup_a(allocator, str);
+        char *copy = fds_strdup_a(alloc, str);
         if (!copy)
             return false;
         // shift elements to the right
@@ -6917,10 +6917,10 @@ typedef struct
             return false;
         if (idx >= sa->size)
             return false;
-        fds_allocator *allocator = sa_get_allocator(sa);
-        if (!allocator)
+        fds_allocator *alloc = sa_get_allocator(sa);
+        if (!alloc)
             return false;
-        char *copy = fds_strdup_a(allocator, str);
+        char *copy = fds_strdup_a(alloc, str);
         if (!copy)
             return false;
         FDS_FREE(sa->data[idx]);
@@ -7341,10 +7341,10 @@ typedef struct
 
         if (sb->allocator == FDS_SB_EXTERNAL_MARKER)
         {
-            fds_allocator *allocator = fds_allocator_current();
-            if (!allocator)
+            fds_allocator *alloc = fds_allocator_current();
+            if (!alloc)
                 return false;
-            char *new_items = (char *)fds_alloc_a(allocator, capacity);
+            char *new_items = (char *)fds_alloc_a(alloc, capacity);
             if (!new_items)
             {
                 fds_log(FERROR, "Out of memory while growing external StringBuilder");
@@ -7355,14 +7355,14 @@ typedef struct
             new_items[sb->count] = '\0';
             sb->items = new_items;
             sb->capacity = capacity;
-            sb->allocator = allocator;
+            sb->allocator = alloc;
             return true;
         }
 
-        fds_allocator *allocator = sb_get_allocator(sb);
-        if (!allocator)
+        fds_allocator *alloc = sb_get_allocator(sb);
+        if (!alloc)
             return false;
-        char *new_items = (char *)fds_realloc_a(allocator, sb->items, capacity);
+        char *new_items = (char *)fds_realloc_a(alloc, sb->items, capacity);
         if (!new_items)
         {
             fds_log(FERROR, "Out of memory while growing StringBuilder");
@@ -7374,7 +7374,7 @@ typedef struct
     }
 
     /* SV -> SB deep copy (memory allocation). */
-    SB sv_to_sb_a(SV sv, fds_allocator *allocator)
+    SB sv_to_sb_a(SV sv, fds_allocator *alloc)
     {
         SB sb = zero;
         usize needed;
@@ -7384,7 +7384,7 @@ typedef struct
             return sb;
         }
 
-        sb.allocator = allocator ? allocator : fds_allocator_current();
+        sb.allocator = alloc ? alloc : fds_allocator_current();
         if (!sb.allocator)
             return (SB)zero;
         sb.capacity = needed > SB_INITIAL_CAPACITY ? needed : SB_INITIAL_CAPACITY;
@@ -7462,7 +7462,7 @@ typedef struct
         sb->items[sb->count] = '\0';
     }
 
-    SB sb_from_cstr_a(const char *str, fds_allocator *allocator)
+    SB sb_from_cstr_a(const char *str, fds_allocator *alloc)
     {
         if (!str)
             return (SB)zero;
@@ -7472,7 +7472,7 @@ typedef struct
             return (SB)zero;
 
         SB sb = zero;
-        sb.allocator = allocator ? allocator : fds_allocator_current();
+        sb.allocator = alloc ? alloc : fds_allocator_current();
         if (!sb.allocator)
             return (SB)zero;
         sb.items = (char *)fds_alloc_a(sb.allocator, capacity);
@@ -7492,10 +7492,10 @@ typedef struct
         return sb_from_cstr_a(str, fds_allocator_current());
     }
 
-    SB sb_new_a(fds_allocator *allocator)
+    SB sb_new_a(fds_allocator *alloc)
     {
         SB sb = zero;
-        sb.allocator = allocator ? allocator : fds_allocator_current();
+        sb.allocator = alloc ? alloc : fds_allocator_current();
         if (!sb.allocator)
             return (SB)zero;
         sb.capacity = SB_INITIAL_CAPACITY ? SB_INITIAL_CAPACITY : 1;
@@ -13674,6 +13674,8 @@ typedef struct
         usize prefix_bytes = 0;
         switch (p->kind)
         {
+        case FDS_PATH_RELATIVE:
+            break;
         case FDS_PATH_ROOTED:
             prefix_bytes = 1;
             break;
@@ -13716,6 +13718,8 @@ typedef struct
         char *dst = result;
         switch (p->kind)
         {
+        case FDS_PATH_RELATIVE:
+            break;
         case FDS_PATH_ROOTED:
             *dst++ = sep;
             break;
@@ -16716,6 +16720,8 @@ typedef struct
     {
         switch (lm)
         {
+        case FDS_FMT_LEN_NONE:
+        case FDS_FMT_LEN_CAP_L:
         case FDS_FMT_LEN_HH: return (signed char)va_arg(*ap, int);
         case FDS_FMT_LEN_H: return (short)va_arg(*ap, int);
         case FDS_FMT_LEN_L: return (s64)va_arg(*ap, long);
@@ -16731,6 +16737,8 @@ typedef struct
     {
         switch (lm)
         {
+        case FDS_FMT_LEN_NONE:
+        case FDS_FMT_LEN_CAP_L:
         case FDS_FMT_LEN_HH:
 #if UCHAR_MAX <= INT_MAX
             return (unsigned char)va_arg(*ap, int);
@@ -17278,6 +17286,8 @@ typedef struct
                 usize written = sb->count - start_count;
                 switch (lm)
                 {
+                case FDS_FMT_LEN_NONE:
+                case FDS_FMT_LEN_CAP_L:
                 case FDS_FMT_LEN_HH: *va_arg(args, signed char *) = (signed char)written; break;
                 case FDS_FMT_LEN_H: *va_arg(args, short *) = (short)written; break;
                 case FDS_FMT_LEN_L: *va_arg(args, long *) = (long)written; break;
@@ -17429,6 +17439,8 @@ typedef struct
         char conv = spec ? spec->conv : 0;
         switch (arg->kind)
         {
+        case FDS_FMT_ARG_NONE:
+            break;
         case FDS_FMT_ARG_BOOL:
             if (conv == 'd' || conv == 'i' || conv == 'u')
                 fds_fmt_format_s64(out, arg->as.b ? 1 : 0, spec);

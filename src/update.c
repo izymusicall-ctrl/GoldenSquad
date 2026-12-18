@@ -22,7 +22,6 @@ typedef enum
     LAYER_READER,
     LAYER_UPDATE,
     LAYER_SPLASH,
-    LAYER_SPLASH,
 } UiLayer;
 
 static UiLayer layer_of(Control c)
@@ -41,6 +40,11 @@ bool update_window_visible(const App *a)
         return false;
     switch (a->update.stage)
     {
+    case UPDATE_IDLE:
+    case UPDATE_DISABLED:
+    case UPDATE_CHECKING:
+    case UPDATE_UP_TO_DATE:
+        return false;
     case UPDATE_DOWNLOADING:
     case UPDATE_UNPACKING:
     case UPDATE_INSTALLING:
@@ -80,8 +84,6 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
    
     switch (top_layer(a))
     {
-    case LAYER_SPLASH:
-        return NONE;
     case LAYER_SPLASH:
         return NONE;
     case LAYER_UPDATE:
@@ -717,22 +719,6 @@ static bool update_splash(App *a, f32 dt)
     return step_toward(&a->anim.open, 1, dt, theme.splash_open);
 }
 
-// The splash stays until the update check has an answer, so a new version is
-// found before the player starts clicking around, but never shorter than
-// splash_min and never longer than splash_max: a slow network only keeps
-// checking in the background, the top bar shows how it went.
-static bool update_splash(App *a, f32 dt)
-{
-    if (a->splash)
-    {
-        const f64 shown = GetTime() - a->splash_epoch;
-        if (shown >= (f64)theme.splash_min && (update_checked(a) || shown >= (f64)theme.splash_max))
-            a->splash = false;
-        return true;
-    }
-    return step_toward(&a->anim.open, 1, dt, theme.splash_open);
-}
-
 static void scroll_by(Scroll *s, f32 wheel, f32 content, f32 view)
 {
     const f32 line = 3 * theme.reader_line;
@@ -776,12 +762,6 @@ bool app_update(App *a, const Layout *l, f32 dt)
         a->editing = EDIT_NONE;
         a->held = NONE;
     }
-    if (top_layer(a) == LAYER_SPLASH)
-    {
-        a->editing = EDIT_NONE;
-        a->held = NONE;
-    }
-    else if (top_layer(a) == LAYER_UPDATE)
     if (top_layer(a) == LAYER_SPLASH)
     {
         a->editing = EDIT_NONE;
@@ -869,9 +849,6 @@ bool app_update(App *a, const Layout *l, f32 dt)
 
     // The logo coin only spins while the launcher has focus, so an unfocused
     // window can still fall back to event waiting and stay idle.
-    // The splash coin keeps spinning even in the background: the splash is short.
-    bool moving = update_splash(a, dt);
-    if (focused || moving)
     // The splash coin keeps spinning even in the background: the splash is short.
     bool moving = update_splash(a, dt);
     if (focused || moving)

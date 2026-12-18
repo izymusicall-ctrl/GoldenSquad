@@ -113,6 +113,12 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
     case UPDATE_CHECKING:   status = "  ·  checking for updates"; break;
     case UPDATE_UP_TO_DATE: status = "  ·  up to date"; break;
     case UPDATE_FAILED:     status = a->update.latest[0] ? "  ·  update available" : "  ·  offline"; break;
+    case UPDATE_IDLE:
+    case UPDATE_DISABLED:
+    case UPDATE_DOWNLOADING:
+    case UPDATE_UNPACKING:
+    case UPDATE_INSTALLING:
+    case UPDATE_RESTART:
     default:                break;
     }
     eyebrow(&a->assets, TextFormat("launcher v%s%s", LAUNCHER_VERSION, status), l->brand_status, theme.muted,
@@ -625,6 +631,13 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
     f32 value = 1;
     switch (u->step)
     {
+    case UPDATE_IDLE:
+    case UPDATE_DISABLED:
+    case UPDATE_CHECKING:
+    case UPDATE_UP_TO_DATE:
+    case UPDATE_RESTART:
+    case UPDATE_FAILED:
+        break;
     case UPDATE_DOWNLOADING:
         stage = "Downloading";
         value = u->total > 0 ? (f32)u->done / (f32)u->total : 0;
@@ -707,6 +720,10 @@ static const char *splash_status(const App *a, f32 t, f64 now)
         if (!a->update.latest[0])
             return "Offline  ·  update check skipped";
         return TextFormat("Update found  ·  v%s", a->update.latest);
+    case UPDATE_DOWNLOADING:
+    case UPDATE_UNPACKING:
+    case UPDATE_INSTALLING:
+    case UPDATE_RESTART:
     default:
         return TextFormat("Update found  ·  v%s", a->update.latest);
     }
