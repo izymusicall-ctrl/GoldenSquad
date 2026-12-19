@@ -1062,6 +1062,8 @@ extern "C"
     // Release SB
     void sb_free(SB *sb);
 
+    //
+    bool sb_eq(const SB *a, const SB *b);
     // Append a normal line
     void sb_append(SB *sb, const char *str);
 
@@ -1075,9 +1077,14 @@ extern "C"
     // Allocate additional memory
     void sb_reserve_extra(SB *sb, usize extra);
 
+    // Copies SB into the temp arena without modifying SB.
+    char *sb_to_temp_cstr(const SB *sb);
+
+    // Allocates a new NUL-terminated copy via fds_alloc; release with fds_free().
+    char *sb_to_cstr_alloc(const SB *sb);
+
     // Returns a pointer to an ordinary string with SB
     char *sb_to_cstr(SB *sb);
-
     // Add '\0' at the end
     void sb_append_null(SB *sb);
 
@@ -7541,7 +7548,10 @@ typedef struct
         sb->count += len;
         sb->items[sb->count] = '\0';
     }
-
+    bool sb_eq(const SB *a, const SB *b)
+    {
+        return a->count == b->count && memcmp(a->items, b->items, a->count) == 0;
+    }
     void sb_append_n(SB *sb, const char *str, usize len)
     {
         if (!sb || len == 0)
@@ -7594,6 +7604,67 @@ typedef struct
         if (new_cap < min_capacity)
             new_cap = min_capacity;
         (void)sb_reserve_capacity(sb, new_cap);
+    }
+
+
+    char *sb_to_temp_cstr(const SB *sb)
+    {
+        if (!sb || sb->count > sb->capacity || (sb->count > 0 && !sb->items))
+        {
+            fds_log(FERROR, "Invalid StringBuilder state");
+            return NULL;
+        }
+
+        usize size;
+        if (!safe_add(sb->count, 1, &size))
+        {
+            fds_log(FERROR, "StringBuilder size overflow");
+            return NULL;
+        }
+
+        FixedArena *arena = temp_arena_get();
+        if (!arena)
+            return NULL;
+
+        char *cstr = (char *)fixed_arena_alloc(arena, size);
+        if (!cstr)
+        {
+            fds_log(FERROR, "Out of memory while converting StringBuilder in temp arena");
+            return NULL;
+        }
+
+        if (sb->count > 0)
+            memcpy(cstr, sb->items, sb->count);
+        cstr[sb->count] = '\0';
+        return cstr;
+    }
+
+    char *sb_to_cstr_alloc(const SB *sb)
+    {
+        if (!sb || sb->count > sb->capacity || (sb->count > 0 && !sb->items))
+        {
+            fds_log(FERROR, "Invalid StringBuilder state");
+            return NULL;
+        }
+
+        usize size;
+        if (!safe_add(sb->count, 1, &size))
+        {
+            fds_log(FERROR, "StringBuilder size overflow");
+            return NULL;
+        }
+
+        char *cstr = (char *)fds_alloc(size);
+        if (!cstr)
+        {
+            fds_log(FERROR, "Out of memory while converting StringBuilder");
+            return NULL;
+        }
+
+        if (sb->count > 0)
+            memcpy(cstr, sb->items, sb->count);
+        cstr[sb->count] = '\0';
+        return cstr;
     }
 
     char *sb_to_cstr(SB *sb)
