@@ -5,7 +5,8 @@
 
 void fit_initial_window(void);
 
-void render(const App *app, const Layout *layout, f64 now);
+// Draws a complete UI frame, including raylib's BeginDrawing/EndDrawing.
+void ui_render_frame(const App *app, const Layout *layout, f64 now);
 
 // Height of a news article laid out `width` pixels wide; the reader's scroll
 // range comes from it.

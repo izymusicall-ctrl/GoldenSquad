@@ -118,9 +118,12 @@ typedef struct
 // the password; it is only good for `name` on `server`.
 typedef struct
 {
-    SB name;
-    SB token;
-    SB server;
+    char name_data[NICK_LIMIT + 1];
+    char token_data[AUTH_TOKEN_SIZE];
+    char server_data[AUTH_SERVER_CAP];
+    StrBuf name;
+    StrBuf token;
+    StrBuf server;
 } Account;
 
 typedef enum
@@ -265,14 +268,21 @@ typedef struct
     f64 caret_epoch;
     f64 reader_epoch; // when the current item was opened, drives the text reveal
     usize selected;
+    // App-owned backing objects for the subsystem pointers below.
+    Assets assets_storage;
+    NewsFeed feed_storage;
+    UpdateStatus update_storage;
+    TaskStatus task_storage;
+    Animation anim_storage;
     Assets *assets;
     NewsFeed *feed;
-    Account *account; // the saved session, empty name when there is none
+    Account account; // the saved session, empty name when there is none
     
     // Account window: signs in, or creates an account; Play then uses the session.
     SV settings_error;
+    char nickname_storage[NICK_LIMIT + 1];
+    StrBuf nickname;
     SB password; // typed for the next sign-in, wiped once it succeeds; never saved
-    SB nickname;
     SB password_repeat;   // wiped like `password`
     SB account_error;
     SB draft_path_text;

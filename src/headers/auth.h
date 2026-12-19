@@ -22,6 +22,12 @@ typedef enum
     AUTH_UNREACHABLE, // no answer, or one that makes no sense
 } AuthResult;
 
+// Account owns fixed-size storage for its bounded StrBuf fields. Initialize
+// each instance before use; copying must go through account_copy().
+void account_init(Account *account);
+void account_clear(Account *account);
+bool account_copy(Account *dst, const Account *src);
+
 // Signs `name` in with `password`. With `registering` the account is created
 // first; when it exists already, its owner (the right password) is simply
 // signed in and anyone else is told the name is taken. On AUTH_OK `out`

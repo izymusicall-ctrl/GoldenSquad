@@ -1,6 +1,5 @@
 #include "minecraft.h"
 #include "download.h"
-#include "md5.h"
 #include "version.h"
 #include "fds_ext_http.h"
 #include "json/json.h"
@@ -584,10 +583,14 @@ static void push_arguments(StringArray *argv, const JsonValue *version, const ch
 // "OfflinePlayer:<name>". Servers in offline mode compute the same one.
 static void offline_uuid(const char *player, char out[33])
 {
+    FdsMd5 ctx zeroe;
+    fds_md5_init(&ctx);
+    u8 hash[16] = zero;
     char name[64];
     snprintf(name, sizeof(name), "OfflinePlayer:%s", player);
-    u8 hash[16];
-    md5(name, strlen(name), hash);
+    
+    fds_md5_compute(name, strlen(name), hash);
+
     hash[6] = (u8)((hash[6] & 0x0f) | 0x30);
     hash[8] = (u8)((hash[8] & 0x3f) | 0x80);
     static const char hex[] = "0123456789abcdef";

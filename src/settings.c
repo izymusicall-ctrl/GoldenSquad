@@ -66,12 +66,11 @@ static void load_account(const IniConfig *ini, Account *out)
     SV token = ini_get(ini, "Account", "token");
     SV server = ini_get(ini, "Account", "server");
     if (name.count == 0 || !valid_nickname(name) || !valid_token(token) || server.count == 0 ||
-        server.count >= sizeof(out->server))
+        server.count >= sizeof(out->server_data))
         return;
-    *out = (Account){0};
-    out->name = sv_to_sb(name);
-    out->server = sv_to_sb(server);
-    out->token = sv_to_sb(token);
+    const bool stored = strbuf_set_sv(&out->name, name) && strbuf_set_sv(&out->token, token) &&
+                        strbuf_set_sv(&out->server, server);
+    FDS_ASSERT(stored, "Validated account data must fit its storage");
 }
 
 void settings_load(App *a)
@@ -89,8 +88,7 @@ void settings_load(App *a)
     SV nickname = ini_get(&ini, "User", "nickname");
     if (nickname.count > 0 && valid_nickname(nickname))
     {
-        sb_free(&a->nickname);
-        a->nickname = sv_to_sb(nickname);
+        FDS_ASSERT(strbuf_set_sv(&a->nickname, nickname), "Validated nickname does not fit its storage");
     }
 
     s32 ram = ini_get_int(&ini, "User", "ram", a->ram);
@@ -130,7 +128,7 @@ void settings_load(App *a)
         fds_free(dir_str);
     }
 
-    load_account(&ini, a->account);
+    load_account(&ini, &a->account);
     ini_free(&ini);
 }
 
@@ -154,8 +152,7 @@ bool settings_save(const App *a)
                         ? ini_parse(config_file)
                         : (IniConfig)zero;
 
-    const char *nick = (a->nickname.items && a->nickname.count > 0) ? a->nickname.items : "";
-    ini_set(&ini, "User", "nickname", nick);
+    ini_set(&ini, "User", "nickname", strbuf_cstr(&a->nickname));
     ini_set_int(&ini, "User", "ram", a->ram);
 
     const char *build_id = (a->selected < BUILD_COUNT) ? builds[a->selected].id : builds[0].id;
@@ -175,11 +172,11 @@ bool settings_save(const App *a)
     fds_free(install_str);
 
     // Never the password: the token stands in for it until the player signs out.
-    if (a->account->name.count != 0)
+    if (a->account.name.count != 0)
     {
-        ini_set(&ini, "Account", "name",   sb_to_temp_cstr(&a->account->name));
-        ini_set(&ini, "Account", "token",  sb_to_temp_cstr(&a->account->token));
-        ini_set(&ini, "Account", "server", sb_to_temp_cstr(&a->account->server));
+        ini_set(&ini, "Account", "name",   strbuf_cstr(&a->account.name));
+        ini_set(&ini, "Account", "token",  strbuf_cstr(&a->account.token));
+        ini_set(&ini, "Account", "server", strbuf_cstr(&a->account.server));
     }
     else
     {

@@ -6,7 +6,7 @@
 // Minecraft's assets are thousands of small files, so several connections
 // work through the list at once.
 #define DOWNLOAD_WORKERS  8
-#define DOWNLOAD_ATTEMPTS 3
+#define DOWNLOAD_RETRIES  3
 
 typedef struct
 {
@@ -118,22 +118,16 @@ static bool fetch(Worker *worker, FdsHttpContext *http, usize index)
 
     FdsHttpOptions options = fds_http_options_default();
     options.user_agent = "GoldenSquad-Launcher";
-    options.connect_timeout_ms = 15000;
+    // GitHub-hosted pack files can be large; tolerate slow links and retry transient failures.
+    options.connect_timeout_ms = 30000;
+    options.stall_timeout_ms = 120000;
+    options.retry_count = DOWNLOAD_RETRIES;
+    options.retry_delay_ms = 1000;
     options.progress = on_progress;
     options.progress_user = worker;
 
     task_item(batch->task, file_name(d->path));
-    FdsHttpResponse response = {0};
-    for (s32 attempt = 0; attempt < DOWNLOAD_ATTEMPTS; attempt++)
-    {
-        // A retry starts the file over, so take back what it counted.
-        task_add(batch->task, -worker->reported);
-        worker->reported = 0;
-        response = fds_http_download_file(http, d->url, temp, &options);
-        if (response.result != FDS_HTTP_NETWORK_ERROR)
-            break;
-        fds_log(FWARN, "Retrying %s: %s", d->url, response.error);
-    }
+    FdsHttpResponse response = fds_http_download_file(http, d->url, temp, &options);
     if (stop(batch))
         return false;
     if (response.result != FDS_HTTP_OK)

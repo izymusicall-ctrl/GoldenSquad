@@ -126,9 +126,9 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
 
     fds_unused(now);
     const bool signed_in = app_signed_in(a);
-    identicon(l->avatar, a->nickname.items, a->anim->hover[NICK]);
-    //TODO: render just a->account->name.items danger
-    account_badge(a->assets, l->nick, signed_in ? a->account->name.items : "", signed_in, a->anim->hover[NICK]);
+    identicon(l->avatar, strbuf_cstr(&a->nickname), a->anim->hover[NICK]);
+    account_badge(a->assets, l->nick, signed_in ? strbuf_cstr(&a->account.name) : "", signed_in,
+                  a->anim->hover[NICK]);
     if (signed_in)
         ghost_button(a->assets, l->account, "Sign out", a->anim->hover[ACCOUNT], true);
     else
@@ -307,7 +307,7 @@ static void draw_account_window(const App *a, const Layout *l, f64 now)
         EditField field;
         Control control;
     } fields[] = {
-        {l->account_nick, "Nickname", "3 to 16 letters, digits or _", a->nickname.items, false, EDIT_NICK,
+        {l->account_nick, "Nickname", "3 to 16 letters, digits or _", strbuf_cstr(&a->nickname), false, EDIT_NICK,
          ACCOUNT_NICK},
         {l->account_password, "Password", "Password", a->password.items, true, EDIT_PASSWORD, ACCOUNT_PASSWORD},
         {l->account_repeat, "Repeat the password", "The same password again", a->password_repeat.items, true,
@@ -815,9 +815,9 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
         DrawRectangleRec(w, Fade(BLACK, dark));
 }
 
-void render(const App *a, const Layout *l, f64 now)
+void ui_render_frame(const App *a, const Layout *l, f64 now)
 {
-
+    BeginDrawing();
     draw_background(a, l);
 
     // While the curtain opens, each part slides in from its own edge.
@@ -857,4 +857,6 @@ void render(const App *a, const Layout *l, f64 now)
     draw_news_reader(a, l, now);
     draw_update_window(a, l, now);
     draw_splash(a, l, now);
+    DrawFPS(0, 0);
+    EndDrawing();
 }

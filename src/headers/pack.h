@@ -14,6 +14,8 @@
 // - files removed from the pack are deleted; nothing else is ever touched.
 //
 // What was installed last is kept in <game folder>/.goldensquad/pack.json.
+// Successful checks also store file timestamps there to avoid rehashing
+// unchanged mirrored files on later starts.
 
 // What the pack runs on, from its pack.json.
 typedef struct

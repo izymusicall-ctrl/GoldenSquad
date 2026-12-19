@@ -14,8 +14,53 @@ void auth_wipe(void *data, usize size)
 {
     FDS_ASSERT(data || size == 0, "Invalid arguments to auth_wipe()");
     volatile u8 *bytes = data;
-    
-    memset(data, 0, size);
+
+    while (size--)
+        *bytes++ = 0;
+}
+
+void account_init(Account *account)
+{
+    FDS_ASSERT(account, "Invalid arguments to account_init()");
+    auth_wipe(account->name_data, sizeof(account->name_data));
+    auth_wipe(account->token_data, sizeof(account->token_data));
+    auth_wipe(account->server_data, sizeof(account->server_data));
+    account->name = STRBUF_ARRAY(account->name_data);
+    account->token = STRBUF_ARRAY(account->token_data);
+    account->server = STRBUF_ARRAY(account->server_data);
+}
+
+void account_clear(Account *account)
+{
+    FDS_ASSERT(account, "Invalid arguments to account_clear()");
+    FDS_ASSERT(strbuf_is_valid(&account->name) && strbuf_is_valid(&account->token) &&
+                   strbuf_is_valid(&account->server),
+               "Account must be initialized before it is cleared");
+    auth_wipe(account->name_data, sizeof(account->name_data));
+    auth_wipe(account->token_data, sizeof(account->token_data));
+    auth_wipe(account->server_data, sizeof(account->server_data));
+    strbuf_clear(&account->name);
+    strbuf_clear(&account->token);
+    strbuf_clear(&account->server);
+}
+
+bool account_copy(Account *dst, const Account *src)
+{
+    FDS_ASSERT(dst && src, "Invalid arguments to account_copy()");
+    if (dst == src)
+        return true;
+    FDS_ASSERT(strbuf_is_valid(&src->name) && strbuf_is_valid(&src->token) &&
+                   strbuf_is_valid(&src->server),
+               "Source account must be initialized before it is copied");
+    account_init(dst);
+    if (!strbuf_set_sv(&dst->name, strbuf_to_sv(&src->name)) ||
+        !strbuf_set_sv(&dst->token, strbuf_to_sv(&src->token)) ||
+        !strbuf_set_sv(&dst->server, strbuf_to_sv(&src->server)))
+    {
+        account_clear(dst);
+        return false;
+    }
+    return true;
 }
 
 static void copy_sv(char *dst, usize cap, SV sv)
@@ -158,6 +203,8 @@ AuthResult auth_login(const char *server, const char *name, const char *password
                       char *message, usize cap)
 {
     FDS_ASSERT(server && name && password && out && message && cap > 0, "Invalid arguments to auth_login()");
+    FDS_ASSERT(strbuf_is_valid(&out->name) && strbuf_is_valid(&out->token) && strbuf_is_valid(&out->server),
+               "Output account must be initialized before auth_login()");
     SB body = request_body(name, "password", password, registering);
     Json answer;
     char code[32];
@@ -174,16 +221,16 @@ AuthResult auth_login(const char *server, const char *name, const char *password
     const SV canonical = json_get_string(&answer.root, "name", "");
     const SV token = json_get_string(&answer.root, "token", "");
     const bool ok = valid_name(canonical) && same_name_ignoring_case(canonical, name) && valid_token(token) &&
-                    strlen(server) < sizeof(out->server);
+                    strlen(server) < sizeof(out->server_data);
     if (ok)
     {
-        *out = (Account){0};
-        copy_sv(out->name, sizeof(out->name), canonical);
-        copy_sv(out->token, sizeof(out->token), token);
-        snprintf(out->server, sizeof(out->server), "%s", server);
+        account_clear(out);
+        const bool stored = strbuf_set_sv(&out->name, canonical) && strbuf_set_sv(&out->token, token) &&
+                            strbuf_set(&out->server, server);
+        FDS_ASSERT(stored, "Validated account data must fit its storage");
         if (json_get_bool(&answer.root, "created", 0))
-            fds_log(FINFO, "Registered the account %s", out->name);
-        fds_log(FINFO, "Signed in as %s", out->name);
+            fds_log(FINFO, "Registered the account %s", strbuf_cstr(&out->name));
+        fds_log(FINFO, "Signed in as %s", strbuf_cstr(&out->name));
     }
     else
     {
@@ -197,12 +244,14 @@ AuthResult auth_login(const char *server, const char *name, const char *password
 
 AuthResult auth_check(const Account *account, char *message, usize cap)
 {
-    FDS_ASSERT(account && account->name[0] && account->token[0] && account->server[0] && message && cap > 0,
+    FDS_ASSERT(account && strbuf_is_valid(&account->name) && strbuf_is_valid(&account->token) &&
+                   strbuf_is_valid(&account->server) && account->name.count && account->token.count &&
+                   account->server.count && message && cap > 0,
                "Invalid arguments to auth_check()");
-    SB body = request_body(account->name, "token", account->token, false);
+    SB body = request_body(strbuf_cstr(&account->name), "token", strbuf_cstr(&account->token), false);
     Json answer;
     char code[32];
-    const AuthResult result = request(account->server, "check", &body, &answer, message, cap, code);
+    const AuthResult result = request(strbuf_cstr(&account->server), "check", &body, &answer, message, cap, code);
     body_free(&body);
     if (result == AUTH_OK)
         json_free(&answer);
@@ -230,34 +279,39 @@ static s32 logout_thread(void *arg)
         fds_log(FWARN, "Could not start the network library, the session stays open until it expires");
     else
     {
-        SB body = request_body(logout.account.name, "token", logout.account.token, false);
+        SB body = request_body(strbuf_cstr(&logout.account.name), "token",
+                               strbuf_cstr(&logout.account.token), false);
         char code[32];
-        if (request(logout.account.server, "logout", &body, &answer, message, sizeof(message), code) == AUTH_OK)
+        if (request(strbuf_cstr(&logout.account.server), "logout", &body, &answer, message, sizeof(message),
+                    code) == AUTH_OK)
         {
             json_free(&answer);
-            fds_log(FINFO, "Signed %s out", logout.account.name);
+            fds_log(FINFO, "Signed %s out", strbuf_cstr(&logout.account.name));
         }
         else
             fds_log(FWARN, "Could not sign out on the server: %s", message);
         body_free(&body);
     }
-    auth_wipe(&logout.account, sizeof(logout.account));
+    account_clear(&logout.account);
     return 0;
 }
 
 void auth_logout_start(const Account *account)
 {
-    FDS_ASSERT(account && account->name[0] && account->token[0] && account->server[0],
+    FDS_ASSERT(account && strbuf_is_valid(&account->name) && strbuf_is_valid(&account->token) &&
+                   strbuf_is_valid(&account->server) && account->name.count && account->token.count &&
+                   account->server.count,
                "Invalid arguments to auth_logout_start()");
     // Signing out twice takes signing in again in between, so a previous
     // logout has long finished by now and this does not wait.
     auth_shutdown();
-    logout.account = *account;
+    account_init(&logout.account);
+    FDS_ASSERT(account_copy(&logout.account, account), "Could not copy account for logout");
     logout.started = fds_thread_create(&logout.thread, logout_thread, NULL);
     if (!logout.started)
     {
         fds_log(FWARN, "Could not start signing out, the session stays open until it expires");
-        auth_wipe(&logout.account, sizeof(logout.account));
+        account_clear(&logout.account);
     }
 }
 
@@ -278,7 +332,8 @@ bool auth_handoff(const char *game_dir, const Account *account)
     char path[PATH_CAP];
     if (!files_join(path, sizeof(path), game_dir, AUTH_HANDOFF))
         return false;
-    if (!account || !account->name[0] || !account->token[0])
+    if (!account || !strbuf_is_valid(&account->name) || !strbuf_is_valid(&account->token) ||
+        account->name.count == 0 || account->token.count == 0)
     {
         if (fds_file_exists(path) != 0)
             return true;
@@ -291,7 +346,8 @@ bool auth_handoff(const char *game_dir, const Account *account)
     }
 
     char text[NICK_LIMIT + AUTH_TOKEN_SIZE + 16];
-    const s32 n = snprintf(text, sizeof(text), "name=%s\ntoken=%s\n", account->name, account->token);
+    const s32 n = snprintf(text, sizeof(text), "name=%s\ntoken=%s\n", strbuf_cstr(&account->name),
+                           strbuf_cstr(&account->token));
     FDS_ASSERT(n > 0 && (usize)n < sizeof(text), "The session does not fit the handoff file");
     const bool ok = fds_dir_create_parents(path) == 0 && platform_write_private_file(path, text, (usize)n);
     auth_wipe(text, sizeof(text));

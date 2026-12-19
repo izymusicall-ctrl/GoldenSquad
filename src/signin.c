@@ -26,7 +26,8 @@ static s32 signin_thread(void *arg)
     fds_unused(arg);
     Task *task = &job.task;
     PackInfo info;
-    Account account = {0};
+    Account account;
+    account_init(&account);
     char message[256];
     if (!fds_http_init())
         task_fail(task, "Could not start the network library");
@@ -41,9 +42,9 @@ static s32 signin_thread(void *arg)
     auth_wipe(job.password, sizeof(job.password));
 
     fds_mutex_lock(&task->lock);
-    job.account = account;
+    FDS_ASSERT(account_copy(&job.account, &account), "Could not store sign-in account");
     fds_mutex_unlock(&task->lock);
-    auth_wipe(&account, sizeof(account));
+    account_clear(&account);
     task_finish(task);
     return 0;
 }
@@ -61,7 +62,7 @@ void signin_start(const char *pack_url, const char *name, const char *password, 
     }
     task_reset(&job.task);
     job.handed = false;
-    auth_wipe(&job.account, sizeof(job.account));
+    account_init(&job.account);
     if (snprintf(job.pack_url, sizeof(job.pack_url), "%s", pack_url) >= (s32)sizeof(job.pack_url) ||
         snprintf(job.name, sizeof(job.name), "%s", name) >= (s32)sizeof(job.name) ||
         strlen(password) >= sizeof(job.password))
@@ -82,16 +83,18 @@ void signin_start(const char *pack_url, const char *name, const char *password, 
 void signin_poll(SignIn *out)
 {
     FDS_ASSERT(out, "Invalid arguments to signin_poll()");
+    account_init(&out->account);
     TaskStatus status;
     task_poll(&job.task, &status);
-    *out = (SignIn){.state = job.handed ? TASK_IDLE : status.state};
+    out->state = job.handed ? TASK_IDLE : status.state;
+    out->error[0] = '\0';
     if (out->state == TASK_FAILED)
         snprintf(out->error, sizeof(out->error), "%s", status.error);
     if (out->state == TASK_DONE)
     {
         fds_mutex_lock(&job.task.lock);
-        out->account = job.account;
-        auth_wipe(&job.account, sizeof(job.account));
+        FDS_ASSERT(account_copy(&out->account, &job.account), "Could not copy sign-in account");
+        account_clear(&job.account);
         fds_mutex_unlock(&job.task.lock);
     }
     if (out->state == TASK_DONE || out->state == TASK_FAILED)
@@ -100,8 +103,10 @@ void signin_poll(SignIn *out)
 
 void signin_shutdown(void)
 {
-    if (!job.started)
-        return;
-    fds_thread_join(&job.thread, NULL);
-    job.started = false;
+    if (job.started)
+    {
+        fds_thread_join(&job.thread, NULL);
+        job.started = false;
+    }
+    account_init(&job.account);
 }

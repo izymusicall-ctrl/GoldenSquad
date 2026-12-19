@@ -1,6 +1,8 @@
 #include "app.h"
 #include "theme.h"
+#include "assets.h"
 #include "views.h"
+#include "news.h"
 #include "settings.h"
 #include "folder_picker.h"
 #include "updater.h"
@@ -9,6 +11,69 @@
 #include "signin.h"
 #include <math.h>
 #include <string.h>
+
+bool app_init(App *a)
+{
+    assets_locate();
+    a->assets = &a->assets_storage;
+    a->feed = &a->feed_storage;
+    a->update = &a->update_storage;
+    a->task = &a->task_storage;
+    a->anim = &a->anim_storage;
+    account_init(&a->account);
+    a->nickname = STRBUF_ARRAY(a->nickname_storage);
+    FDS_ASSERT(strbuf_set(&a->nickname, "GoldenPlayer"), "Default nickname does not fit its storage");
+    a->draft_ram = RAM_DEFAULT;
+    a->ram = RAM_DEFAULT;
+    a->password = sb_new();
+    a->draft_path_text = sb_new();
+    a->password_repeat = sb_new();
+    sb_reserve(&a->password_repeat, PASSWORD_LIMIT + 1);
+    sb_reserve(&a->password, PASSWORD_LIMIT + 1);
+
+    if (!settings_default_install_dir(&a->install_dir))
+        fds_log(FWARN, "No default install folder, the player has to choose one");
+    settings_load(a);
+
+    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIDDEN);
+    InitWindow(WINDOW_W, WINDOW_H, "GoldenSquad");
+
+    if (!IsWindowReady())
+        return false;
+
+    fit_initial_window();
+    SetExitKey(KEY_NULL);
+    SetTargetFPS(FPS);
+    assets_load(a->assets);
+    news_load(a->feed, NEWS_DIR);
+
+    updater_start(GetApplicationDirectory());
+    a->splash = true;
+    a->splash_epoch = GetTime();
+    return true;
+}
+
+void app_shutdown(App *a)
+{
+    DisableEventWaiting();
+    settings_save(a);
+    auth_wipe(a->password.items, a->password.capacity);
+    sb_free(&a->password);
+    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
+    sb_free(&a->password_repeat);
+    account_clear(&a->account);
+    sb_free(&a->draft_path_text);
+    fds_path_free(&a->install_dir);
+    fds_path_free(&a->draft_dir);
+    folder_picker_shutdown();
+    game_shutdown();
+    signin_shutdown();
+    auth_shutdown();
+    updater_shutdown();
+    news_unload(a->feed);
+    assets_unload(a->assets);
+    CloseWindow();
+}
 
 // Controls belong to a layer; only the topmost open layer reacts. The splash
 // has no controls: nothing reacts until its curtain has opened.
@@ -66,10 +131,9 @@ bool update_checked(const App *a)
 //TODO: refactor 
 bool app_signed_in(const App *a)
 {
-    return a->account->name.items &&
-           a->account->name.items[0] &&
-           a->nickname.items &&
-           !sb_eq(&a->account->name, &a->nickname);
+    return a->account.name.count > 0 &&
+           a->nickname.count > 0 &&
+           strbuf_eq(&a->account.name, &a->nickname);
 }
 
 static UiLayer top_layer(const App *a)
@@ -173,6 +237,33 @@ static bool nickname_char(s32 ch)
     return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
 }
 
+static void edit_strbuf(App *a, StrBuf *text, usize limit, bool (*accept)(s32))
+{
+    for (s32 ch = GetCharPressed(); ch; ch = GetCharPressed())
+    {
+        if (!accept(ch))
+            continue;
+        s32 size = 0;
+        const char *utf8 = CodepointToUTF8(ch, &size);
+        if (text->count + (usize)size > limit)
+            continue;
+        FDS_ASSERT(strbuf_append_n(text, utf8, (usize)size), "Typed text exceeds its fixed buffer");
+        a->caret_epoch = GetTime();
+    }
+
+    if (text->count > 0 && (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)))
+    {
+        usize new_len = text->count - 1;
+        while (new_len > 0 && ((u8)text->data[new_len] & 0xC0) == 0x80)
+            new_len--;
+        strbuf_truncate(text, new_len);
+        a->caret_epoch = GetTime();
+    }
+
+    if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
+        a->editing = EDIT_NONE;
+}
+
 static bool path_char(s32 ch)
 {
     return ch >= 0x20 && ch != 0x7F;
@@ -245,15 +336,17 @@ static void open_account(App *a, bool registering, const char *error)
 
 static bool same_account(const Account *x, const Account *y)
 {
-    return !sb_eq(&x->name, &y->name) && !sb_eq(&x->token, &y->token) && !sb_eq(&x->server, &y->server);
+    return strbuf_eq(&x->name, &y->name) && strbuf_eq(&x->token, &y->token) &&
+           strbuf_eq(&x->server, &y->server);
 }
 
 // Ends the saved session: the server revokes the token in the background and
 // the next Play asks for the password again.
 static void sign_out(App *a)
 {
-    auth_logout_start(a->account);
-    auth_wipe(&a->account, sizeof(a->account));
+    if (a->account.name.count > 0)
+        auth_logout_start(&a->account);
+    account_clear(&a->account);
     settings_save(a);
     if (a->state == NEED_PASSWORD)
         a->state = READY;
@@ -274,23 +367,19 @@ static void follow_account(App *a, const GameAccount *account)
         if (a->editing == EDIT_PASSWORD || a->editing == EDIT_REPEAT)
             a->editing = EDIT_NONE;
         // The server spells the name its own way, the launcher follows it.
-        if (sb_eq(&a->nickname, &account->account.name) != 0)
+        if (!strbuf_set_sv(&a->nickname, strbuf_to_sv(&account->account.name)))
+            FDS_ASSERT(false, "Signed-in nickname does not fit its storage");
+        if (!same_account(&a->account, &account->account))
         {
-            sb_free(&a->nickname);
-            a->nickname = account->account.name;
-        }
-        if (!same_account(a->account, &account->account))
-        {
-            //TOD: copy each sb to account from account
-            // a->account = account->account;
+            FDS_ASSERT(account_copy(&a->account, &account->account), "Could not save game account");
             settings_save(a);
         }
         return;
     case GAME_ACCOUNT_NEED_PASSWORD:
         // No session, or one the server no longer accepts: sign in again.
-        if (app_signed_in(a))
+        if (a->account.name.count > 0)
         {
-            auth_wipe(&a->account, sizeof(a->account));
+            account_clear(&a->account);
             settings_save(a);
         }
         a->state = NEED_PASSWORD;
@@ -423,6 +512,7 @@ static void follow_game(App *a)
     }
     // After the state: a start that needs the password ends in NEED_PASSWORD.
     follow_account(a, &account);
+    account_clear(&account.account);
 }
 
 // Starts preparing and then starting the selected build; app_update()
@@ -442,7 +532,8 @@ static void play(App *a)
         snprintf(a->task->error, sizeof(a->task->error), "Choose an install folder in the settings");
         return;
     }
-    game_start(build->pack, root, build->id, sb_to_temp_cstr(&a->nickname), app_signed_in(a) ? a->account : NULL,
+    game_start(build->pack, root, build->id, strbuf_cstr(&a->nickname),
+               app_signed_in(a) ? &a->account : NULL,
                a->ram);
     fds_free(root);
     a->state = PREPARING;
@@ -501,7 +592,7 @@ static void submit_account(App *a)
             start_editing(a, fix);
         return;
     }
-    signin_start(pack, sb_to_temp_cstr(&a->nickname), sb_to_temp_cstr(&a->password), a->registering);
+    signin_start(pack, strbuf_cstr(&a->nickname), sb_to_temp_cstr(&a->password), a->registering);
     auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
     a->password_repeat.count = 0;
     a->account_error.count = 0;
@@ -527,11 +618,10 @@ static void follow_sign_in(App *a)
         return;
     }
     // The server's spelling of the name is the one the game must use.
-    sb_free(&a->nickname);
-    a->nickname = sb_clone(&result.account.name);
-    //TODO: implement this
-    //a->account = result.account;
-    auth_wipe(&result.account, sizeof(result.account));
+    if (!strbuf_set_sv(&a->nickname, strbuf_to_sv(&result.account.name)))
+        FDS_ASSERT(false, "Signed-in nickname does not fit its storage");
+    FDS_ASSERT(account_copy(&a->account, &result.account), "Could not save sign-in account");
+    account_clear(&result.account);
     a->account_window = false;
     a->editing = EDIT_NONE;
     if (a->state == NEED_PASSWORD)
@@ -751,6 +841,7 @@ static void update_reader_scroll(App *a, const Layout *l, Vector2 mouse)
     }
 }
 
+// Applies input and advances launcher state; rendering is handled by src/ui.
 bool app_update(App *a, const Layout *l, f32 dt)
 {
     Vector2 mouse = GetMousePosition();
@@ -842,7 +933,7 @@ bool app_update(App *a, const Layout *l, f32 dt)
             if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
                 submit_account(a);
             else if (a->editing == EDIT_NICK)
-                edit_text(a, &a->nickname, NICK_LIMIT, nickname_char);
+                edit_strbuf(a, &a->nickname, NICK_LIMIT, nickname_char);
             else if (a->editing == EDIT_PASSWORD)
                 edit_text(a, &a->password, PASSWORD_LIMIT, password_char);
             else if (a->editing == EDIT_REPEAT)

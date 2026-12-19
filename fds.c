@@ -97,6 +97,7 @@ typedef struct
     bool force_rebuild;
     bool is_build_successful;
     bool package;
+    bool fast_build;
     s32 amount_of_separate_compilers;
     SV build_type;
     SV compiler;
@@ -144,14 +145,18 @@ void print_pool_result(Config *config, FdsProcsPool *pool)
     }
 }
 
-void add_standard_build_arguments(FdsCmd *cmd, build_mode mode)
+void add_standard_build_arguments(const Config *config, FdsCmd *cmd)
 {
     sa_push(cmd, "-std=c23");
 
     sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-Wswitch-enum");
-    if (mode == DEV_BUILD)
+    if (config->mode == DEV_BUILD)
     {
-        // sa_pushm(cmd, "-ggdb3", "-O0");
+        if(!config->fast_build)
+        {
+            sa_push(cmd, "-ggdb3");
+        }
+        sa_push(cmd, "-O0");
     }
     else
     {
@@ -195,7 +200,7 @@ void make_compile_command(FdsCmd *cmd, const Config *config, SV source,
     FixedArenaMark mark = temp_mark();
     sa_push_sv(cmd, config->compiler);
 
-    add_standard_build_arguments(cmd, config->mode);
+    add_standard_build_arguments(config, cmd);
     add_additional_arguments(cmd, config);
     if(!sv_eq(source, SV("src/fds_translation.c")))
     {
@@ -504,6 +509,8 @@ int main(int argc, char **argv)
     flagset_int(f, &config.amount_of_separate_compilers, "j", 3, "Set the max amount of separate compilers running.");
     flagset_bool(f, &config.force_rebuild, "force", false,
                  "Force rebuild everything");
+    flagset_bool(f, &config.fast_build, "fast", false,
+                 "Disable emitting debug symbols");
     flagset_bool(f, &config.package, "package", false,
                  "Release build packed into " RELEASE_ARCHIVE
                  " for GitHub Releases");
@@ -534,7 +541,7 @@ int main(int argc, char **argv)
     da_push(&sources, ((Source){SV("src/fds_translation.c"),
                                 SV("build/fds_translation.o")}));
     da_push(&sources, ((Source){SV("src/globals.c"), SV("build/globals.o")}));
-    da_push(&sources, ((Source){SV("src/update.c"), SV("build/update.o")}));
+    da_push(&sources, ((Source){SV("src/app.c"), SV("build/app.o")}));
     da_push(&sources, ((Source){SV("src/assets.c"), SV("build/assets.o")}));
     da_push(&sources, ((Source){SV("src/theme.c"), SV("build/theme.o")}));
     da_push(&sources, ((Source){SV("src/ui/views.c"), SV("build/views.o")}));
@@ -550,7 +557,6 @@ int main(int argc, char **argv)
     da_push(&sources, ((Source){SV("src/pack.c"), SV("build/pack.o")}));
     da_push(&sources, ((Source){SV("src/task.c"), SV("build/task.o")}));
     da_push(&sources, ((Source){SV("src/download.c"), SV("build/download.o")}));
-    da_push(&sources, ((Source){SV("src/md5.c"), SV("build/md5.o")}));
     da_push(&sources, ((Source){SV("src/minecraft.c"), SV("build/minecraft.o")}));
     da_push(&sources, ((Source){SV("src/game.c"), SV("build/game.o")}));
     da_push(&sources, ((Source){SV("src/signin.c"), SV("build/signin.o")}));
@@ -581,7 +587,6 @@ int main(int argc, char **argv)
     da_push(&headers, SV("src/headers/pack.h"));
     da_push(&headers, SV("src/headers/task.h"));
     da_push(&headers, SV("src/headers/download.h"));
-    da_push(&headers, SV("src/headers/md5.h"));
     da_push(&headers, SV("src/headers/minecraft.h"));
     da_push(&headers, SV("src/headers/game.h"));
     da_push(&headers, SV("src/headers/signin.h"));

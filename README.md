@@ -15,7 +15,7 @@ clang -o fd fds.c          # Windows: clang -o fd.exe fds.c
 
 Other flags: `-compiler gcc`, `-no_sanitaze`, `-force` (rebuild everything). Only changed sources are recompiled; touching any project header recompiles all of them. Run the launcher from the repository root so it finds `assets/`. Every run also writes `compile_commands.json`, which clangd and other editors use to find the include paths.
 
-The layout and palette live in `src/theme.c`. Input and preparation state are updated in `src/update.c`, and rendering lives in `src/ui/`. The bundled Inter Regular and Bold fonts are from [Inter 3.19](https://github.com/rsms/inter/releases/tag/v3.19) and include their [license](assets/fonts/Inter-LICENSE.txt).
+The layout and palette live in `src/theme.c`. Input and launcher state are handled in `src/app.c`, the entry point is in `src/main.c`, and rendering lives in `src/ui/`. The bundled Inter Regular and Bold fonts are from [Inter 3.19](https://github.com/rsms/inter/releases/tag/v3.19) and include their [license](assets/fonts/Inter-LICENSE.txt).
 
 ## Releasing an update
 

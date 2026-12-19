@@ -376,6 +376,16 @@ extern "C"
     } SB;
 
     //=======================================================
+    //                    String Buffer
+    //=======================================================
+    typedef struct
+    {
+        char *data;
+        usize count;
+        usize capacity; // Total buffer size including the trailing '\0'.
+    } StrBuf;
+
+    //=======================================================
     //                     String view
     //=======================================================
     typedef struct
@@ -1044,7 +1054,52 @@ extern "C"
 
     // File fuctions
     // End================================================================================================================
+    
+    // String buffer functions
+    // Start================================================================================================================
+    
+    #define STRBUF_ARRAY(arr) strbuf_init((arr), sizeof(arr))
 
+    // Lifecycle & inspection
+    StrBuf strbuf_init(char *buf, usize capacity);
+    bool strbuf_is_valid(const StrBuf *sb);
+    usize strbuf_remaining(const StrBuf *sb);
+    SV strbuf_to_sv(const StrBuf *sb);
+    const char *strbuf_cstr(const StrBuf *sb);
+
+    // Writing & replacing (return false if invalid or truncated)
+    bool strbuf_set_n(StrBuf *sb, const char *str, usize len);
+    bool strbuf_set(StrBuf *sb, const char *cstr);
+    bool strbuf_set_sv(StrBuf *sb, SV sv);
+    bool strbuf_set_sb(StrBuf *sb, const SB *src);
+    bool strbuf_append_n(StrBuf *sb, const char *str, usize len);
+    bool strbuf_append(StrBuf *sb, const char *cstr);
+    bool strbuf_append_sv(StrBuf *sb, SV sv);
+    bool strbuf_append_sb(StrBuf *sb, const SB *src);
+    bool strbuf_append_char(StrBuf *sb, char c);
+    bool strbuf_appendf(StrBuf *sb, const char *fmt, ...) FDS_PRINTF_FMT(2, 3);
+
+    // Comparison
+    bool strbuf_eq(const StrBuf *a, const StrBuf *b);
+    bool strbuf_eq_cstr(const StrBuf *sb, const char *cstr);
+    bool strbuf_eq_sv(const StrBuf *sb, SV sv);
+    bool strbuf_eq_sb(const StrBuf *sb, const SB *other);
+    bool strbuf_starts_with(const StrBuf *sb, SV prefix);
+    bool strbuf_ends_with(const StrBuf *sb, SV suffix);
+
+    // Clearing, truncating & trimming
+    void strbuf_clear(StrBuf *sb);
+    void strbuf_truncate(StrBuf *sb, usize new_len);
+    void strbuf_remove_prefix(StrBuf *sb, usize n);
+    void strbuf_remove_suffix(StrBuf *sb, usize n);
+    void strbuf_trim_left(StrBuf *sb);
+    void strbuf_trim_right(StrBuf *sb);
+    void strbuf_trim(StrBuf *sb);
+    
+    // String buffer functions
+    // End================================================================================================================
+    
+    
     // String builder fuctions
     // Start================================================================================================================
 
@@ -1738,6 +1793,31 @@ extern "C"
         FdsHashAlgorithm algorithm;
         u64 seed;
     } FdsHash;
+    
+    typedef struct
+    {
+        u32 state[4];
+        u64 byte_count;
+        u8 buffer[64];
+        usize buffer_len;
+        bool initialized;
+    } FdsMd5;
+
+    typedef struct
+    {
+        u8 bytes[16];
+    } FdsMd5Digest;
+
+    bool fds_md5_init(FdsMd5 *ctx);
+    bool fds_md5_update(FdsMd5 *ctx, const void *data, usize size);
+    bool fds_md5_finish(const FdsMd5 *ctx, u8 out_digest[16]);
+    bool fds_md5_compute(const void *data, usize size, u8 out_digest[16]);
+    bool fds_md5_to_hex(const u8 digest[16], char out_hex[33]);
+
+    FdsMd5Digest fds_hash_md5_data(const void *data, usize size);
+    FdsMd5Digest fds_hash_md5_sv(SV sv);
+    FdsMd5Digest fds_hash_md5_cstr(const char *str);
+    bool fds_md5_digest_eq(FdsMd5Digest a, FdsMd5Digest b);
 
     // Initialize hasher with selected algorithm and seed.
     // FNV-1a: seed 0 selects the standard FNV offset basis.
@@ -2354,7 +2434,7 @@ typedef struct
     {
         s32 state; // 0 = not started, 1 = running, 2 = done
     } FdsOnce;
-#define FDS_ONCE_INIT {0}
+#define FDS_ONCE_INIT zero
 
     // ---- Thread lifecycle ----
     // Starts fn(arg) in a new thread. Returns false on failure.
@@ -3177,10 +3257,22 @@ typedef struct
     static f64 fds_g_timer_frequency = 0.0;
 #endif
 
+    static u32 fds_checksum_crc32_table[256];
+    static u32 fds_checksum_crc32c_table[256];
+    static FdsOnce fds_checksum_tables_once = zero;
+
+    static u32 fds_md5_k[64];
+    static FdsOnce fds_md5_table_once = zero;
+
     int _argc;
     char **_argv;
 
     static const char EMPTY_STR[] = "";
+
+    #define FDS_CRC32_POLY  0xEDB88320U
+    #define FDS_CRC32C_POLY 0x82F63B78U
+    #define FDS_ADLER32_BASE 65521U
+    #define FDS_ADLER32_NMAX 5552U
 
     FDS_THREAD_LOCAL FixedArena temp_arena_instance = zero;
     FDS_THREAD_LOCAL s32 temp_arena_initialized = 0;
@@ -7805,6 +7897,263 @@ typedef struct
 
     // String builder functions End
     // ================================================================================================================
+    
+        
+    // String buffer functions Start
+    // ================================================================================================================
+
+    StrBuf strbuf_init(char *buf, usize capacity)
+    {
+        StrBuf sb = zero;
+        if (buf && capacity > 0)
+        {
+            sb.data = buf;
+            sb.count = 0;
+            sb.capacity = capacity;
+            sb.data[0] = '\0';
+        }
+        return sb;
+    }
+
+    bool strbuf_is_valid(const StrBuf *sb)
+    {
+        return sb && sb->data && sb->capacity > 0 && sb->count < sb->capacity;
+    }
+
+    usize strbuf_remaining(const StrBuf *sb)
+    {
+        if (!strbuf_is_valid(sb))
+            return 0;
+        return sb->capacity - sb->count - 1;
+    }
+
+    SV strbuf_to_sv(const StrBuf *sb)
+    {
+        return strbuf_is_valid(sb) ? sv_from_parts(sb->data, sb->count) : sv_new();
+    }
+
+    const char *strbuf_cstr(const StrBuf *sb)
+    {
+        return strbuf_is_valid(sb) ? sb->data : EMPTY_STR;
+    }
+
+    bool strbuf_set_n(StrBuf *sb, const char *str, usize len)
+    {
+        if (!strbuf_is_valid(sb) || (len > 0 && !str))
+            return false;
+
+        usize avail = sb->capacity - 1;
+        usize to_copy = len <= avail ? len : avail;
+        if (to_copy > 0)
+            memmove(sb->data, str, to_copy);
+        sb->count = to_copy;
+        sb->data[sb->count] = '\0';
+        return to_copy == len;
+    }
+
+    bool strbuf_set(StrBuf *sb, const char *cstr)
+    {
+        if (!strbuf_is_valid(sb) || !cstr)
+            return false;
+        return strbuf_set_n(sb, cstr, strlen(cstr));
+    }
+
+    bool strbuf_set_sv(StrBuf *sb, SV sv)
+    {
+        return strbuf_set_n(sb, sv.data, sv.count);
+    }
+
+    bool strbuf_set_sb(StrBuf *sb, const SB *src)
+    {
+        if (!src || (src->count > 0 && !src->items))
+            return false;
+        return strbuf_set_n(sb, src->items, src->count);
+    }
+
+    bool strbuf_append_n(StrBuf *sb, const char *str, usize len)
+    {
+        if (!strbuf_is_valid(sb) || (len > 0 && !str))
+            return false;
+
+        usize avail = sb->capacity - sb->count - 1;
+        usize to_copy = len <= avail ? len : avail;
+        if (to_copy > 0)
+        {
+            memmove(sb->data + sb->count, str, to_copy);
+            sb->count += to_copy;
+        }
+        sb->data[sb->count] = '\0';
+        return to_copy == len;
+    }
+
+    bool strbuf_append(StrBuf *sb, const char *cstr)
+    {
+        if (!strbuf_is_valid(sb) || !cstr)
+            return false;
+        return strbuf_append_n(sb, cstr, strlen(cstr));
+    }
+
+    bool strbuf_append_sv(StrBuf *sb, SV sv)
+    {
+        return strbuf_append_n(sb, sv.data, sv.count);
+    }
+
+    bool strbuf_append_sb(StrBuf *sb, const SB *src)
+    {
+        if (!src || (src->count > 0 && !src->items))
+            return false;
+        return strbuf_append_n(sb, src->items, src->count);
+    }
+
+    bool strbuf_append_char(StrBuf *sb, char c)
+    {
+        return strbuf_append_n(sb, &c, 1);
+    }
+
+    bool strbuf_appendf(StrBuf *sb, const char *fmt, ...)
+    {
+        if (!strbuf_is_valid(sb) || !fmt)
+            return false;
+
+        usize avail = sb->capacity - sb->count;
+        va_list ap;
+        va_start(ap, fmt);
+        s32 written = fds_vsnprintf(sb->data + sb->count, avail, fmt, ap);
+        va_end(ap);
+
+        if (written < 0)
+        {
+            sb->data[sb->count] = '\0';
+            return false;
+        }
+
+        if ((usize)written >= avail)
+        {
+            sb->count += avail - 1;
+            sb->data[sb->count] = '\0';
+            return false;
+        }
+
+        sb->count += (usize)written;
+        sb->data[sb->count] = '\0';
+        return true;
+    }
+
+    bool strbuf_eq(const StrBuf *a, const StrBuf *b)
+    {
+        if (!strbuf_is_valid(a) || !strbuf_is_valid(b))
+            return false;
+        return a->count == b->count &&
+               (a->count == 0 || memcmp(a->data, b->data, a->count) == 0);
+    }
+
+    bool strbuf_eq_cstr(const StrBuf *sb, const char *cstr)
+    {
+        if (!strbuf_is_valid(sb) || !cstr)
+            return false;
+        return sv_eq_cstr(strbuf_to_sv(sb), cstr) != 0;
+    }
+
+    bool strbuf_eq_sv(const StrBuf *sb, SV sv)
+    {
+        if (!strbuf_is_valid(sb))
+            return false;
+        return sv_eq(strbuf_to_sv(sb), sv) != 0;
+    }
+
+    bool strbuf_eq_sb(const StrBuf *sb, const SB *other)
+    {
+        if (!strbuf_is_valid(sb) || !other)
+            return false;
+        return sv_eq(strbuf_to_sv(sb), sb_to_sv(other)) != 0;
+    }
+
+    bool strbuf_starts_with(const StrBuf *sb, SV prefix)
+    {
+        return strbuf_is_valid(sb) && sv_starts_with(strbuf_to_sv(sb), prefix) != 0;
+    }
+
+    bool strbuf_ends_with(const StrBuf *sb, SV suffix)
+    {
+        return strbuf_is_valid(sb) && sv_ends_with(strbuf_to_sv(sb), suffix) != 0;
+    }
+
+    void strbuf_clear(StrBuf *sb)
+    {
+        if (!strbuf_is_valid(sb))
+            return;
+        sb->count = 0;
+        sb->data[0] = '\0';
+    }
+
+    void strbuf_truncate(StrBuf *sb, usize new_len)
+    {
+        if (!strbuf_is_valid(sb) || new_len >= sb->count)
+            return;
+        sb->count = new_len;
+        sb->data[sb->count] = '\0';
+    }
+
+    void strbuf_remove_prefix(StrBuf *sb, usize n)
+    {
+        if (!strbuf_is_valid(sb) || n == 0)
+            return;
+        if (n >= sb->count)
+        {
+            strbuf_clear(sb);
+            return;
+        }
+        usize remaining = sb->count - n;
+        memmove(sb->data, sb->data + n, remaining);
+        sb->count = remaining;
+        sb->data[sb->count] = '\0';
+    }
+
+    void strbuf_remove_suffix(StrBuf *sb, usize n)
+    {
+        if (!strbuf_is_valid(sb) || n == 0)
+            return;
+        if (n >= sb->count)
+        {
+            strbuf_clear(sb);
+            return;
+        }
+        sb->count -= n;
+        sb->data[sb->count] = '\0';
+    }
+
+    void strbuf_trim_left(StrBuf *sb)
+    {
+        if (!strbuf_is_valid(sb))
+            return;
+        usize i = 0;
+        while (i < sb->count && isspace((unsigned char)sb->data[i]))
+            ++i;
+        strbuf_remove_prefix(sb, i);
+    }
+
+    void strbuf_trim_right(StrBuf *sb)
+    {
+        if (!strbuf_is_valid(sb))
+            return;
+        while (sb->count > 0 && isspace((unsigned char)sb->data[sb->count - 1]))
+            --sb->count;
+        sb->data[sb->count] = '\0';
+    }
+
+    void strbuf_trim(StrBuf *sb)
+    {
+        strbuf_trim_left(sb);
+        strbuf_trim_right(sb);
+    }
+
+    // String buffer functions End
+    // ================================================================================================================
+
+
+
+
+
 
     // Dynamic arrays macros Start
     // ================================================================================================================
@@ -13911,6 +14260,8 @@ typedef struct
     // Path functions End
     // ================================================================================================================
 
+    
+
     // Hash functions Start
     // ================================================================================================================
 
@@ -14510,18 +14861,229 @@ typedef struct
         return str ? fds_hash_data(hash, str, strlen(str)) : 0;
     }
 
+
+
+    //=======================================================
+    //                  MD5 IMPLEMENTATION
+    //=======================================================
+
+    static void fds_md5_build_table(void)
+    {
+        for (u32 i = 0; i < 64; ++i)
+            fds_md5_k[i] = (u32)(fabs(sin((f64)(i + 1u))) * 4294967296.0);
+    }
+
+    static inline u32 fds_md5_rotl32(u32 x, u32 r)
+    {
+        return (x << r) | (x >> (32u - r));
+    }
+
+    static void fds_md5_write32le(u8 *dst, u32 v)
+    {
+        dst[0] = (u8)(v & 0xFFU);
+        dst[1] = (u8)((v >> 8) & 0xFFU);
+        dst[2] = (u8)((v >> 16) & 0xFFU);
+        dst[3] = (u8)((v >> 24) & 0xFFU);
+    }
+
+    static void fds_md5_transform(u32 state[4], const u8 block[64])
+    {
+        static const u8 shift_per_round[4][4] = {
+            {7, 12, 17, 22},
+            {5,  9, 14, 20},
+            {4, 11, 16, 23},
+            {6, 10, 15, 21}
+        };
+
+        u32 w[16];
+        for (u32 i = 0; i < 16; ++i)
+            w[i] = fds_hash_read32le(block + i * 4);
+
+        u32 a = state[0];
+        u32 b = state[1];
+        u32 c = state[2];
+        u32 d = state[3];
+
+        for (u32 i = 0; i < 64; ++i)
+        {
+            u32 round = i / 16u;
+            u32 f, g;
+            if (round == 0)
+            {
+                f = (b & c) | ((~b) & d);
+                g = i;
+            }
+            else if (round == 1)
+            {
+                f = (d & b) | ((~d) & c);
+                g = (5u * i + 1u) % 16u;
+            }
+            else if (round == 2)
+            {
+                f = b ^ c ^ d;
+                g = (3u * i + 5u) % 16u;
+            }
+            else
+            {
+                f = c ^ (b | (~d));
+                g = (7u * i) % 16u;
+            }
+
+            u32 s = shift_per_round[round][i % 4u];
+            u32 next_a = d;
+            d = c;
+            c = b;
+            b = b + fds_md5_rotl32(a + f + fds_md5_k[i] + w[g], s);
+            a = next_a;
+        }
+
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+    }
+
+    bool fds_md5_init(FdsMd5 *ctx)
+    {
+        if (!ctx)
+            return false;
+
+        fds_once(&fds_md5_table_once, fds_md5_build_table);
+        ctx->state[0] = 0x67452301U;
+        ctx->state[1] = 0xefcdab89U;
+        ctx->state[2] = 0x98badcfeU;
+        ctx->state[3] = 0x10325476U;
+        ctx->byte_count = 0;
+        ctx->buffer_len = 0;
+        ctx->initialized = true;
+        return true;
+    }
+
+    bool fds_md5_update(FdsMd5 *ctx, const void *data, usize size)
+    {
+        if (!ctx || !ctx->initialized || (size != 0 && !data))
+            return false;
+        if (size == 0)
+            return true;
+
+        const u8 *bytes = (const u8 *)data;
+        ctx->byte_count += (u64)size;
+
+        if (ctx->buffer_len > 0)
+        {
+            usize space = 64 - ctx->buffer_len;
+            if (size < space)
+            {
+                memcpy(ctx->buffer + ctx->buffer_len, bytes, size);
+                ctx->buffer_len += size;
+                return true;
+            }
+            memcpy(ctx->buffer + ctx->buffer_len, bytes, space);
+            fds_md5_transform(ctx->state, ctx->buffer);
+            bytes += space;
+            size -= space;
+            ctx->buffer_len = 0;
+        }
+
+        while (size >= 64)
+        {
+            fds_md5_transform(ctx->state, bytes);
+            bytes += 64;
+            size -= 64;
+        }
+
+        if (size > 0)
+        {
+            memcpy(ctx->buffer, bytes, size);
+            ctx->buffer_len = size;
+        }
+        return true;
+    }
+
+    bool fds_md5_finish(const FdsMd5 *ctx, u8 out_digest[16])
+    {
+        if (!ctx || !ctx->initialized || !out_digest)
+            return false;
+
+        // Work on a copy so finish() does not mutate or invalidate ctx.
+        FdsMd5 copy = *ctx;
+        u64 bit_count = copy.byte_count * 8ULL;
+
+        u8 pad[64];
+        memset(pad, 0, sizeof(pad));
+        pad[0] = 0x80U;
+
+        usize pad_len = (copy.buffer_len < 56) ? (56 - copy.buffer_len)
+                                               : (120 - copy.buffer_len);
+        fds_md5_update(&copy, pad, pad_len);
+
+        u8 len_bytes[8];
+        fds_md5_write32le(len_bytes, (u32)(bit_count & 0xFFFFFFFFULL));
+        fds_md5_write32le(len_bytes + 4, (u32)((bit_count >> 32) & 0xFFFFFFFFULL));
+        fds_md5_update(&copy, len_bytes, 8);
+
+        for (u32 i = 0; i < 4; ++i)
+            fds_md5_write32le(out_digest + i * 4, copy.state[i]);
+
+        return true;
+    }
+
+    bool fds_md5_compute(const void *data, usize size, u8 out_digest[16])
+    {
+        if (!out_digest || (size != 0 && !data))
+            return false;
+
+        FdsMd5 ctx;
+        return fds_md5_init(&ctx) &&
+               fds_md5_update(&ctx, data, size) &&
+               fds_md5_finish(&ctx, out_digest);
+    }
+
+    bool fds_md5_to_hex(const u8 digest[16], char out_hex[33])
+    {
+        if (!digest || !out_hex)
+            return false;
+
+        static const char hex[] = "0123456789abcdef";
+        for (usize i = 0; i < 16; ++i)
+        {
+            out_hex[i * 2] = hex[(digest[i] >> 4) & 0x0FU];
+            out_hex[i * 2 + 1] = hex[digest[i] & 0x0FU];
+        }
+        out_hex[32] = '\0';
+        return true;
+    }
+
+    FdsMd5Digest fds_hash_md5_data(const void *data, usize size)
+    {
+        FdsMd5Digest digest = zero;
+        if (size != 0 && !data)
+            return digest;
+        (void)fds_md5_compute(data, size, digest.bytes);
+        return digest;
+    }
+
+    FdsMd5Digest fds_hash_md5_sv(SV sv)
+    {
+        return fds_hash_md5_data(sv.data, sv.count);
+    }
+
+    FdsMd5Digest fds_hash_md5_cstr(const char *str)
+    {
+        return str ? fds_hash_md5_data(str, strlen(str)) : (FdsMd5Digest)zero;
+    }
+
+    bool fds_md5_digest_eq(FdsMd5Digest a, FdsMd5Digest b)
+    {
+        return memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0;
+    }
+
+
+
     //=======================================================
     //                 CHECKSUM IMPLEMENTATION
     //=======================================================
 
-#define FDS_CRC32_POLY  0xEDB88320U
-#define FDS_CRC32C_POLY 0x82F63B78U
-#define FDS_ADLER32_BASE 65521U
-#define FDS_ADLER32_NMAX 5552U
-
-    static u32 fds_checksum_crc32_table[256];
-    static u32 fds_checksum_crc32c_table[256];
-    static FdsOnce fds_checksum_tables_once = FDS_ONCE_INIT;
 
     static void fds_checksum_build_tables(void)
     {

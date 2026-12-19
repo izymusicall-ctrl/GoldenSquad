@@ -23,13 +23,22 @@ typedef struct
 } Game;
 
 static Game game = {.task = TASK_INIT, .account_lock = FDS_MUTEX_INIT};
+static bool reported_account_initialized;
+static bool saved_account_initialized;
 
 static void report_account(GameAccountEvent event, const Account *account)
 {
     fds_mutex_lock(&game.account_lock);
-    game.account = (GameAccount){.event = event};
+    if (!reported_account_initialized)
+    {
+        account_init(&game.account.account);
+        reported_account_initialized = true;
+    }
+    else
+        account_clear(&game.account.account);
+    game.account.event = event;
     if (account)
-        game.account.account = *account;
+        FDS_ASSERT(account_copy(&game.account.account, account), "Could not copy reported game account");
     fds_mutex_unlock(&game.account_lock);
 }
 
@@ -38,7 +47,14 @@ static void report_account(GameAccountEvent event, const Account *account)
 static bool account_failed(GameAccountEvent event, const char *message)
 {
     fds_mutex_lock(&game.account_lock);
-    game.account = (GameAccount){.event = event};
+    if (!reported_account_initialized)
+    {
+        account_init(&game.account.account);
+        reported_account_initialized = true;
+    }
+    else
+        account_clear(&game.account.account);
+    game.account.event = event;
     task_fail(&game.task, "%s", message);
     fds_mutex_unlock(&game.account_lock);
     return false;
@@ -49,12 +65,13 @@ static bool account_failed(GameAccountEvent event, const char *message)
 // accepts it. `account` stays empty for builds without accounts.
 static bool sign_in(const PackInfo *info, Account *account, Task *task)
 {
-    SB tmp = sb_from_cstr(&info->auth);
-    SB tmp2 = sb_from_cstr(&game.player);
-    *account = (Account){0};
+    SB tmp = sb_from_cstr(info->auth);
+    SB tmp2 = sb_from_cstr(game.player);
+    account_init(account);
     if (!info->auth[0])
         return true;
-    if (!game.saved.token.items[0] || sb_eq(&game.saved.server, &tmp) != 0 || sb_eq(&game.saved.name, &tmp2 ) != 0)
+    if (!game.saved.token.count || !strbuf_eq_sb(&game.saved.server, &tmp) ||
+        !strbuf_eq_sb(&game.saved.name, &tmp2))
         return account_failed(GAME_ACCOUNT_NEED_PASSWORD, "Sign in to play on this server");
     task_stage(task, "Signing in", 0, false);
     char message[256];
@@ -66,7 +83,7 @@ static bool sign_in(const PackInfo *info, Account *account, Task *task)
         fds_log(FINFO, "The saved session of %s has expired", game.player);
         return account_failed(GAME_ACCOUNT_NEED_PASSWORD, "Your session has expired, sign in again");
     }
-    *account = game.saved;
+    FDS_ASSERT(account_copy(account, &game.saved), "Could not copy saved game account");
     report_account(GAME_ACCOUNT_SIGNED_IN, account);
     return true;
 }
@@ -82,8 +99,12 @@ static s32 game_thread(void *arg)
     }
     PackInfo info;
     Account account;
+    account_init(&account);
     if (!pack_install(game.pack_url, game.game_dir, &info, task) || !sign_in(&info, &account, task))
+    {
+        account_clear(&account);
         return 0;
+    }
     const GameSetup setup = {
         .root = game.root,
         .game_dir = game.game_dir,
@@ -94,9 +115,12 @@ static s32 game_thread(void *arg)
     };
     PlatformProcess minecraft;
     if (!minecraft_install(&setup, task))
+    {
+        account_clear(&account);
         return 0;
+    }
     const bool handed_off = auth_handoff(game.game_dir, &account);
-    auth_wipe(&account, sizeof(account));
+    account_clear(&account);
     if (!handed_off)
     {
         task_fail(task, "Could not pass the sign-in to the game, check the install folder");
@@ -149,7 +173,10 @@ void game_start(const char *pack_url, const char *root, const char *build_id, co
         task_fail(&game.task, "The install folder path is too long");
         return;
     }
-    game.saved = account ? *account : (Account){0};
+    account_init(&game.saved);
+    saved_account_initialized = true;
+    if (account)
+        FDS_ASSERT(account_copy(&game.saved, account), "Could not copy saved account for game start");
     game.ram_mb = ram_mb;
     if (!fds_thread_create(&game.thread, game_thread, NULL))
     {
@@ -196,18 +223,40 @@ bool game_move_install(const char *from, const char *to)
 void game_poll(TaskStatus *out, GameAccount *account)
 {
     FDS_ASSERT(out && account, "Invalid arguments to game_poll()");
+    account_init(&account->account);
     fds_mutex_lock(&game.account_lock);
+    if (!reported_account_initialized)
+    {
+        account_init(&game.account.account);
+        reported_account_initialized = true;
+    }
     task_poll(&game.task, out);
-    *account = game.account;
-    game.account = (GameAccount){0};
+    account->event = game.account.event;
+    FDS_ASSERT(account_copy(&account->account, &game.account.account), "Could not copy polled game account");
+    account_clear(&game.account.account);
+    game.account.event = GAME_ACCOUNT_NONE;
     fds_mutex_unlock(&game.account_lock);
 }
 
 void game_shutdown(void)
 {
-    if (!game.started)
-        return;
-    task_cancel(&game.task);
-    fds_thread_join(&game.thread, NULL);
-    game.started = false;
+    if (game.started)
+    {
+        task_cancel(&game.task);
+        fds_thread_join(&game.thread, NULL);
+        game.started = false;
+    }
+    if (reported_account_initialized)
+    {
+        fds_mutex_lock(&game.account_lock);
+        account_clear(&game.account.account);
+        game.account.event = GAME_ACCOUNT_NONE;
+        fds_mutex_unlock(&game.account_lock);
+        reported_account_initialized = false;
+    }
+    if (saved_account_initialized)
+    {
+        account_clear(&game.saved);
+        saved_account_initialized = false;
+    }
 }

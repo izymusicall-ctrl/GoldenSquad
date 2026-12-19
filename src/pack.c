@@ -18,6 +18,9 @@ typedef struct
     char *path; // relative to the game folder, '/' separated, owned
     s64 size;
     char sha1[SHA1_HEX_SIZE];
+    FdsFileInfo checked_info;
+    bool has_check;
+    bool download_required;
 } PackFile;
 
 typedef struct
@@ -112,7 +115,28 @@ static void pack_free(Pack *pack)
     *pack = (Pack){0};
 }
 
-static bool pack_parse(SV text, Pack *pack)
+static void pack_file_read_check(PackFile *file, const JsonValue *entry)
+{
+    const JsonValue *check = json_object_get_c(entry, "_goldensquad_check");
+    if (!json_is(check, JSON_OBJECT))
+        return;
+
+    const f64 seconds = json_get_number(check, "modified_sec", -1e12);
+    const f64 nanoseconds = json_get_number(check, "modified_nsec", -1);
+    if (seconds <= -1e11 || seconds >= 1e11 || seconds != (f64)(s64)seconds ||
+        nanoseconds < 0 || nanoseconds >= 1e9 || nanoseconds != (f64)(u32)nanoseconds)
+        return;
+
+    file->checked_info = (FdsFileInfo){
+        .size = (u64)file->size,
+        .modified_sec = (s64)seconds,
+        .modified_nsec = (u32)nanoseconds,
+        .is_file = true,
+    };
+    file->has_check = true;
+}
+
+static bool pack_parse(SV text, Pack *pack, bool read_checks)
 {
     *pack = (Pack){0};
     Json doc = json_parse_sv(text);
@@ -139,6 +163,8 @@ static bool pack_parse(SV text, Pack *pack)
         PackFile *file = &pack->files[pack->count++];
         *file = (PackFile){.path = sv_to_cstr(path), .size = (s64)size};
         memcpy(file->sha1, sha.data, sha.count);
+        if (read_checks)
+            pack_file_read_check(file, entry);
     }
     for (usize i = 0; ok && i < mirror->as.array.count; i++)
     {
@@ -164,6 +190,12 @@ static const PackFile *pack_find(const Pack *pack, const char *path)
         if (!strcmp(pack->files[i].path, path))
             return &pack->files[i];
     return NULL;
+}
+
+static bool file_info_equal(const FdsFileInfo *a, const FdsFileInfo *b)
+{
+    return a->is_file && b->is_file && a->size == b->size &&
+           a->modified_sec == b->modified_sec && a->modified_nsec == b->modified_nsec;
 }
 
 static bool pack_mirrors(const Pack *pack, const char *path)
@@ -210,22 +242,51 @@ static bool file_url(char *out, usize cap, const char *pack_url, const char *pat
     return true;
 }
 
-static bool needs_download(const char *local, const PackFile *file, const Pack *pack, const Pack *installed)
+static bool needs_download(const char *local, PackFile *file, const Pack *pack, const Pack *installed)
 {
-    if (fds_file_exists(local) != 0)
+    FdsFileInfo info;
+    if (fds_file_stat(local, &info) != 0 || !info.is_file)
+    {
+        file->download_required = true;
         return true;
+    }
+
     // A player's own change to a config stays until the pack changes that file.
     const PackFile *before = pack_find(installed, file->path);
     if (!pack_mirrors(pack, file->path) && before && !strcmp(before->sha1, file->sha1))
         return false;
+
+    if (info.size != (u64)file->size)
+    {
+        file->download_required = true;
+        return true;
+    }
+    if (before && !strcmp(before->sha1, file->sha1) && before->has_check &&
+        file_info_equal(&info, &before->checked_info))
+    {
+        file->checked_info = info;
+        file->has_check = true;
+        return false;
+    }
+
     char sha[SHA1_HEX_SIZE];
-    return (s64)fds_get_file_size(local) != file->size || !sha1_file(local, sha) || strcmp(sha, file->sha1) != 0;
+    FdsFileInfo after;
+    if (!sha1_file(local, sha) || strcmp(sha, file->sha1) != 0 ||
+        fds_file_stat(local, &after) != 0 || !file_info_equal(&info, &after))
+    {
+        file->download_required = true;
+        return true;
+    }
+
+    file->checked_info = after;
+    file->has_check = true;
+    return false;
 }
 
 // Lists the files to download. Progress counts bytes: hashing a large mod
 // takes long while an unchanged config is skipped at once, so counting files
 // would stall and then jump.
-static bool plan(const char *url, const char *game_dir, const Pack *pack, const Pack *installed, Downloads *out,
+static bool plan(const char *url, const char *game_dir, Pack *pack, const Pack *installed, Downloads *out,
                  Task *task)
 {
     s64 total = 0;
@@ -236,7 +297,7 @@ static bool plan(const char *url, const char *game_dir, const Pack *pack, const 
     {
         if (task_cancelled(task))
             return false;
-        const PackFile *file = &pack->files[i];
+        PackFile *file = &pack->files[i];
         char local[PATH_CAP], remote[4096];
         if (!files_join(local, sizeof(local), game_dir, file->path) ||
             !file_url(remote, sizeof(remote), url, file->path))
@@ -304,9 +365,68 @@ static void read_installed(const char *state_file, Pack *installed)
     if (fds_file_exists(state_file) != 0 || !fds_read_entire_file(state_file, &text, &size))
         return;
     // A damaged record only means every file gets checked again.
-    if (!pack_parse((SV){.count = size, .data = text}, installed))
+    if (!pack_parse((SV){.count = size, .data = text}, installed, true))
         fds_log(FWARN, "Ignoring damaged %s", state_file);
     fds_free(text);
+}
+
+static void record_downloaded_checks(const char *game_dir, Pack *pack)
+{
+    for (usize i = 0; i < pack->count; i++)
+    {
+        PackFile *file = &pack->files[i];
+        if (!file->download_required)
+            continue;
+
+        char local[PATH_CAP];
+        FdsFileInfo info;
+        if (!files_join(local, sizeof(local), game_dir, file->path) ||
+            fds_file_stat(local, &info) != 0 || !info.is_file || info.size != (u64)file->size)
+        {
+            fds_log(FWARN, "Could not cache verification metadata for %s", file->path);
+            continue;
+        }
+        file->checked_info = info;
+        file->has_check = true;
+    }
+}
+
+static bool save_installed(const char *state_file, SV manifest, const Pack *pack)
+{
+    Json doc = json_parse_sv(manifest);
+    JsonValue *files = doc.ok ? json_object_get(&doc.root, "files") : NULL;
+    if (!json_is(files, JSON_ARRAY) || files->as.array.count != pack->count)
+    {
+        json_free(&doc);
+        return false;
+    }
+
+    for (usize i = 0; i < pack->count; i++)
+    {
+        JsonValue *entry = json_array_at(files, i);
+        if (!json_is(entry, JSON_OBJECT))
+        {
+            json_free(&doc);
+            return false;
+        }
+
+        JsonValue check = json_null();
+        if (pack->files[i].has_check)
+        {
+            check = json_object();
+            json_object_put(&doc, &check, "modified_sec",
+                            json_number((f64)pack->files[i].checked_info.modified_sec));
+            json_object_put(&doc, &check, "modified_nsec",
+                            json_number((f64)pack->files[i].checked_info.modified_nsec));
+        }
+        json_object_put(&doc, entry, "_goldensquad_check", check);
+    }
+
+    SB serialized = json_stringify(&doc.root);
+    const bool ok = doc.ok && fds_file_write_sb(state_file, &serialized) == 0;
+    sb_free(&serialized);
+    json_free(&doc);
+    return ok;
 }
 
 bool pack_info(const char *url, PackInfo *info, Task *task)
@@ -317,7 +437,7 @@ bool pack_info(const char *url, PackInfo *info, Task *task)
     if (!fetch_pack(url, &data, &size, task))
         return false;
     Pack pack;
-    const bool ok = pack_parse((SV){.count = size, .data = data}, &pack);
+    const bool ok = pack_parse((SV){.count = size, .data = data}, &pack, false);
     free(data);
     if (!ok)
         return task_fail(task, "The build's pack.json is damaged");
@@ -343,7 +463,7 @@ bool pack_install(const char *url, const char *game_dir, PackInfo *info, Task *t
     if (!fetch_pack(url, &data, &size, task))
         return false;
     Pack pack, installed;
-    if (!pack_parse((SV){.count = size, .data = data}, &pack))
+    if (!pack_parse((SV){.count = size, .data = data}, &pack, false))
     {
         free(data);
         return task_fail(task, "The build's pack.json is damaged");
@@ -359,8 +479,10 @@ bool pack_install(const char *url, const char *game_dir, PackInfo *info, Task *t
     }
     if (ok)
     {
+        record_downloaded_checks(game_dir, &pack);
         remove_stale(game_dir, &pack, &installed);
-        if (fds_dir_create_all(state_dir) != 0 || !fds_file_write_bytes(state_file, data, size))
+        if (fds_dir_create_all(state_dir) != 0 ||
+            !save_installed(state_file, (SV){.count = size, .data = data}, &pack))
             fds_log(FWARN, "Could not save %s, the next start checks every file again", state_file);
         fds_log(FINFO, "Build up to date in %s: %zu files, %zu downloaded", game_dir, pack.count, needed.count);
         *info = pack.info;
