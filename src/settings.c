@@ -22,13 +22,13 @@ static char *settings_ini_path(void)
 bool settings_default_install_dir(FdsPath *out)
 {
     FDS_ASSERT(out, "Invalid arguments to settings_default_install_dir()");
-    char dir[PATH_CAP];
-    if (!platform_data_dir(dir, sizeof(dir)) || fds_path_parse(out, dir, FDS_PATH_NATIVE) != FDS_PATH_OK)
+
+    if (!fds_path_user_config_dir(out))
     {
         fds_path_free(out);
         return false;
     }
-    fds_path_normalize(out);
+    fds_path_push(out, ".goldensquad");
     return true;
 }
 
@@ -69,9 +69,9 @@ static void load_account(const IniConfig *ini, Account *out)
         server.count >= sizeof(out->server))
         return;
     *out = (Account){0};
-    memcpy(out->name, name.data, name.count);
-    memcpy(out->token, token.data, token.count);
-    memcpy(out->server, server.data, server.count);
+    out->name = sv_to_sb(name);
+    out->server = sv_to_sb(server);
+    out->token = sv_to_sb(token);
 }
 
 void settings_load(App *a)
@@ -130,7 +130,7 @@ void settings_load(App *a)
         fds_free(dir_str);
     }
 
-    load_account(&ini, &a->account);
+    load_account(&ini, a->account);
     ini_free(&ini);
 }
 
@@ -175,11 +175,11 @@ bool settings_save(const App *a)
     fds_free(install_str);
 
     // Never the password: the token stands in for it until the player signs out.
-    if (a->account.name[0])
+    if (a->account->name.count != 0)
     {
-        ini_set(&ini, "Account", "name", a->account.name);
-        ini_set(&ini, "Account", "token", a->account.token);
-        ini_set(&ini, "Account", "server", a->account.server);
+        ini_set(&ini, "Account", "name",   sb_to_temp_cstr(&a->account->name));
+        ini_set(&ini, "Account", "token",  sb_to_temp_cstr(&a->account->token));
+        ini_set(&ini, "Account", "server", sb_to_temp_cstr(&a->account->server));
     }
     else
     {

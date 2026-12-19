@@ -49,10 +49,12 @@ static bool account_failed(GameAccountEvent event, const char *message)
 // accepts it. `account` stays empty for builds without accounts.
 static bool sign_in(const PackInfo *info, Account *account, Task *task)
 {
+    SB tmp = sb_from_cstr(&info->auth);
+    SB tmp2 = sb_from_cstr(&game.player);
     *account = (Account){0};
     if (!info->auth[0])
         return true;
-    if (!game.saved.token[0] || strcmp(game.saved.server, info->auth) != 0 || strcmp(game.saved.name, game.player) != 0)
+    if (!game.saved.token.items[0] || sb_eq(&game.saved.server, &tmp) != 0 || sb_eq(&game.saved.name, &tmp2 ) != 0)
         return account_failed(GAME_ACCOUNT_NEED_PASSWORD, "Sign in to play on this server");
     task_stage(task, "Signing in", 0, false);
     char message[256];

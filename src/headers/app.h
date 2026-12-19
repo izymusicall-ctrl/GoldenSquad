@@ -118,9 +118,9 @@ typedef struct
 // the password; it is only good for `name` on `server`.
 typedef struct
 {
-    char name[NICK_LIMIT + 1];
-    char token[AUTH_TOKEN_SIZE];
-    char server[AUTH_SERVER_CAP];
+    SB name;
+    SB token;
+    SB server;
 } Account;
 
 typedef enum
@@ -246,54 +246,54 @@ typedef struct
 
 typedef struct
 {
-    Assets assets;
-    NewsFeed feed;
-    SB nickname;
-    SB password; // typed for the next sign-in, wiped once it succeeds; never saved
-    Account account; // the saved session, empty name when there is none
-
-    // Account window: signs in, or creates an account; Play then uses the session.
     bool account_window;
     bool signing_in;      // signin.h is asking the server
     bool account_offered; // it opened once at start for a player without a session
     bool registering;     // the "Create account" tab
-    SB password_repeat;   // wiped like `password`
-    char account_error[256];
-    usize selected;
+    bool update_dismissed; // the player chose to keep this version for now
+    bool restart;          // leave the main loop and start the new version
+    bool waiting;
+    bool splash;
+    bool reader;
+    bool modal, picking;
     s32 ram;
+    s32 draft_ram;
+    s32 reader_item;
+    f32 progress;
+    f64 splash_epoch; // when the splash appeared, drives its entrance
+    f64 restart_at;
+    f64 caret_epoch;
+    f64 reader_epoch; // when the current item was opened, drives the text reveal
+    usize selected;
+    Assets *assets;
+    NewsFeed *feed;
+    Account *account; // the saved session, empty name when there is none
+    
+    // Account window: signs in, or creates an account; Play then uses the session.
+    SV settings_error;
+    SB password; // typed for the next sign-in, wiped once it succeeds; never saved
+    SB nickname;
+    SB password_repeat;   // wiped like `password`
+    SB account_error;
+    SB draft_path_text;
     FdsPath install_dir;
 
     // Settings window: edits a draft that only Save applies.
-    bool modal, picking;
-    s32 draft_ram;
     FdsPath draft_dir;
-    SB draft_path_text;
-    const char *settings_error;
-
+    
     // News reader
-    bool reader;
-    s32 reader_item;
-    f64 reader_epoch; // when the current item was opened, drives the text reveal
     Scroll reader_text, reader_items;
-
+    
     // Splash: covers the launcher while it loads and checks for an update.
-    bool splash;
-    f64 splash_epoch; // when the splash appeared, drives its entrance
 
     // Self update
-    UpdateStatus update;
-    bool update_dismissed; // the player chose to keep this version for now
-    bool restart;          // leave the main loop and start the new version
-    f64 restart_at;
+    UpdateStatus *update;
 
     EditField editing;
-    bool waiting;
     Control held;
     LauncherState state;
-    TaskStatus task;
-    f32 progress;
-    f64 caret_epoch;
-    Animation anim;
+    TaskStatus *task;
+    Animation *anim;
 } App;
 
 

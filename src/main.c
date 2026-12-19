@@ -40,8 +40,8 @@ bool app_init(App *a)
     
     SetExitKey(KEY_NULL);
     SetTargetFPS(FPS);
-    assets_load(&a->assets);
-    news_load(&a->feed, NEWS_DIR);
+    assets_load(a->assets);
+    news_load(a->feed, NEWS_DIR);
     
     updater_start(GetApplicationDirectory());
     a->splash = true;
@@ -65,8 +65,8 @@ void app_shutdown(App *a)
     signin_shutdown();
     auth_shutdown();
     updater_shutdown();
-    news_unload(&a->feed);
-    assets_unload(&a->assets);
+    news_unload(a->feed);
+    assets_unload(a->assets);
     CloseWindow();
 }
 int main(void)
@@ -74,9 +74,10 @@ int main(void)
     App a zeroe;
     if (!app_init(&a))
         return 1;
-
+    // FixedArena *arena = temp_arena_get();
     while (!WindowShouldClose() && !a.restart)
     {
+        temp_arena_reset();
         Layout l = layout_make(GetScreenWidth(), GetScreenHeight());
         bool active = app_update(&a, &l, fminf(GetFrameTime(), 0.05f));
         if (IsWindowHidden())

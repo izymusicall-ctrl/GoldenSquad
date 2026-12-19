@@ -139,6 +139,7 @@ static bool fetch(Worker *worker, FdsHttpContext *http, usize index)
     if (response.result != FDS_HTTP_OK)
     {
         fds_atomic_store_s32(&batch->failed, 1);
+        fds_log(FERROR, "{s}", fds_http_result_string(response.result));
         return task_fail(batch->task, "Could not download %s: %s", file_name(d->path),
                          response.error[0] ? response.error : fds_http_result_string(response.result));
     }

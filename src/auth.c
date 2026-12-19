@@ -14,8 +14,8 @@ void auth_wipe(void *data, usize size)
 {
     FDS_ASSERT(data || size == 0, "Invalid arguments to auth_wipe()");
     volatile u8 *bytes = data;
-    for (usize i = 0; i < size; i++)
-        bytes[i] = 0;
+    
+    memset(data, 0, size);
 }
 
 static void copy_sv(char *dst, usize cap, SV sv)

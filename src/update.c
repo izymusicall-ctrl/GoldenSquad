@@ -38,7 +38,7 @@ bool update_window_visible(const App *a)
 {
     if (a->update_dismissed)
         return false;
-    switch (a->update.stage)
+    switch (a->update->stage)
     {
     case UPDATE_IDLE:
     case UPDATE_DISABLED:
@@ -52,7 +52,7 @@ bool update_window_visible(const App *a)
         return true;
     case UPDATE_FAILED:
         // A failed check (offline, GitHub down) stays quiet; a failed update does not.
-        return a->update.latest[0] != '\0';
+        return a->update->latest[0] != '\0';
     default:
         return false;
     }
@@ -60,18 +60,22 @@ bool update_window_visible(const App *a)
 
 bool update_checked(const App *a)
 {
-    return a->update.stage != UPDATE_IDLE && a->update.stage != UPDATE_CHECKING;
+    return a->update->stage != UPDATE_IDLE && a->update->stage != UPDATE_CHECKING;
 }
 
+//TODO: refactor 
 bool app_signed_in(const App *a)
 {
-    return a->account.name[0] && a->nickname.items && !strcmp(a->account.name, a->nickname.items);
+    return a->account->name.items &&
+           a->account->name.items[0] &&
+           a->nickname.items &&
+           !sb_eq(&a->account->name, &a->nickname);
 }
 
 static UiLayer top_layer(const App *a)
 {
-    if (a->splash || a->anim.open < 1) return LAYER_SPLASH;
-    if (a->splash || a->anim.open < 1) return LAYER_SPLASH;
+    if (a->splash || a->anim->open < 1) return LAYER_SPLASH;
+    if (a->splash || a->anim->open < 1) return LAYER_SPLASH;
     if (update_window_visible(a)) return LAYER_UPDATE;
     if (a->reader) return LAYER_READER;
     if (a->account_window) return LAYER_ACCOUNT;
@@ -88,7 +92,7 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
         return NONE;
     case LAYER_UPDATE:
     {
-        if (a->update.stage != UPDATE_FAILED)
+        if (a->update->stage != UPDATE_FAILED)
             return NONE;
         if (CheckCollisionPointRec(mouse, l->update_retry))
             return UPDATE_RETRY;
@@ -102,7 +106,7 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
             return READER_CLOSE;
         if (!CheckCollisionPointRec(mouse, l->reader_list))
             return NONE;
-        for (s32 i = 0; i < a->feed.count; i++)
+        for (s32 i = 0; i < a->feed->count; i++)
             if (CheckCollisionPointRec(mouse, reader_item_rect(l, i, a->reader_items.offset)))
                 return (Control)(READER_ITEM_FIRST + i);
         return NONE;
@@ -158,7 +162,7 @@ static Control target_at(const App *a, const Layout *l, Vector2 mouse)
     for (s32 i = 0; i < BUILD_COUNT; i++)
         if (CheckCollisionPointRec(mouse, l->builds[i]))
             return (Control)(BUILD_FIRST + i);
-    for (s32 i = 0; i < NEWS_COUNT && i < a->feed.count; i++)
+    for (s32 i = 0; i < NEWS_COUNT && i < a->feed->count; i++)
         if (CheckCollisionPointRec(mouse, l->news[i]))
             return (Control)(NEWS_FIRST + i);
     return NONE;
@@ -232,20 +236,23 @@ static void open_account(App *a, bool registering, const char *error)
 {
     a->account_window = true;
     a->registering = registering;
-    snprintf(a->account_error, sizeof(a->account_error), "%s", error ? error : "");
+
+    a->account_error.count = 0;
+    sb_append(&a->account_error, error ? error : "");
+    
     start_editing(a, a->nickname.count >= 3 ? EDIT_PASSWORD : EDIT_NICK);
 }
 
 static bool same_account(const Account *x, const Account *y)
 {
-    return !strcmp(x->name, y->name) && !strcmp(x->token, y->token) && !strcmp(x->server, y->server);
+    return !sb_eq(&x->name, &y->name) && !sb_eq(&x->token, &y->token) && !sb_eq(&x->server, &y->server);
 }
 
 // Ends the saved session: the server revokes the token in the background and
 // the next Play asks for the password again.
 static void sign_out(App *a)
 {
-    auth_logout_start(&a->account);
+    auth_logout_start(a->account);
     auth_wipe(&a->account, sizeof(a->account));
     settings_save(a);
     if (a->state == NEED_PASSWORD)
@@ -267,14 +274,15 @@ static void follow_account(App *a, const GameAccount *account)
         if (a->editing == EDIT_PASSWORD || a->editing == EDIT_REPEAT)
             a->editing = EDIT_NONE;
         // The server spells the name its own way, the launcher follows it.
-        if (strcmp(sb_to_cstr(&a->nickname), account->account.name) != 0)
+        if (sb_eq(&a->nickname, &account->account.name) != 0)
         {
             sb_free(&a->nickname);
-            a->nickname = sb_from_cstr(account->account.name);
+            a->nickname = account->account.name;
         }
-        if (!same_account(&a->account, &account->account))
+        if (!same_account(a->account, &account->account))
         {
-            a->account = account->account;
+            //TOD: copy each sb to account from account
+            // a->account = account->account;
             settings_save(a);
         }
         return;
@@ -286,7 +294,7 @@ static void follow_account(App *a, const GameAccount *account)
             settings_save(a);
         }
         a->state = NEED_PASSWORD;
-        open_account(a, false, a->task.error);
+        open_account(a, false, a->task->error);
         return;
     }
 }
@@ -330,19 +338,19 @@ static bool set_draft_path(App *a, const FdsPath *path)
 
 static void open_news(App *a, s32 index)
 {
-    FDS_ASSERT(index >= 0 && index < a->feed.count, "News index out of range");
+    FDS_ASSERT(index >= 0 && index < a->feed->count, "News index out of range");
     a->reader_item = index;
     // While the reader is still unfolding, hold the text back until it is open.
-    a->reader_epoch = GetTime() + (a->anim.reader < 1 ? 0.45 * (f64)(1 - a->anim.reader) : 0);
+    a->reader_epoch = GetTime() + (a->anim->reader < 1 ? 0.45 * (f64)(1 - a->anim->reader) : 0);
     a->reader_text = (Scroll){0};
 }
 
 static void save_settings(App *a)
 {
     FdsPath install_dir zeroe;
-    if (!parse_install_path(sb_to_cstr(&a->draft_path_text), &install_dir))
+    if (!parse_install_path(sb_to_temp_cstr(&a->draft_path_text), &install_dir))
     {
-        a->settings_error = "Enter a valid absolute path";
+        a->settings_error = SV("Enter a valid absolute path");
         start_editing(a, EDIT_PATH);
         return;
     }
@@ -351,14 +359,14 @@ static void save_settings(App *a)
     if (!dir)
     {
         fds_path_free(&install_dir);
-        a->settings_error = "Enter a valid absolute path";
+        a->settings_error = SV("Enter a valid absolute path");
         start_editing(a, EDIT_PATH);
         return;
     }
 
     if (fds_dir_create_all(dir) != 0)
     {
-        a->settings_error = "Cannot create this folder, pick another one";
+        a->settings_error = SV("Cannot create this folder, pick another one");
         fds_free(dir);
         fds_path_free(&install_dir);
         return;
@@ -375,7 +383,7 @@ static void save_settings(App *a)
     fds_free(dir);
     if (error)
     {
-        a->settings_error = error;
+        a->settings_error = sv_from_cstr(error);
         fds_path_free(&install_dir);
         return;
     }
@@ -393,11 +401,11 @@ static void save_settings(App *a)
 static void follow_game(App *a)
 {
     GameAccount account;
-    game_poll(&a->task, &account);
+    game_poll(a->task, &account);
     // No total means a step whose length is unknown, shown as a spinner.
-    a->progress = a->task.total > 0 ? fminf(1, (f32)a->task.done / (f32)a->task.total) : -1;
-    const bool ended = a->task.state == TASK_DONE || a->task.state == TASK_FAILED;
-    if (a->task.state == TASK_PLAYING && a->state != PLAYING)
+    a->progress = a->task->total > 0 ? fminf(1, (f32)a->task->done / (f32)a->task->total) : -1;
+    const bool ended = a->task->state == TASK_DONE || a->task->state == TASK_FAILED;
+    if (a->task->state == TASK_PLAYING && a->state != PLAYING)
     {
         a->state = PLAYING;
         a->progress = 0;
@@ -410,7 +418,7 @@ static void follow_game(App *a)
             ClearWindowState(FLAG_WINDOW_HIDDEN);
             SetWindowFocused();
         }
-        a->state = a->task.state == TASK_DONE ? READY : LAUNCH_FAILED;
+        a->state = a->task->state == TASK_DONE ? READY : LAUNCH_FAILED;
         a->progress = 0;
     }
     // After the state: a start that needs the password ends in NEED_PASSWORD.
@@ -431,10 +439,10 @@ static void play(App *a)
     if (!root)
     {
         a->state = LAUNCH_FAILED;
-        snprintf(a->task.error, sizeof(a->task.error), "Choose an install folder in the settings");
+        snprintf(a->task->error, sizeof(a->task->error), "Choose an install folder in the settings");
         return;
     }
-    game_start(build->pack, root, build->id, sb_to_cstr(&a->nickname), app_signed_in(a) ? &a->account : NULL,
+    game_start(build->pack, root, build->id, sb_to_temp_cstr(&a->nickname), app_signed_in(a) ? a->account : NULL,
                a->ram);
     fds_free(root);
     a->state = PREPARING;
@@ -476,7 +484,7 @@ static void submit_account(App *a)
         error = "The password needs at least 6 characters";
         fix = EDIT_PASSWORD;
     }
-    else if (a->registering && strcmp(sb_to_cstr(&a->password), sb_to_cstr(&a->password_repeat)) != 0)
+    else if (a->registering && strcmp(sb_to_temp_cstr(&a->password), sb_to_temp_cstr(&a->password_repeat)) != 0)
     {
         error = "The passwords do not match, type the second one again";
         auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
@@ -487,15 +495,16 @@ static void submit_account(App *a)
         error = "No build has a server with accounts yet";
     if (error)
     {
-        snprintf(a->account_error, sizeof(a->account_error), "%s", error);
+        //TODO: refactor
+        sb_append(&a->account_error, error);
         if (fix != EDIT_NONE)
             start_editing(a, fix);
         return;
     }
-    signin_start(pack, sb_to_cstr(&a->nickname), sb_to_cstr(&a->password), a->registering);
+    signin_start(pack, sb_to_temp_cstr(&a->nickname), sb_to_temp_cstr(&a->password), a->registering);
     auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
     a->password_repeat.count = 0;
-    a->account_error[0] = '\0';
+    a->account_error.count = 0;
     a->editing = EDIT_NONE;
     a->signing_in = true;
 }
@@ -512,15 +521,16 @@ static void follow_sign_in(App *a)
     clear_password(a);
     if (result.state == TASK_FAILED)
     {
-        snprintf(a->account_error, sizeof(a->account_error), "%s", result.error);
+        sb_append(&a->account_error, result.error);
         if (a->account_window)
             start_editing(a, EDIT_PASSWORD);
         return;
     }
     // The server's spelling of the name is the one the game must use.
     sb_free(&a->nickname);
-    a->nickname = sb_from_cstr(result.account.name);
-    a->account = result.account;
+    a->nickname = sb_clone(&result.account.name);
+    //TODO: implement this
+    //a->account = result.account;
     auth_wipe(&result.account, sizeof(result.account));
     a->account_window = false;
     a->editing = EDIT_NONE;
@@ -580,7 +590,7 @@ static void activate(App *a, Control c)
     else if ((c == ACCOUNT_LOGIN_TAB || c == ACCOUNT_REGISTER_TAB) && !a->signing_in)
     {
         a->registering = c == ACCOUNT_REGISTER_TAB;
-        a->account_error[0] = '\0';
+        a->account_error.count = 0;
     }
     else if (c == ACCOUNT_SUBMIT)
     {
@@ -591,44 +601,44 @@ static void activate(App *a, Control c)
         a->modal = true;
         a->draft_ram = a->ram;
         a->settings_error = set_draft_path(a, &a->install_dir)
-                                ? NULL
-                                : "Could not load the install location";
-        a->anim.ram = (f32)(a->ram - RAM_MIN) / (RAM_MAX - RAM_MIN);
+                                ? SV_NULL
+                                : SV("Could not load the install location");
+        a->anim->ram = (f32)(a->ram - RAM_MIN) / (RAM_MAX - RAM_MIN);
     }
     else if (c == PATH)
     {
-        a->settings_error = NULL;
+        a->settings_error.count = 0;
         start_editing(a, EDIT_PATH);
     }
     else if (c == BROWSE)
     {
-        a->settings_error = NULL;
+        a->settings_error.count = 0;
         a->editing = EDIT_NONE;
         FdsPath path zeroe;
         if (!parse_install_path(sb_to_cstr(&a->draft_path_text), &path))
         {
-            a->settings_error = "Enter a valid absolute path before browsing";
+            a->settings_error = SV("Enter a valid absolute path before browsing");
             return;
         }
         bool copied = set_draft_path(a, &path);
         fds_path_free(&path);
         if (!copied)
         {
-            a->settings_error = "Could not load the install location";
+            a->settings_error = SV("Could not load the install location");
             return;
         }
         a->picking = folder_picker_begin(&a->draft_dir);
     }
     else if (c == PATH_RESET)
     {
-        a->settings_error = NULL;
+        a->settings_error.count = 0;
         FdsPath path zeroe;
         if (!settings_default_install_dir(&path))
-            a->settings_error = "No default folder on this system, enter one";
+            a->settings_error = SV("No default folder on this system, enter one");
         else
         {
             if (!set_draft_path(a, &path))
-                a->settings_error = "Could not load the default install location";
+                a->settings_error = SV("Could not load the default install location");
             fds_path_free(&path);
         }
     }
@@ -662,17 +672,17 @@ static void poll_folder_picker(App *a)
     {
         FdsPath path zeroe;
         if (!parse_install_path(chosen, &path))
-            a->settings_error = "The selected folder is not a valid absolute path";
+            a->settings_error = SV("The selected folder is not a valid absolute path");
         else
         {
             if (!set_draft_path(a, &path))
-                a->settings_error = "Could not load the selected folder";
+                a->settings_error = SV("Could not load the selected folder");
             fds_path_free(&path);
         }
     }
     if (result == PICK_UNAVAILABLE && a->modal)
     {
-        a->settings_error = "No folder dialog found (install zenity or kdialog), so type the path instead";
+        a->settings_error = SV("No folder dialog found (install zenity or kdialog), so type the path instead");
         start_editing(a, EDIT_PATH);
     }
 }
@@ -716,7 +726,7 @@ static bool update_splash(App *a, f32 dt)
             a->splash = false;
         return true;
     }
-    return step_toward(&a->anim.open, 1, dt, theme.splash_open);
+    return step_toward(&a->anim->open, 1, dt, theme.splash_open);
 }
 
 static void scroll_by(Scroll *s, f32 wheel, f32 content, f32 view)
@@ -733,10 +743,10 @@ static void update_reader_scroll(App *a, const Layout *l, Vector2 mouse)
     if (wheel == 0)
         return;
     if (CheckCollisionPointRec(mouse, l->reader_list))
-        scroll_by(&a->reader_items, wheel, reader_items_height(a->feed.count), l->reader_list.height);
+        scroll_by(&a->reader_items, wheel, reader_items_height(a->feed->count), l->reader_list.height);
     else if (CheckCollisionPointRec(mouse, l->reader_body))
     {
-        f32 content = news_article_height(&a->assets, &a->feed.items[a->reader_item], l->reader_body.width);
+        f32 content = news_article_height(a->assets, &a->feed->items[a->reader_item], l->reader_body.width);
         scroll_by(&a->reader_text, wheel, content, l->reader_body.height);
     }
 }
@@ -745,12 +755,12 @@ bool app_update(App *a, const Layout *l, f32 dt)
 {
     Vector2 mouse = GetMousePosition();
     bool focused = IsWindowFocused();
-    updater_poll(&a->update);
+    updater_poll(a->update);
     Control hover = focused ? target_at(a, l, mouse) : NONE;
     poll_folder_picker(a);
 
     // Give the player a moment to read "Restarting" before the new version starts.
-    if (a->update.stage == UPDATE_RESTART && !a->update_dismissed)
+    if (a->update->stage == UPDATE_RESTART && !a->update_dismissed)
     {
         if (a->restart_at == 0)
             a->restart_at = GetTime() + 1.2;
@@ -852,7 +862,7 @@ bool app_update(App *a, const Layout *l, f32 dt)
     // The splash coin keeps spinning even in the background: the splash is short.
     bool moving = update_splash(a, dt);
     if (focused || moving)
-        a->anim.coin = fmodf(a->anim.coin + dt * theme.coin_speed, 2 * PI);
+        a->anim->coin = fmodf(a->anim->coin + dt * theme.coin_speed, 2 * PI);
     moving = moving || focused;
 
     // A player without a session is asked once, as soon as the launcher shows.
@@ -868,26 +878,26 @@ bool app_update(App *a, const Layout *l, f32 dt)
     {
         if (layer_of((Control)i) != layer)
         {
-            a->anim.hover[i] = 0;
+            a->anim->hover[i] = 0;
             continue;
         }
         bool editing = (i == ACCOUNT_NICK && a->editing == EDIT_NICK) ||
                        (i == ACCOUNT_PASSWORD && a->editing == EDIT_PASSWORD) ||
                        (i == ACCOUNT_REPEAT && a->editing == EDIT_REPEAT) || (i == PATH && a->editing == EDIT_PATH);
         f32 target = (hover == (Control)i || editing) ? 1 : 0;
-        if (approach(&a->anim.hover[i], target, dt))
+        if (approach(&a->anim->hover[i], target, dt))
             moving = true;
     }
-    if (approach(&a->anim.press, a->held == PLAY ? 1 : 0, dt))
+    if (approach(&a->anim->press, a->held == PLAY ? 1 : 0, dt))
         moving = true;
-    if (a->modal && approach(&a->anim.ram, (f32)(a->draft_ram - RAM_MIN) / (RAM_MAX - RAM_MIN), dt))
+    if (a->modal && approach(&a->anim->ram, (f32)(a->draft_ram - RAM_MIN) / (RAM_MAX - RAM_MIN), dt))
         moving = true;
-    if (step_toward(&a->anim.reader, a->reader ? 1 : 0, dt, a->reader ? 0.55f : 0.3f))
+    if (step_toward(&a->anim->reader, a->reader ? 1 : 0, dt, a->reader ? 0.55f : 0.3f))
         moving = true;
     if (approach(&a->reader_text.offset, a->reader_text.target, dt))
         moving = true;
     if (approach(&a->reader_items.offset, a->reader_items.target, dt))
         moving = true;
-    const bool updating = a->update.stage == UPDATE_CHECKING || update_window_visible(a);
+    const bool updating = a->update->stage == UPDATE_CHECKING || update_window_visible(a);
     return moving || updating || a->editing != EDIT_NONE || a->picking || a->state == PREPARING || a->signing_in;
 }
