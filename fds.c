@@ -38,10 +38,7 @@
 // Linux branch are maintain by izymusicall-ctrl
 
 // TODO: embedding git hash and compiler version in the binary
-static bool sb_equals(const SB *a, const SB *b)
-{
-    return a->count == b->count && memcmp(a->items, b->items, a->count) == 0;
-}
+
 s32 fds_needs_rebuild_sv(SV output_path, SV input_path)
 {
     if (!output_path.data || output_path.count == 0 || !input_path.data ||
@@ -100,6 +97,7 @@ typedef struct
     bool force_rebuild;
     bool is_build_successful;
     bool package;
+    s32 amount_of_separate_compilers;
     SV build_type;
     SV compiler;
     Version ver;
@@ -317,7 +315,7 @@ bool write_version_header(Config *config)
     sb_appendf(&version_file, "%d.%d.%d", ver.major, ver.minor, ver.patch);
 
     fds_file_read_to_sb("build/version.h", &current);
-    if (!sb_equals(&current, &header))
+    if (!sb_eq(&current, &header))
     {
         if (fds_file_write_sb("build/version.h", &header) != 0 ||
             fds_file_write_sb("build/VERSION", &version_file) != 0)
@@ -419,13 +417,13 @@ void link_executable(Config *config, FdsCmd *cmd, Sources *sources)
     }
 }
 
-void build_incremental(Config *config, FdsCmd *cmd, FdsProcsPool *pool, Sources *sources, da_SV *headers)
+bool build_incremental(Config *config, FdsCmd *cmd, FdsProcsPool *pool, Sources *sources, da_SV *headers)
 {
     if (fds_dir_create_all("build") != 0)
     {
         fds_log(FERROR, "Could not create build directory");
         config->is_build_successful = false;
-        return;
+        return false;
     }
 
 
@@ -476,8 +474,9 @@ void build_incremental(Config *config, FdsCmd *cmd, FdsProcsPool *pool, Sources 
 
     if (!config->is_build_successful)
     {
-        return;
+        return false;
     }
+    return true;
 }
 
 
@@ -502,6 +501,7 @@ int main(int argc, char **argv)
     flagset_bool(f, &config.run_program_after_build, "run", false,
                  "When provided automatically start program after build.");
     flagset_bool(f, &config.no_sanitaze, "no_sanitaze", false, "Disable Asan.");
+    flagset_int(f, &config.amount_of_separate_compilers, "j", 3, "Set the max amount of separate compilers running.");
     flagset_bool(f, &config.force_rebuild, "force", false,
                  "Force rebuild everything");
     flagset_bool(f, &config.package, "package", false,
@@ -523,7 +523,7 @@ int main(int argc, char **argv)
 
     ini_free(&ini);
 
-    if(!fds_procs_pool_init(&pool, 3))
+    if(!fds_procs_pool_init(&pool, config.amount_of_separate_compilers))
     {
         fds_log(FERROR, "Could not init procs pool");
         return 1;
@@ -599,11 +599,14 @@ int main(int argc, char **argv)
     precompile_header(&config, &cmd, &pool);
 
     f64 start = fds_time_now();
-    build_incremental(&config, &cmd, &pool, &sources, &headers);
+    if(build_incremental(&config, &cmd, &pool, &sources, &headers))
+    {
+
+        link_executable(&config, &cmd, &sources);
+    }
     f64 build_time = fds_time_now() - start;
-    
-    link_executable(&config, &cmd, &sources);
     fds_log(FINFO, "Build took: %.5fs", build_time);
+    
 
     // clang -std=c23 -fsanitize=address -x c-header src/pch.h
 
