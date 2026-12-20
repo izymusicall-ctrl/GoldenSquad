@@ -2,7 +2,7 @@
 #include "download.h"
 #include "version.h"
 #include "fds_ext_http.h"
-#include "json/json.h"
+#include "FdsJson/fds_json.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,16 +63,16 @@ static void copy_sv(char *out, usize cap, SV sv)
 // JSON files
 // ================================================================================================================
 
-static bool parse_json(SV text, const char *what, Json *out, Task *task)
+static bool parse_json(SV text, const char *what, FdsJson *out, Task *task)
 {
-    *out = json_parse_sv(text);
+    *out = fds_json_parse_sv(text);
     if (out->ok)
         return true;
-    json_free(out);
+    fds_json_free(out);
     return task_fail(task, "%s is damaged", what);
 }
 
-static bool read_json(const char *path, const char *what, Json *out, Task *task)
+static bool read_json(const char *path, const char *what, FdsJson *out, Task *task)
 {
     char *text = NULL;
     usize size = 0;
@@ -86,7 +86,7 @@ static bool read_json(const char *path, const char *what, Json *out, Task *task)
 // Reads JSON from `url` and keeps a copy at `cache`. A copy whose SHA-1 is
 // `sha1` is used without asking the network at all, and without network any
 // copy is used, so an installed game still starts offline.
-static bool load_json(const char *url, const char *sha1, const char *cache, const char *what, Json *out, Task *task)
+static bool load_json(const char *url, const char *sha1, const char *cache, const char *what, FdsJson *out, Task *task)
 {
     const bool cached = fds_file_exists(cache) == 0;
     char sha[SHA1_HEX_SIZE];
@@ -143,32 +143,32 @@ static bool load_json(const char *url, const char *sha1, const char *cache, cons
 // A rule applies to an operating system, or to an optional feature such as
 // demo mode or a custom window size. The launcher runs on x86-64 and turns no
 // feature on, so rules naming an architecture or a feature never match.
-static bool rule_matches(const JsonValue *rule)
+static bool rule_matches(const FdsJsonValue *rule)
 {
-    const JsonValue *os = json_object_get_c(rule, "os");
-    if (json_is(os, JSON_OBJECT))
+    const FdsJsonValue *os = fds_json_object_get_c(rule, "os");
+    if (fds_json_is(os, FDS_JSON_OBJECT))
     {
-        const SV name = json_get_string(os, "name", "");
+        const SV name = fds_json_get_string(os, "name", "");
         if (name.count > 0 && !sv_eq(name, SV(OS_NAME)))
             return false;
-        if (json_get_string(os, "arch", "").count > 0)
+        if (fds_json_get_string(os, "arch", "").count > 0)
             return false;
     }
-    const JsonValue *features = json_object_get_c(rule, "features");
-    return !json_is(features, JSON_OBJECT) || features->as.object.count == 0;
+    const FdsJsonValue *features = fds_json_object_get_c(rule, "features");
+    return !fds_json_is(features, FDS_JSON_OBJECT) || features->as.object.count == 0;
 }
 
-static bool rules_allow(const JsonValue *item)
+static bool rules_allow(const FdsJsonValue *item)
 {
-    const JsonValue *rules = json_object_get_c(item, "rules");
-    if (!json_is(rules, JSON_ARRAY))
+    const FdsJsonValue *rules = fds_json_object_get_c(item, "rules");
+    if (!fds_json_is(rules, FDS_JSON_ARRAY))
         return true;
     bool allowed = false;
     for (usize i = 0; i < rules->as.array.count; i++)
     {
-        const JsonValue *rule = json_array_at_c(rules, i);
+        const FdsJsonValue *rule = fds_json_array_at_c(rules, i);
         if (rule_matches(rule))
-            allowed = sv_eq(json_get_string(rule, "action", ""), SV("allow"));
+            allowed = sv_eq(fds_json_get_string(rule, "action", ""), SV("allow"));
     }
     return allowed;
 }
@@ -205,28 +205,28 @@ static bool contains(const StringArray *list, const char *item)
 // Adds the libraries `version` needs on this system. With `downloads` set,
 // queues those that can be downloaded; with `classpath` set, appends each
 // library unless an earlier one has the same key.
-static bool add_libraries(const Dirs *d, const JsonValue *version, Downloads *downloads, StringArray *keys,
+static bool add_libraries(const Dirs *d, const FdsJsonValue *version, Downloads *downloads, StringArray *keys,
                           StringArray *classpath, Task *task)
 {
-    const JsonValue *libraries = json_object_get_c(version, "libraries");
-    for (usize i = 0; json_is(libraries, JSON_ARRAY) && i < libraries->as.array.count; i++)
+    const FdsJsonValue *libraries = fds_json_object_get_c(version, "libraries");
+    for (usize i = 0; fds_json_is(libraries, FDS_JSON_ARRAY) && i < libraries->as.array.count; i++)
     {
-        const JsonValue *library = json_array_at_c(libraries, i);
-        const JsonValue *download_info = json_object_get_c(library, "downloads");
-        const JsonValue *artifact =
-            json_is(download_info, JSON_OBJECT) ? json_object_get_c(download_info, "artifact") : NULL;
-        if (!rules_allow(library) || !json_is(artifact, JSON_OBJECT))
+        const FdsJsonValue *library = fds_json_array_at_c(libraries, i);
+        const FdsJsonValue *download_info = fds_json_object_get_c(library, "downloads");
+        const FdsJsonValue *artifact =
+            fds_json_is(download_info, FDS_JSON_OBJECT) ? fds_json_object_get_c(download_info, "artifact") : NULL;
+        if (!rules_allow(library) || !fds_json_is(artifact, FDS_JSON_OBJECT))
             continue;
-        const SV path = json_get_string(artifact, "path", "");
-        const SV url = json_get_string(artifact, "url", "");
+        const SV path = fds_json_get_string(artifact, "path", "");
+        const SV url = fds_json_get_string(artifact, "url", "");
         char file[PATH_CAP], link[2048], sha1[SHA1_HEX_SIZE], key[256];
         if (!pathf(file, sizeof(file), "%s/libraries/%.*s", d->shared, (s32)path.count, path.data))
             return task_fail(task, "The install folder path is too long");
         copy_sv(link, sizeof(link), url);
-        copy_sv(sha1, sizeof(sha1), json_get_string(artifact, "sha1", ""));
+        copy_sv(sha1, sizeof(sha1), fds_json_get_string(artifact, "sha1", ""));
         if (downloads && url.count > 0)
-            downloads_add(downloads, link, file, (s64)json_get_number(artifact, "size", -1), sha1, false);
-        library_key(key, sizeof(key), json_get_string(library, "name", ""));
+            downloads_add(downloads, link, file, (s64)fds_json_get_number(artifact, "size", -1), sha1, false);
+        library_key(key, sizeof(key), fds_json_get_string(library, "name", ""));
         if (classpath && !contains(keys, key))
         {
             sa_push(keys, key);
@@ -236,7 +236,7 @@ static bool add_libraries(const Dirs *d, const JsonValue *version, Downloads *do
     return true;
 }
 
-static bool load_version(const Dirs *d, const char *id, Json *out, Task *task)
+static bool load_version(const Dirs *d, const char *id, FdsJson *out, Task *task)
 {
     char path[PATH_CAP];
     if (!pathf(path, sizeof(path), "%s/versions/%s/%s.json", d->shared, id, id))
@@ -257,10 +257,10 @@ static bool download_missing(const Dirs *d, Downloads *downloads, const char *st
 // Java
 // ================================================================================================================
 
-static void java_component(const JsonValue *version, char *out, usize cap)
+static void java_component(const FdsJsonValue *version, char *out, usize cap)
 {
-    const JsonValue *java = json_object_get_c(version, "javaVersion");
-    copy_sv(out, cap, json_get_string(java, "component", "java-runtime-delta"));
+    const FdsJsonValue *java = fds_json_object_get_c(version, "javaVersion");
+    copy_sv(out, cap, fds_json_get_string(java, "component", "java-runtime-delta"));
 }
 
 static bool java_path(const Dirs *d, const char *component, char *out, usize cap)
@@ -273,98 +273,98 @@ static bool queue_java(const Dirs *d, const char *component, Downloads *download
     char cache[PATH_CAP], manifest_url[1024], manifest_sha1[SHA1_HEX_SIZE];
     if (!pathf(cache, sizeof(cache), "%s/java-runtimes.json", d->runtime))
         return task_fail(task, "The install folder path is too long");
-    Json list;
+    FdsJson list;
     if (!load_json(JAVA_LIST, NULL, cache, "the Java list", &list, task))
         return false;
-    const JsonValue *platform = json_object_get_c(&list.root, JAVA_PLATFORM);
-    const JsonValue *releases = json_is(platform, JSON_OBJECT) ? json_object_get_c(platform, component) : NULL;
-    const JsonValue *release = json_is(releases, JSON_ARRAY) ? json_array_at_c(releases, 0) : NULL;
-    const JsonValue *manifest = json_is(release, JSON_OBJECT) ? json_object_get_c(release, "manifest") : NULL;
-    copy_sv(manifest_url, sizeof(manifest_url), json_get_string(manifest, "url", ""));
-    copy_sv(manifest_sha1, sizeof(manifest_sha1), json_get_string(manifest, "sha1", ""));
-    json_free(&list);
+    const FdsJsonValue *platform = fds_json_object_get_c(&list.root, JAVA_PLATFORM);
+    const FdsJsonValue *releases = fds_json_is(platform, FDS_JSON_OBJECT) ? fds_json_object_get_c(platform, component) : NULL;
+    const FdsJsonValue *release = fds_json_is(releases, FDS_JSON_ARRAY) ? fds_json_array_at_c(releases, 0) : NULL;
+    const FdsJsonValue *manifest = fds_json_is(release, FDS_JSON_OBJECT) ? fds_json_object_get_c(release, "manifest") : NULL;
+    copy_sv(manifest_url, sizeof(manifest_url), fds_json_get_string(manifest, "url", ""));
+    copy_sv(manifest_sha1, sizeof(manifest_sha1), fds_json_get_string(manifest, "sha1", ""));
+    fds_json_free(&list);
     if (!manifest_url[0])
         return task_fail(task, "Mojang offers no Java %s for this system", component);
 
-    Json files;
+    FdsJson files;
     if (!pathf(cache, sizeof(cache), "%s/%s.json", d->runtime, component) ||
         !load_json(manifest_url, manifest_sha1, cache, "the Java file list", &files, task))
         return false;
-    const JsonValue *entries = json_object_get_c(&files.root, "files");
-    bool ok = json_is(entries, JSON_OBJECT);
+    const FdsJsonValue *entries = fds_json_object_get_c(&files.root, "files");
+    bool ok = fds_json_is(entries, FDS_JSON_OBJECT);
     for (usize i = 0; ok && i < entries->as.object.count; i++)
     {
         // Directories come with their files; the links only point at license texts.
-        const JsonMember *entry = &entries->as.object.items[i];
-        if (!sv_eq(json_get_string(&entry->value, "type", ""), SV("file")))
+        const FdsJsonMember *entry = &entries->as.object.items[i];
+        if (!sv_eq(fds_json_get_string(&entry->value, "type", ""), SV("file")))
             continue;
-        const JsonValue *download_info = json_object_get_c(&entry->value, "downloads");
-        const JsonValue *raw = json_is(download_info, JSON_OBJECT) ? json_object_get_c(download_info, "raw") : NULL;
+        const FdsJsonValue *download_info = fds_json_object_get_c(&entry->value, "downloads");
+        const FdsJsonValue *raw = fds_json_is(download_info, FDS_JSON_OBJECT) ? fds_json_object_get_c(download_info, "raw") : NULL;
         char file[PATH_CAP], url[1024], sha1[SHA1_HEX_SIZE];
         ok = pathf(file, sizeof(file), "%s/%s/%.*s", d->runtime, component, (s32)entry->key.count, entry->key.data);
-        copy_sv(url, sizeof(url), json_get_string(raw, "url", ""));
-        copy_sv(sha1, sizeof(sha1), json_get_string(raw, "sha1", ""));
+        copy_sv(url, sizeof(url), fds_json_get_string(raw, "url", ""));
+        copy_sv(sha1, sizeof(sha1), fds_json_get_string(raw, "sha1", ""));
         if (ok && url[0])
-            downloads_add(downloads, url, file, (s64)json_get_number(raw, "size", -1), sha1,
-                          json_get_bool(&entry->value, "executable", 0) != 0);
+            downloads_add(downloads, url, file, (s64)fds_json_get_number(raw, "size", -1), sha1,
+                          fds_json_get_bool(&entry->value, "executable", 0) != 0);
     }
-    json_free(&files);
+    fds_json_free(&files);
     return ok || task_fail(task, "The Java file list is damaged");
 }
 
 // Minecraft
 // ================================================================================================================
 
-static bool queue_assets(const Dirs *d, const JsonValue *version, Downloads *downloads, Task *task)
+static bool queue_assets(const Dirs *d, const FdsJsonValue *version, Downloads *downloads, Task *task)
 {
-    const JsonValue *index = json_object_get_c(version, "assetIndex");
+    const FdsJsonValue *index = fds_json_object_get_c(version, "assetIndex");
     char id[64], url[1024], sha1[SHA1_HEX_SIZE], cache[PATH_CAP];
-    copy_sv(id, sizeof(id), json_get_string(index, "id", ""));
-    copy_sv(url, sizeof(url), json_get_string(index, "url", ""));
-    copy_sv(sha1, sizeof(sha1), json_get_string(index, "sha1", ""));
+    copy_sv(id, sizeof(id), fds_json_get_string(index, "id", ""));
+    copy_sv(url, sizeof(url), fds_json_get_string(index, "url", ""));
+    copy_sv(sha1, sizeof(sha1), fds_json_get_string(index, "sha1", ""));
     if (!id[0] || !pathf(cache, sizeof(cache), "%s/assets/indexes/%s.json", d->shared, id))
         return task_fail(task, "The Minecraft version file names no assets");
 
-    Json assets;
+    FdsJson assets;
     if (!load_json(url, sha1, cache, "the Minecraft asset list", &assets, task))
         return false;
-    const JsonValue *objects = json_object_get_c(&assets.root, "objects");
-    bool ok = json_is(objects, JSON_OBJECT);
+    const FdsJsonValue *objects = fds_json_object_get_c(&assets.root, "objects");
+    bool ok = fds_json_is(objects, FDS_JSON_OBJECT);
     for (usize i = 0; ok && i < objects->as.object.count; i++)
     {
-        const JsonValue *object = &objects->as.object.items[i].value;
+        const FdsJsonValue *object = &objects->as.object.items[i].value;
         char hash[SHA1_HEX_SIZE], file[PATH_CAP], link[256];
-        copy_sv(hash, sizeof(hash), json_get_string(object, "hash", ""));
+        copy_sv(hash, sizeof(hash), fds_json_get_string(object, "hash", ""));
         ok = strlen(hash) == SHA1_HEX_SIZE - 1 &&
              pathf(file, sizeof(file), "%s/assets/objects/%.2s/%s", d->shared, hash, hash) &&
              pathf(link, sizeof(link), "%s/%.2s/%s", ASSETS_URL, hash, hash);
         if (ok)
-            downloads_add(downloads, link, file, (s64)json_get_number(object, "size", -1), hash, false);
+            downloads_add(downloads, link, file, (s64)fds_json_get_number(object, "size", -1), hash, false);
     }
-    json_free(&assets);
+    fds_json_free(&assets);
     return ok || task_fail(task, "The Minecraft asset list is damaged");
 }
 
 // Finds the version in Mojang's version list and loads its version file.
-static bool fetch_version(const Dirs *d, Json *version, Task *task)
+static bool fetch_version(const Dirs *d, FdsJson *version, Task *task)
 {
     const char *id = d->setup->minecraft;
     char cache[PATH_CAP], url[1024] = "", sha1[SHA1_HEX_SIZE] = "";
     if (!pathf(cache, sizeof(cache), "%s/versions/version_manifest_v2.json", d->shared))
         return task_fail(task, "The install folder path is too long");
-    Json list;
+    FdsJson list;
     if (!load_json(VERSION_LIST, NULL, cache, "the Minecraft version list", &list, task))
         return false;
-    const JsonValue *versions = json_object_get_c(&list.root, "versions");
-    for (usize i = 0; json_is(versions, JSON_ARRAY) && i < versions->as.array.count && !url[0]; i++)
+    const FdsJsonValue *versions = fds_json_object_get_c(&list.root, "versions");
+    for (usize i = 0; fds_json_is(versions, FDS_JSON_ARRAY) && i < versions->as.array.count && !url[0]; i++)
     {
-        const JsonValue *entry = json_array_at_c(versions, i);
-        if (!sv_eq_cstr(json_get_string(entry, "id", ""), id))
+        const FdsJsonValue *entry = fds_json_array_at_c(versions, i);
+        if (!sv_eq_cstr(fds_json_get_string(entry, "id", ""), id))
             continue;
-        copy_sv(url, sizeof(url), json_get_string(entry, "url", ""));
-        copy_sv(sha1, sizeof(sha1), json_get_string(entry, "sha1", ""));
+        copy_sv(url, sizeof(url), fds_json_get_string(entry, "url", ""));
+        copy_sv(sha1, sizeof(sha1), fds_json_get_string(entry, "sha1", ""));
     }
-    json_free(&list);
+    fds_json_free(&list);
     if (!url[0])
         return task_fail(task, "Minecraft %s does not exist", id);
     if (!pathf(cache, sizeof(cache), "%s/versions/%s/%s.json", d->shared, id, id))
@@ -372,18 +372,18 @@ static bool fetch_version(const Dirs *d, Json *version, Task *task)
     return load_json(url, sha1, cache, "the Minecraft version file", version, task);
 }
 
-static bool queue_minecraft(const Dirs *d, const JsonValue *version, Downloads *downloads, Task *task)
+static bool queue_minecraft(const Dirs *d, const FdsJsonValue *version, Downloads *downloads, Task *task)
 {
     const char *id = d->setup->minecraft;
-    const JsonValue *download_info = json_object_get_c(version, "downloads");
-    const JsonValue *client = json_is(download_info, JSON_OBJECT) ? json_object_get_c(download_info, "client") : NULL;
+    const FdsJsonValue *download_info = fds_json_object_get_c(version, "downloads");
+    const FdsJsonValue *client = fds_json_is(download_info, FDS_JSON_OBJECT) ? fds_json_object_get_c(download_info, "client") : NULL;
     char jar[PATH_CAP], url[1024], sha1[SHA1_HEX_SIZE];
-    copy_sv(url, sizeof(url), json_get_string(client, "url", ""));
-    copy_sv(sha1, sizeof(sha1), json_get_string(client, "sha1", ""));
+    copy_sv(url, sizeof(url), fds_json_get_string(client, "url", ""));
+    copy_sv(sha1, sizeof(sha1), fds_json_get_string(client, "sha1", ""));
     if (!url[0] || !pathf(jar, sizeof(jar), "%s/versions/%s/%s.jar", d->shared, id, id))
         return task_fail(task, "The Minecraft version file names no game");
     // NeoForge's installer builds its patched game from this jar.
-    downloads_add(downloads, url, jar, (s64)json_get_number(client, "size", -1), sha1, false);
+    downloads_add(downloads, url, jar, (s64)fds_json_get_number(client, "size", -1), sha1, false);
     return add_libraries(d, version, downloads, NULL, NULL, task) && queue_assets(d, version, downloads, task);
 }
 
@@ -475,7 +475,7 @@ bool minecraft_install(const GameSetup *setup, Task *task)
         return false;
 
     task_stage(task, "Checking Minecraft", 0, false);
-    Json version;
+    FdsJson version;
     if (!fetch_version(&d, &version, task))
         return false;
     char component[64], java[PATH_CAP];
@@ -483,7 +483,7 @@ bool minecraft_install(const GameSetup *setup, Task *task)
     Downloads downloads = {0};
     bool ok = queue_minecraft(&d, &version.root, &downloads, task) &&
               download_missing(&d, &downloads, "Downloading Minecraft", task);
-    json_free(&version);
+    fds_json_free(&version);
     downloads_free(&downloads);
 
     ok = ok && queue_java(&d, component, &downloads, task) &&
@@ -497,12 +497,12 @@ bool minecraft_install(const GameSetup *setup, Task *task)
     if (!neoforge_installed(&d) && !run_neoforge_installer(&d, java, task))
         return false;
     // A library deleted since the install comes back without running it again.
-    Json neoforge;
+    FdsJson neoforge;
     if (!load_version(&d, d.neoforge_id, &neoforge, task))
         return false;
     ok = add_libraries(&d, &neoforge.root, &downloads, NULL, NULL, task) &&
          download_missing(&d, &downloads, "Downloading NeoForge", task);
-    json_free(&neoforge);
+    fds_json_free(&neoforge);
     downloads_free(&downloads);
     return ok;
 }
@@ -554,25 +554,25 @@ static void push_argument(StringArray *argv, SV text, const Var *vars, usize cou
 
 // Appends arguments[kind] of `version`: plain strings, and objects whose
 // rules allow them, holding one string or a list.
-static void push_arguments(StringArray *argv, const JsonValue *version, const char *kind, const Var *vars,
+static void push_arguments(StringArray *argv, const FdsJsonValue *version, const char *kind, const Var *vars,
                            usize count)
 {
-    const JsonValue *arguments = json_object_get_c(version, "arguments");
-    const JsonValue *list = json_is(arguments, JSON_OBJECT) ? json_object_get_c(arguments, kind) : NULL;
-    for (usize i = 0; json_is(list, JSON_ARRAY) && i < list->as.array.count; i++)
+    const FdsJsonValue *arguments = fds_json_object_get_c(version, "arguments");
+    const FdsJsonValue *list = fds_json_is(arguments, FDS_JSON_OBJECT) ? fds_json_object_get_c(arguments, kind) : NULL;
+    for (usize i = 0; fds_json_is(list, FDS_JSON_ARRAY) && i < list->as.array.count; i++)
     {
-        const JsonValue *item = json_array_at_c(list, i);
-        if (json_is(item, JSON_STRING))
+        const FdsJsonValue *item = fds_json_array_at_c(list, i);
+        if (fds_json_is(item, FDS_JSON_STRING))
             push_argument(argv, item->as.string, vars, count);
-        else if (json_is(item, JSON_OBJECT) && rules_allow(item))
+        else if (fds_json_is(item, FDS_JSON_OBJECT) && rules_allow(item))
         {
-            const JsonValue *value = json_object_get_c(item, "value");
-            if (json_is(value, JSON_STRING))
+            const FdsJsonValue *value = fds_json_object_get_c(item, "value");
+            if (fds_json_is(value, FDS_JSON_STRING))
                 push_argument(argv, value->as.string, vars, count);
-            for (usize j = 0; json_is(value, JSON_ARRAY) && j < value->as.array.count; j++)
+            for (usize j = 0; fds_json_is(value, FDS_JSON_ARRAY) && j < value->as.array.count; j++)
             {
-                const JsonValue *part = json_array_at_c(value, j);
-                if (json_is(part, JSON_STRING))
+                const FdsJsonValue *part = fds_json_array_at_c(value, j);
+                if (fds_json_is(part, FDS_JSON_STRING))
                     push_argument(argv, part->as.string, vars, count);
             }
         }
@@ -605,15 +605,15 @@ static void offline_uuid(const char *player, char out[33])
 // Builds the command line from both version files, the way Mojang's launcher
 // does: memory, Minecraft's then NeoForge's JVM arguments, the main class,
 // then Minecraft's and NeoForge's game arguments.
-static bool build_command(const Dirs *d, const JsonValue *vanilla, const JsonValue *neoforge, StringArray *argv,
+static bool build_command(const Dirs *d, const FdsJsonValue *vanilla, const FdsJsonValue *neoforge, StringArray *argv,
                           Task *task)
 {
     const GameSetup *setup = d->setup;
     char component[64], java[PATH_CAP], natives[PATH_CAP], libraries[PATH_CAP], assets[PATH_CAP],
         asset_index[64], uuid[33], memory[32], main_class[256];
     java_component(vanilla, component, sizeof(component));
-    copy_sv(asset_index, sizeof(asset_index), json_get_string(json_object_get_c(vanilla, "assetIndex"), "id", ""));
-    copy_sv(main_class, sizeof(main_class), json_get_string(neoforge, "mainClass", ""));
+    copy_sv(asset_index, sizeof(asset_index), fds_json_get_string(fds_json_object_get_c(vanilla, "assetIndex"), "id", ""));
+    copy_sv(main_class, sizeof(main_class), fds_json_get_string(neoforge, "mainClass", ""));
     offline_uuid(setup->player, uuid);
     snprintf(memory, sizeof(memory), "-Xmx%dM", setup->ram_mb);
     if (!java_path(d, component, java, sizeof(java)) ||
@@ -679,18 +679,18 @@ bool minecraft_launch(const GameSetup *setup, PlatformProcess *game, Task *task)
     if (fds_dir_create_all(logs) != 0)
         return task_fail(task, "Could not create %s", logs);
 
-    Json vanilla, neoforge;
+    FdsJson vanilla, neoforge;
     if (!load_version(&d, setup->minecraft, &vanilla, task))
         return false;
     if (!load_version(&d, d.neoforge_id, &neoforge, task))
     {
-        json_free(&vanilla);
+        fds_json_free(&vanilla);
         return false;
     }
     StringArray argv zeroe;
     bool ok = build_command(&d, &vanilla.root, &neoforge.root, &argv, task);
-    json_free(&neoforge);
-    json_free(&vanilla);
+    fds_json_free(&neoforge);
+    fds_json_free(&vanilla);
 
     if (ok)
     {

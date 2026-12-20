@@ -563,7 +563,7 @@ int main(int argc, char **argv)
     da_push(&sources, ((Source){SV("src/auth.c"), SV("build/auth.o")}));
 
     da_push(&sources,
-            ((Source){SV(EXTERNALS_DIR "/json/json.c"), SV("build/json.o")}));
+            ((Source){SV(EXTERNALS_DIR "/FdsJson/fds_json.c"), SV("build/fds_json.o")}));
 #ifdef _WIN32
     da_push(&sources,
             ((Source){SV("src/platforms/win32/win.c"), SV("build/win.o")}));

@@ -1,5 +1,5 @@
 #include "fds.h"
-#include <json/json.h>
+#include <FdsJson/fds_json.h>
 #include "updater.h"
 #include "files.h"
 #include "version.h"
@@ -151,7 +151,7 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
     FdsHttpResponse response = fds_http_download_mem(http, url, &data, &size, &options);
     if (response.result != FDS_HTTP_OK)
     {
-        free(data);
+        fds_free(data);
         // No release published yet: nothing to update to.
         if (response.http_status == 404)
         {
@@ -163,20 +163,20 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
         return false;
     }
 
-    Json doc = json_parse_sv((SV){.count = size, .data = data});
-    free(data);
+    FdsJson doc = fds_json_parse_sv((SV){.count = size, .data = data});
+    fds_free(data);
     if (!doc.ok)
     {
         fail("GitHub sent a release description that is not valid JSON");
-        json_free(&doc);
+        fds_json_free(&doc);
         return false;
     }
 
-    copy_sv(release->tag, sizeof(release->tag), json_get_string(&doc.root, "tag_name", ""));
+    copy_sv(release->tag, sizeof(release->tag), fds_json_get_string(&doc.root, "tag_name", ""));
     if (!is_newer(release->tag, LAUNCHER_VERSION))
     {
         fds_log(FINFO, "Up to date: v%s, latest release %s", LAUNCHER_VERSION, release->tag);
-        json_free(&doc);
+        fds_json_free(&doc);
         set_stage(UPDATE_UP_TO_DATE, NULL, 0);
         return false;
     }
@@ -185,7 +185,7 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
     fds_mutex_lock(&up.lock);
     snprintf(up.status.latest, sizeof(up.status.latest), "%s",
              release->tag[0] == 'v' || release->tag[0] == 'V' ? release->tag + 1 : release->tag);
-    SV notes = json_get_string(&doc.root, "body", "");
+    SV notes = fds_json_get_string(&doc.root, "body", "");
     usize out = 0;
     for (usize i = 0; i < notes.count && out < sizeof(up.status.notes) - 1; i++)
         if (notes.data[i] != '\r')
@@ -194,18 +194,18 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
     fds_mutex_unlock(&up.lock);
 
     bool found = false;
-    const JsonValue *assets = json_object_get_c(&doc.root, "assets");
-    for (usize i = 0; json_is(assets, JSON_ARRAY) && i < assets->as.array.count && !found; i++)
+    const FdsJsonValue *assets = fds_json_object_get_c(&doc.root, "assets");
+    for (usize i = 0; fds_json_is(assets, FDS_JSON_ARRAY) && i < assets->as.array.count && !found; i++)
     {
-        const JsonValue *asset = json_array_at_c(assets, i);
-        SV name = json_get_string(asset, "name", "");
+        const FdsJsonValue *asset = fds_json_array_at_c(assets, i);
+        SV name = fds_json_get_string(asset, "name", "");
         if (name.count != strlen(UPDATE_ASSET) || memcmp(name.data, UPDATE_ASSET, name.count) != 0)
             continue;
-        copy_sv(release->url, sizeof(release->url), json_get_string(asset, "browser_download_url", ""));
-        release->size = (s64)json_get_number(asset, "size", 0);
+        copy_sv(release->url, sizeof(release->url), fds_json_get_string(asset, "browser_download_url", ""));
+        release->size = (s64)fds_json_get_number(asset, "size", 0);
         found = release->url[0] != '\0';
     }
-    json_free(&doc);
+    fds_json_free(&doc);
     if (!found)
         fail("Release %s has no " UPDATE_ASSET, release->tag);
     return found;

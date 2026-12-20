@@ -2,7 +2,7 @@
 #include "download.h"
 #include "files.h"
 #include "fds_ext_http.h"
-#include "json/json.h"
+#include "FdsJson/fds_json.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -115,14 +115,14 @@ static void pack_free(Pack *pack)
     *pack = (Pack){0};
 }
 
-static void pack_file_read_check(PackFile *file, const JsonValue *entry)
+static void pack_file_read_check(PackFile *file, const FdsJsonValue *entry)
 {
-    const JsonValue *check = json_object_get_c(entry, "_goldensquad_check");
-    if (!json_is(check, JSON_OBJECT))
+    const FdsJsonValue *check = fds_json_object_get_c(entry, "_goldensquad_check");
+    if (!fds_json_is(check, FDS_JSON_OBJECT))
         return;
 
-    const f64 seconds = json_get_number(check, "modified_sec", -1e12);
-    const f64 nanoseconds = json_get_number(check, "modified_nsec", -1);
+    const f64 seconds = fds_json_get_number(check, "modified_sec", -1e12);
+    const f64 nanoseconds = fds_json_get_number(check, "modified_nsec", -1);
     if (seconds <= -1e11 || seconds >= 1e11 || seconds != (f64)(s64)seconds ||
         nanoseconds < 0 || nanoseconds >= 1e9 || nanoseconds != (f64)(u32)nanoseconds)
         return;
@@ -139,24 +139,24 @@ static void pack_file_read_check(PackFile *file, const JsonValue *entry)
 static bool pack_parse(SV text, Pack *pack, bool read_checks)
 {
     *pack = (Pack){0};
-    Json doc = json_parse_sv(text);
-    const JsonValue *files = doc.ok ? json_object_get_c(&doc.root, "files") : NULL;
-    const JsonValue *mirror = doc.ok ? json_object_get_c(&doc.root, "mirror") : NULL;
-    bool ok = json_is(files, JSON_ARRAY) && json_is(mirror, JSON_ARRAY) &&
+    FdsJson doc = fds_json_parse_sv(text);
+    const FdsJsonValue *files = doc.ok ? fds_json_object_get_c(&doc.root, "files") : NULL;
+    const FdsJsonValue *mirror = doc.ok ? fds_json_object_get_c(&doc.root, "mirror") : NULL;
+    bool ok = fds_json_is(files, FDS_JSON_ARRAY) && fds_json_is(mirror, FDS_JSON_ARRAY) &&
               copy_version(pack->info.minecraft, sizeof(pack->info.minecraft),
-                           json_get_string(&doc.root, "minecraft", "")) &&
+                           fds_json_get_string(&doc.root, "minecraft", "")) &&
               copy_version(pack->info.neoforge, sizeof(pack->info.neoforge),
-                           json_get_string(&doc.root, "neoforge", "")) &&
-              copy_auth_server(pack->info.auth, sizeof(pack->info.auth), json_get_string(&doc.root, "auth", ""));
+                           fds_json_get_string(&doc.root, "neoforge", "")) &&
+              copy_auth_server(pack->info.auth, sizeof(pack->info.auth), fds_json_get_string(&doc.root, "auth", ""));
     if (ok && files->as.array.count > 0)
         pack->files = fds_alloc(files->as.array.count * sizeof(PackFile));
 
     for (usize i = 0; ok && i < files->as.array.count; i++)
     {
-        const JsonValue *entry = json_array_at_c(files, i);
-        const SV path = json_get_string(entry, "path", "");
-        const SV sha = json_get_string(entry, "sha1", "");
-        const f64 size = json_get_number(entry, "size", -1);
+        const FdsJsonValue *entry = fds_json_array_at_c(files, i);
+        const SV path = fds_json_get_string(entry, "path", "");
+        const SV sha = fds_json_get_string(entry, "sha1", "");
+        const f64 size = fds_json_get_number(entry, "size", -1);
         ok = valid_path(path) && valid_sha1(sha) && size >= 0;
         if (!ok)
             break;
@@ -168,8 +168,8 @@ static bool pack_parse(SV text, Pack *pack, bool read_checks)
     }
     for (usize i = 0; ok && i < mirror->as.array.count; i++)
     {
-        const JsonValue *dir = json_array_at_c(mirror, i);
-        ok = json_is(dir, JSON_STRING) && valid_path(dir->as.string);
+        const FdsJsonValue *dir = fds_json_array_at_c(mirror, i);
+        ok = fds_json_is(dir, FDS_JSON_STRING) && valid_path(dir->as.string);
         if (ok)
         {
             char *name = sv_to_cstr(dir->as.string);
@@ -178,7 +178,7 @@ static bool pack_parse(SV text, Pack *pack, bool read_checks)
         }
     }
 
-    json_free(&doc);
+    fds_json_free(&doc);
     if (!ok)
         pack_free(pack);
     return ok;
@@ -393,39 +393,39 @@ static void record_downloaded_checks(const char *game_dir, Pack *pack)
 
 static bool save_installed(const char *state_file, SV manifest, const Pack *pack)
 {
-    Json doc = json_parse_sv(manifest);
-    JsonValue *files = doc.ok ? json_object_get(&doc.root, "files") : NULL;
-    if (!json_is(files, JSON_ARRAY) || files->as.array.count != pack->count)
+    FdsJson doc = fds_json_parse_sv(manifest);
+    FdsJsonValue *files = doc.ok ? fds_json_object_get(&doc.root, "files") : NULL;
+    if (!fds_json_is(files, FDS_JSON_ARRAY) || files->as.array.count != pack->count)
     {
-        json_free(&doc);
+        fds_json_free(&doc);
         return false;
     }
 
     for (usize i = 0; i < pack->count; i++)
     {
-        JsonValue *entry = json_array_at(files, i);
-        if (!json_is(entry, JSON_OBJECT))
+        FdsJsonValue *entry = fds_json_array_at(files, i);
+        if (!fds_json_is(entry, FDS_JSON_OBJECT))
         {
-            json_free(&doc);
+            fds_json_free(&doc);
             return false;
         }
 
-        JsonValue check = json_null();
+        FdsJsonValue check = fds_json_null();
         if (pack->files[i].has_check)
         {
-            check = json_object();
-            json_object_put(&doc, &check, "modified_sec",
-                            json_number((f64)pack->files[i].checked_info.modified_sec));
-            json_object_put(&doc, &check, "modified_nsec",
-                            json_number((f64)pack->files[i].checked_info.modified_nsec));
+            check = fds_json_object();
+            fds_json_object_put(&doc, &check, "modified_sec",
+                            fds_json_number((f64)pack->files[i].checked_info.modified_sec));
+            fds_json_object_put(&doc, &check, "modified_nsec",
+                            fds_json_number((f64)pack->files[i].checked_info.modified_nsec));
         }
-        json_object_put(&doc, entry, "_goldensquad_check", check);
+        fds_json_object_put(&doc, entry, "_goldensquad_check", check);
     }
 
-    SB serialized = json_stringify(&doc.root);
+    SB serialized = fds_json_stringify(&doc.root);
     const bool ok = doc.ok && fds_file_write_sb(state_file, &serialized) == 0;
     sb_free(&serialized);
-    json_free(&doc);
+    fds_json_free(&doc);
     return ok;
 }
 

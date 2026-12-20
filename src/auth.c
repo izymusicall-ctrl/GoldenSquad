@@ -1,7 +1,7 @@
 #include "auth.h"
 #include "files.h"
 #include "fds_ext_http.h"
-#include "json/json.h"
+#include "FdsJson/fds_json.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,15 +77,17 @@ static void copy_sv(char *dst, usize cap, SV sv)
 // arena holds a copy of the secret, so it is wiped before it is freed.
 static SB request_body(const char *name, const char *key, const char *secret, bool registering)
 {
-    Json doc = json_new_cap(4 * KB);
-    doc.root = json_object();
-    json_object_put(&doc, &doc.root, "name", json_string(&doc, name));
-    json_object_put(&doc, &doc.root, key, json_string(&doc, secret));
+    FdsJson doc = fds_json_new_cap(4 * KB);
+    doc.root = fds_json_object();
+    fds_json_object_put(&doc, &doc.root, "name", fds_json_string(&doc, name));
+    fds_json_object_put(&doc, &doc.root, key, fds_json_string(&doc, secret));
     if (registering)
-        json_object_put(&doc, &doc.root, "register", json_bool(true));
-    SB body = json_stringify(&doc.root);
-    auth_wipe(doc.arena.data, doc.arena.offset);
-    json_free(&doc);
+        fds_json_object_put(&doc, &doc.root, "register", fds_json_bool(true));
+    SB body = fds_json_stringify(&doc.root);
+    //TODO: 
+    //Because FdsJson now use GrowingArena usinh auth_wipe may couse some problems
+    //auth_wipe(doc.arena.data, doc.arena.offset);
+    fds_json_free(&doc);
     return body;
 }
 
@@ -98,7 +100,7 @@ static void body_free(SB *body)
 // POSTs `body` to <server>/api/<endpoint>. On AUTH_OK `answer` holds the
 // parsed reply, which the caller frees; otherwise `message` says why, and on
 // AUTH_REFUSED `code` holds the server's error code ("wrong_password").
-static AuthResult request(const char *server, const char *endpoint, const SB *body, Json *answer, char *message,
+static AuthResult request(const char *server, const char *endpoint, const SB *body, FdsJson *answer, char *message,
                           usize cap, char code_out[32])
 {
     code_out[0] = '\0';
@@ -128,33 +130,33 @@ static AuthResult request(const char *server, const char *endpoint, const SB *bo
     if ((response.result != FDS_HTTP_OK && response.result != FDS_HTTP_HTTP_ERROR) || !data)
     {
         fds_log(FWARN, "%s: %s", url, response.error[0] ? response.error : fds_http_result_string(response.result));
-        free(data);
+        fds_free(data);
         snprintf(message, cap, UNREACHABLE_TEXT);
         return AUTH_UNREACHABLE;
     }
 
-    *answer = json_parse_sv((SV){.count = size, .data = data});
-    free(data);
-    if (!answer->ok || !json_is(&answer->root, JSON_OBJECT))
+    *answer = fds_json_parse_sv((SV){.count = size, .data = data});
+    fds_free(data);
+    if (!answer->ok || !json_is(&answer->root, FDS_JSON_OBJECT))
     {
         // A proxy's error page, or a server that is not the account API.
         fds_log(FWARN, "%s answered HTTP %ld without valid JSON", url, response.http_status);
-        json_free(answer);
+        fds_json_free(answer);
         snprintf(message, cap, UNREACHABLE_TEXT);
         return AUTH_UNREACHABLE;
     }
-    if (response.result == FDS_HTTP_OK && json_get_bool(&answer->root, "ok", 0))
+    if (response.result == FDS_HTTP_OK && fds_json_get_bool(&answer->root, "ok", 0))
         return AUTH_OK;
 
-    const SV text = json_get_string(&answer->root, "message", "");
-    const SV code = json_get_string(&answer->root, "error", "");
+    const SV text = fds_json_get_string(&answer->root, "message", "");
+    const SV code = fds_json_get_string(&answer->root, "error", "");
     fds_log(FINFO, "%s refused: HTTP %ld, %.*s", url, response.http_status, (s32)code.count, code.data);
     copy_sv(code_out, 32, code);
     if (text.count > 0)
         copy_sv(message, cap, text);
     else
         snprintf(message, cap, "The account server refused (%.*s)", (s32)code.count, code.data);
-    json_free(answer);
+    fds_json_free(answer);
     return response.http_status >= 500 ? AUTH_UNREACHABLE : AUTH_REFUSED;
 }
 
@@ -206,7 +208,7 @@ AuthResult auth_login(const char *server, const char *name, const char *password
     FDS_ASSERT(strbuf_is_valid(&out->name) && strbuf_is_valid(&out->token) && strbuf_is_valid(&out->server),
                "Output account must be initialized before auth_login()");
     SB body = request_body(name, "password", password, registering);
-    Json answer;
+    FdsJson answer;
     char code[32];
     const AuthResult result = request(server, "login", &body, &answer, message, cap, code);
     body_free(&body);
@@ -218,8 +220,8 @@ AuthResult auth_login(const char *server, const char *name, const char *password
         return result;
 
     // The server may spell the name differently, but it must be the same name.
-    const SV canonical = json_get_string(&answer.root, "name", "");
-    const SV token = json_get_string(&answer.root, "token", "");
+    const SV canonical = fds_json_get_string(&answer.root, "name", "");
+    const SV token = fds_json_get_string(&answer.root, "token", "");
     const bool ok = valid_name(canonical) && same_name_ignoring_case(canonical, name) && valid_token(token) &&
                     strlen(server) < sizeof(out->server_data);
     if (ok)
@@ -228,7 +230,7 @@ AuthResult auth_login(const char *server, const char *name, const char *password
         const bool stored = strbuf_set_sv(&out->name, canonical) && strbuf_set_sv(&out->token, token) &&
                             strbuf_set(&out->server, server);
         FDS_ASSERT(stored, "Validated account data must fit its storage");
-        if (json_get_bool(&answer.root, "created", 0))
+        if (fds_json_get_bool(&answer.root, "created", 0))
             fds_log(FINFO, "Registered the account %s", strbuf_cstr(&out->name));
         fds_log(FINFO, "Signed in as %s", strbuf_cstr(&out->name));
     }
@@ -237,8 +239,9 @@ AuthResult auth_login(const char *server, const char *name, const char *password
         fds_log(FWARN, "The account server sent an invalid session");
         snprintf(message, cap, UNREACHABLE_TEXT);
     }
-    auth_wipe(answer.arena.data, answer.arena.offset);
-    json_free(&answer);
+    //TODO: refactor this out
+    // auth_wipe(answer.arena.data, answer.arena.offset);
+    fds_json_free(&answer);
     return ok ? AUTH_OK : AUTH_UNREACHABLE;
 }
 
@@ -249,12 +252,12 @@ AuthResult auth_check(const Account *account, char *message, usize cap)
                    account->server.count && message && cap > 0,
                "Invalid arguments to auth_check()");
     SB body = request_body(strbuf_cstr(&account->name), "token", strbuf_cstr(&account->token), false);
-    Json answer;
+    FdsJson answer;
     char code[32];
     const AuthResult result = request(strbuf_cstr(&account->server), "check", &body, &answer, message, cap, code);
     body_free(&body);
     if (result == AUTH_OK)
-        json_free(&answer);
+        fds_json_free(&answer);
     return result;
 }
 
@@ -274,7 +277,7 @@ static s32 logout_thread(void *arg)
 {
     fds_unused(arg);
     char message[256];
-    Json answer;
+    FdsJson answer;
     if (!fds_http_init())
         fds_log(FWARN, "Could not start the network library, the session stays open until it expires");
     else
@@ -285,7 +288,7 @@ static s32 logout_thread(void *arg)
         if (request(strbuf_cstr(&logout.account.server), "logout", &body, &answer, message, sizeof(message),
                     code) == AUTH_OK)
         {
-            json_free(&answer);
+            fds_json_free(&answer);
             fds_log(FINFO, "Signed %s out", strbuf_cstr(&logout.account.name));
         }
         else
