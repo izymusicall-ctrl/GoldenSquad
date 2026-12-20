@@ -575,9 +575,17 @@ extern "C"
         FLAG_INT,
         FLAG_FLOAT,
         FLAG_STRING_LIST,
+        FLAG_STRING_ARRAY,
         FLAG_INT_LIST,
         FLAG_FLOAT_LIST
     } FlagType;
+
+    typedef enum
+    {
+        FLAG_PARSE_OK = 0,
+        FLAG_PARSE_HELP,
+        FLAG_PARSE_ERROR
+    } FlagParseStatus;
 
     typedef struct
     {
@@ -912,12 +920,15 @@ extern "C"
                      const char *defval, const char *usage);
     void flagset_required(FlagSet *fs); // marks the last added checkbox as required
 
+    FlagParseStatus flagset_parse_ex(FlagSet *fs, s32 argc, char **argv);
+    FlagParseStatus flagset_parse_sa(FlagSet *fs, const StringArray *args);
     void flagset_parse(FlagSet *fs, s32 argc, char **argv);
     usize flagset_narg(FlagSet *fs);
     SV flagset_arg(FlagSet *fs, usize i);
     void flagset_usage(FlagSet *fs);
     Flag *find_flag(FlagSet *fs, SV name);
-    void set_flag_value(Flag *f, SV val);
+    bool validate_flag_value(const Flag *f, SV val);
+    bool set_flag_value(Flag *f, SV val);
 
     /* Inline utilities below use the FDS formatter itself. */
     s32 fds_snprintf(char *buf, usize size, const char *fmt, ...);
@@ -930,12 +941,14 @@ extern "C"
                                    s32 defval, const char *usage);
     void flagset_float(FlagSet *fs, f32 *ptr, const char *name,
                                      f32 defval, const char *usage);
-    void flagset_string_list(FlagSet *fs, void *list,
+    void flagset_string_list(FlagSet *fs, da_SV *list,
                                            const char *name, const char *usage);
-    void flagset_int_list(FlagSet *fs, void *list, const char *name,
+    void flagset_string_array(FlagSet *fs, StringArray *list,
+                                            const char *name, const char *usage);
+    void flagset_int_list(FlagSet *fs, da_int *list, const char *name,
                                         const char *usage);
 
-    void flagset_float_list(FlagSet *fs, void *list, const char *name,
+    void flagset_float_list(FlagSet *fs, da_float *list, const char *name,
                                           const char *usage);
 
     // Flag parser fuctions End
@@ -1583,6 +1596,41 @@ extern "C"
     IniConfig ini_parse(const char *filepath);
     IniConfig ini_parse_sv(SV content);
     IniConfig ini_parse_sb(const SB *content);
+
+    // Section & key lookup helpers (dotted sections work out of the box)
+    bool ini_has_section(const IniConfig *config, const char *section);
+    bool ini_has_key(const IniConfig *config, const char *section, const char *key);
+    // Collects exact section and all "<prefix>.*" descendants into out_sections.
+    // Does not match partial names like "windows" for prefix "window".
+    bool ini_get_sections_prefix(const IniConfig *config, const char *prefix,
+                                 da_SV *out_sections);
+    // Collects direct child section names under prefix (e.g. "size" for "window.size").
+    // If prefix is NULL or "", collects top-level sections without '.'.
+    bool ini_get_child_sections(const IniConfig *config, const char *prefix,
+                                da_SV *out_children);
+
+    // Strict typed scalar getters (return false on missing key or parse error)
+    bool ini_get_int_ex(const IniConfig *config, const char *section,
+                        const char *key, s32 *out_value);
+    bool ini_get_float_ex(const IniConfig *config, const char *section,
+                          const char *key, f32 *out_value);
+    bool ini_get_bool_ex(const IniConfig *config, const char *section,
+                         const char *key, bool *out_value);
+
+    // Array helpers for values like [1280, 720] or ["ui", "icons"]
+    bool ini_get_sa(const IniConfig *config, const char *section,
+                    const char *key, StringArray *out_values);
+    bool ini_get_int_list(const IniConfig *config, const char *section,
+                          const char *key, da_int *out_values);
+    bool ini_get_float_list(const IniConfig *config, const char *section,
+                            const char *key, da_float *out_values);
+
+    bool ini_set_sa(IniConfig *config, const char *section,
+                    const char *key, const StringArray *values);
+    bool ini_set_int_list(IniConfig *config, const char *section,
+                          const char *key, const s32 *values, usize count);
+    bool ini_set_float_list(IniConfig *config, const char *section,
+                            const char *key, const f32 *values, usize count);
 
     // INI fuctions End
     // ================================================================================================================
@@ -2588,19 +2636,25 @@ typedef struct
         flagset_var(fs, FLAG_FLOAT, ptr, name, buf, usage);
     }
 
-    void flagset_string_list(FlagSet *fs, void *list,
+    void flagset_string_list(FlagSet *fs, da_SV *list,
                                            const char *name, const char *usage)
     {
         flagset_var(fs, FLAG_STRING_LIST, list, name, "", usage);
     }
 
-    void flagset_int_list(FlagSet *fs, void *list, const char *name,
+    void flagset_string_array(FlagSet *fs, StringArray *list,
+                                            const char *name, const char *usage)
+    {
+        flagset_var(fs, FLAG_STRING_ARRAY, list, name, "", usage);
+    }
+
+    void flagset_int_list(FlagSet *fs, da_int *list, const char *name,
                                         const char *usage)
     {
         flagset_var(fs, FLAG_INT_LIST, list, name, "", usage);
     }
 
-    void flagset_float_list(FlagSet *fs, void *list, const char *name,
+    void flagset_float_list(FlagSet *fs, da_float *list, const char *name,
                                           const char *usage)
     {
         flagset_var(fs, FLAG_FLOAT_LIST, list, name, "", usage);
@@ -8985,6 +9039,58 @@ typedef struct
         return val;
     }
 
+    static bool flag_parse_bool_sv(SV val, bool *out)
+    {
+        if (val.count == 0 || sv_eq_cstr(val, "true"))
+        {
+            if (out) *out = true;
+            return true;
+        }
+        if (sv_eq_cstr(val, "false"))
+        {
+            if (out) *out = false;
+            return true;
+        }
+        return false;
+    }
+
+    static bool flag_parse_int_sv(SV val, s32 *out)
+    {
+        if (!val.count)
+            return false;
+        char buf[64];
+        if (val.count >= sizeof(buf))
+            return false;
+        memcpy(buf, val.data, val.count);
+        buf[val.count] = '\0';
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(buf, &end, 10);
+        if (errno != 0 || end == buf || *end != '\0' ||
+            v < INT32_MIN || v > INT32_MAX)
+            return false;
+        if (out) *out = (s32)v;
+        return true;
+    }
+
+    static bool flag_parse_float_sv(SV val, f32 *out)
+    {
+        if (!val.count)
+            return false;
+        char buf[64];
+        if (val.count >= sizeof(buf))
+            return false;
+        memcpy(buf, val.data, val.count);
+        buf[val.count] = '\0';
+        char *end = NULL;
+        errno = 0;
+        float v = strtof(buf, &end);
+        if (errno != 0 || end == buf || *end != '\0')
+            return false;
+        if (out) *out = v;
+        return true;
+    }
+
     Flag *find_flag(FlagSet *fs, SV name)
     {
         for (usize i = 0; i < fs->count; i++)
@@ -8994,61 +9100,130 @@ typedef struct
     }
 
     /* -------------------------------------------------------------------
-     *  Set a single flag value
+     *  Validate a single flag value without mutating state
      * ------------------------------------------------------------------- */
 
-    void set_flag_value(Flag *f, SV val)
+    bool validate_flag_value(const Flag *f, SV val)
     {
+        if (!f)
+            return false;
         switch (f->type)
         {
         case FLAG_BOOL:
-            if (val.count == 0 || sv_eq_cstr(val, "true"))
-                *(bool *)f->ptr = true;
-            else if (sv_eq_cstr(val, "false"))
-                *(bool *)f->ptr = false;
-            else
+            return flag_parse_bool_sv(val, NULL);
+        case FLAG_STRING:
+        case FLAG_STRING_LIST:
+        case FLAG_STRING_ARRAY:
+            return true;
+        case FLAG_INT:
+        case FLAG_INT_LIST:
+            return flag_parse_int_sv(val, NULL);
+        case FLAG_FLOAT:
+        case FLAG_FLOAT_LIST:
+            return flag_parse_float_sv(val, NULL);
+        default:
+            return false;
+        }
+    }
+
+    /* -------------------------------------------------------------------
+     *  Set a single flag value (strictly validated; caller owns buffers)
+     * ------------------------------------------------------------------- */
+
+    bool set_flag_value(Flag *f, SV val)
+    {
+        if (!f || !f->ptr)
+            return false;
+
+        switch (f->type)
+        {
+        case FLAG_BOOL:
+        {
+            bool b = false;
+            if (!flag_parse_bool_sv(val, &b))
             {
                 fds_log(FERROR, "invalid boolean value for -%s: " SV_FMT, f->name,
                         SV_ARGS(val));
+                return false;
             }
+            *(bool *)f->ptr = b;
             break;
+        }
         case FLAG_STRING:
         {
             char **str = (char **)f->ptr;
-            // We always release the old value, because it is either selected as the
-            // default (strdup), or as a previous argument (sv_to_cstr). Both live in a
-            // heap.
-            FDS_FREE(*str);
             *str = sv_to_cstr(val);
+            if (!*str)
+            {
+                fds_log(FERROR, "Out of memory setting flag -%s", f->name);
+                return false;
+            }
             break;
         }
         case FLAG_INT:
-            if (!is_integer(val))
+        {
+            s32 v = 0;
+            if (!flag_parse_int_sv(val, &v))
             {
                 fds_log(FERROR, "invalid integer value for -%s: " SV_FMT, f->name,
                         SV_ARGS(val));
+                return false;
             }
-            *(s32 *)f->ptr = sv_to_int(val);
+            *(s32 *)f->ptr = v;
             break;
+        }
         case FLAG_FLOAT:
-            *(f32 *)f->ptr = sv_to_float(val);
+        {
+            f32 v = 0.0f;
+            if (!flag_parse_float_sv(val, &v))
+            {
+                fds_log(FERROR, "invalid float value for -%s: " SV_FMT, f->name,
+                        SV_ARGS(val));
+                return false;
+            }
+            *(f32 *)f->ptr = v;
             break;
+        }
         case FLAG_STRING_LIST:
             da_push((da_SV *)f->ptr, val);
             break;
+        case FLAG_STRING_ARRAY:
+            if (!sa_push_sv((StringArray *)f->ptr, val))
+            {
+                fds_log(FERROR, "Out of memory appending to StringArray flag -%s",
+                        f->name);
+                return false;
+            }
+            break;
         case FLAG_INT_LIST:
-            if (!is_integer(val))
+        {
+            s32 v = 0;
+            if (!flag_parse_int_sv(val, &v))
             {
                 fds_log(FERROR, "invalid integer value for -%s: " SV_FMT, f->name,
                         SV_ARGS(val));
+                return false;
             }
-            da_push((da_int *)f->ptr, sv_to_int(val));
-            break;
-        case FLAG_FLOAT_LIST:
-            da_push((da_float *)f->ptr, sv_to_float(val));
+            da_push((da_int *)f->ptr, v);
             break;
         }
+        case FLAG_FLOAT_LIST:
+        {
+            f32 v = 0.0f;
+            if (!flag_parse_float_sv(val, &v))
+            {
+                fds_log(FERROR, "invalid float value for -%s: " SV_FMT, f->name,
+                        SV_ARGS(val));
+                return false;
+            }
+            da_push((da_float *)f->ptr, v);
+            break;
+        }
+        default:
+            return false;
+        }
         f->set = true;
+        return true;
     }
 
     /* -------------------------------------------------------------------
@@ -9069,79 +9244,45 @@ typedef struct
         if (!fs)
             return;
 
+        // Caller owns FLAG_STRING values and list buffers (da_SV, StringArray,
+        // da_int, da_float) and must free them separately.
         for (usize i = 0; i < fs->count; i++)
         {
-            // We free memory for C-strings, because they are guaranteed to lie in the
-            // heap
-            if (fs->items[i].type == FLAG_STRING)
-            {
-                FDS_FREE(*(char **)fs->items[i].ptr);
-            }
-
-            // We release list buffers (dynamic arrays)
-            switch (fs->items[i].type)
-            {
-            case FLAG_STRING_LIST:
-            {
-                da_SV *list = (da_SV *)fs->items[i].ptr;
-                FDS_FREE(list->items);
-                list->items = NULL;
-                list->count = list->capacity = 0;
-                break;
-            }
-            case FLAG_INT_LIST:
-            {
-                da_int *list = (da_int *)fs->items[i].ptr;
-                FDS_FREE(list->items);
-                list->items = NULL;
-                list->count = list->capacity = 0;
-                break;
-            }
-            case FLAG_FLOAT_LIST:
-            {
-                da_float *list = (da_float *)fs->items[i].ptr;
-                FDS_FREE(list->items);
-                list->items = NULL;
-                list->count = list->capacity = 0;
-                break;
-            }
-            case FLAG_STRING:
-            case FLAG_INT:
-            case FLAG_FLOAT:
-            case FLAG_BOOL:
-            default:
-                break;
-            }
-
             FDS_FREE(fs->items[i].name);
             FDS_FREE(fs->items[i].defval);
             FDS_FREE(fs->items[i].usage);
         }
 
-        // We release the flag array itself
         if (fs->items)
         {
             FDS_FREE(fs->items);
         }
 
-        // If args was allocated dynamically
         if (fs->args)
         {
             FDS_FREE(fs->args);
         }
 
-        // We release the structure
         FDS_FREE(fs);
     }
 
     void flagset_var(FlagSet *fs, FlagType type, void *ptr, const char *name,
                      const char *defval, const char *usage)
     {
+        if (!fs || !ptr || !name)
+        {
+            fds_log(FERROR, "Invalid arguments passed to flagset_var");
+            return;
+        }
+
+        const char *safe_defval = defval ? defval : "";
+        const char *safe_usage = usage ? usage : "";
+
         Flag f;
         usize name_len = strlen(name) + 1;
         f.name = (char *)FDS_MALLOC(name_len);
-        f.defval = fds_strdup(defval);
-        f.usage = fds_strdup(usage);
+        f.defval = fds_strdup(safe_defval);
+        f.usage = fds_strdup(safe_usage);
         if (!f.name || !f.defval || !f.usage)
         {
             FDS_FREE(f.name);
@@ -9155,21 +9296,21 @@ typedef struct
         f.set = false;
         f.required = false;
 
-        // For non-list types, set the default value
+        // For non-list types, set the default value without marking f.set = true.
         if (type == FLAG_STRING)
         {
-            // We explicitly allocate the default value in the heap so that set remains
-            // false
             char **str = (char **)f.ptr;
-            *str = fds_strdup(f.defval);
+            *str = defval ? fds_strdup(defval) : NULL;
         }
-        else if (type != FLAG_STRING_LIST && type != FLAG_INT_LIST &&
-                 type != FLAG_FLOAT_LIST)
+        else if (type != FLAG_STRING_LIST && type != FLAG_STRING_ARRAY &&
+                 type != FLAG_INT_LIST && type != FLAG_FLOAT_LIST)
         {
             SV def_sv = sv_from_cstr(f.defval);
-            set_flag_value(&f, def_sv);
-            // For bool, s32, f32, after setting the default, reset set,
-            // so that it can be determined whether the flag was explicitly passed.
+            if (!set_flag_value(&f, def_sv))
+            {
+                fds_log(FERROR, "Invalid default value for flag -%s: %s",
+                        f.name, f.defval);
+            }
             f.set = false;
         }
 
@@ -9178,18 +9319,18 @@ typedef struct
 
     void flagset_required(FlagSet *fs)
     {
-        if (fs->count > 0)
+        if (fs && fs->count > 0)
         {
             fs->items[fs->count - 1].required = true;
         }
     }
 
-    void flagset_parse(FlagSet *fs, s32 argc, char **argv)
+    FlagParseStatus flagset_parse_ex(FlagSet *fs, s32 argc, char **argv)
     {
         if (!fs || argc < 0 || (argc > 0 && !argv))
         {
-            fds_log(FERROR, "Invalid arguments passed to flagset_parse");
-            return;
+            fds_log(FERROR, "Invalid arguments passed to flagset_parse_ex");
+            return FLAG_PARSE_ERROR;
         }
         fs->name = argc > 0 ? argv[0] : NULL;
 
@@ -9202,16 +9343,16 @@ typedef struct
         usize args_max = (usize)argc;
         if (args_max > SIZE_MAX / sizeof(SV))
         {
-            fds_log(FFATAL, "FlagSet argument array size overflow");
-            return;
+            fds_log(FERROR, "FlagSet argument array size overflow");
+            return FLAG_PARSE_ERROR;
         }
         if (args_max > 0)
         {
             fs->args = (SV *)FDS_MALLOC(args_max * sizeof(SV));
             if (!fs->args)
             {
-                fds_log(FFATAL, "Out of memory while allocating FlagSet arguments");
-                return;
+                fds_log(FERROR, "Out of memory while allocating FlagSet arguments");
+                return FLAG_PARSE_ERROR;
             }
         }
         fs->args_cap = args_max;
@@ -9231,7 +9372,13 @@ typedef struct
                 continue;
             }
 
-            if (!end_of_flags && sv_starts_with_char(arg, '-') && arg.count > 1)
+            // Treat negative numbers like -5 or -.5 as positional arguments.
+            bool is_neg_number = (arg.count >= 2 && arg.data[0] == '-' &&
+                                  (isdigit((unsigned char)arg.data[1]) ||
+                                   (arg.data[1] == '.' && arg.count >= 3 &&
+                                    isdigit((unsigned char)arg.data[2]))));
+
+            if (!end_of_flags && !is_neg_number && sv_starts_with_char(arg, '-') && arg.count > 1)
             {
                 SV rest = arg;
 
@@ -9240,10 +9387,19 @@ typedef struct
                     sv_consume_char(&rest, '-');
                 }
 
-                if (sv_eq_cstr(rest, "help") || sv_eq_cstr(rest, "h"))
+                // Escaped flag syntax: -/flag or --/flag.
+                // Validates syntax and value type, then ignores without applying.
+                bool escaped = false;
+                if (sv_starts_with_char(rest, '/'))
+                {
+                    escaped = true;
+                    sv_consume_char(&rest, '/');
+                }
+
+                if (!escaped && (sv_eq_cstr(rest, "help") || sv_eq_cstr(rest, "h")))
                 {
                     flagset_usage(fs);
-                    exit(0);
+                    return FLAG_PARSE_HELP;
                 }
 
                 SV name_sv, value_sv = sv_new();
@@ -9263,29 +9419,41 @@ typedef struct
                 Flag *f = find_flag(fs, name_sv);
                 if (!f)
                 {
-                    flagset_usage(fs);
                     fds_log(FERROR, "flag provided but not defined: -%.*s",
                             (s32)name_sv.count, name_sv.data);
-                    exit(2);
+                    return FLAG_PARSE_ERROR;
                 }
 
                 if (f->type == FLAG_BOOL && eq_pos == SV_NPOS)
                 {
-                    set_flag_value(f, sv_new()); // true
+                    value_sv = sv_new(); // empty means true
+                }
+                else if (eq_pos == SV_NPOS)
+                {
+                    i++;
+                    if (i >= argc)
+                    {
+                        fds_log(FERROR, "flag needs an argument: -%s", f->name);
+                        return FLAG_PARSE_ERROR;
+                    }
+                    value_sv = sv_from_cstr(argv[i]);
+                }
+
+                if (escaped)
+                {
+                    if (!validate_flag_value(f, value_sv))
+                    {
+                        fds_log(FERROR, "invalid value for escaped flag -/%s: " SV_FMT,
+                                f->name, SV_ARGS(value_sv));
+                        return FLAG_PARSE_ERROR;
+                    }
                 }
                 else
                 {
-                    if (eq_pos == SV_NPOS)
+                    if (!set_flag_value(f, value_sv))
                     {
-                        i++;
-                        if (i >= argc)
-                        {
-                            fds_log(FERROR, "flag needs an argument: -%s", f->name);
-                            exit(2);
-                        }
-                        value_sv = sv_from_cstr(argv[i]);
+                        return FLAG_PARSE_ERROR;
                     }
-                    set_flag_value(f, value_sv);
                 }
             }
             else
@@ -9295,22 +9463,22 @@ typedef struct
                     usize new_cap = fs->args_cap ? fs->args_cap : 4;
                     if (fs->args_cap && fs->args_cap > SIZE_MAX / 2)
                     {
-                        fds_log(FFATAL, "FlagSet argument capacity overflow");
-                        return;
+                        fds_log(FERROR, "FlagSet argument capacity overflow");
+                        return FLAG_PARSE_ERROR;
                     }
                     if (fs->args_cap)
                         new_cap *= 2;
                     if (new_cap > SIZE_MAX / sizeof(SV))
                     {
-                        fds_log(FFATAL, "FlagSet argument allocation size overflow");
-                        return;
+                        fds_log(FERROR, "FlagSet argument allocation size overflow");
+                        return FLAG_PARSE_ERROR;
                     }
                     SV *new_args =
                         (SV *)FDS_REALLOC(fs->args, new_cap * sizeof(SV));
                     if (!new_args)
                     {
-                        fds_log(FFATAL, "Out of memory while growing FlagSet arguments");
-                        return;
+                        fds_log(FERROR, "Out of memory while growing FlagSet arguments");
+                        return FLAG_PARSE_ERROR;
                     }
                     fs->args = new_args;
                     fs->args_cap = new_cap;
@@ -9326,24 +9494,56 @@ typedef struct
             Flag *f = &fs->items[j];
             if (f->required && !f->set)
             {
-                flagset_usage(fs);
                 fds_log(FERROR, "Error: required flag -%s not provided", f->name);
-                exit(2);
+                return FLAG_PARSE_ERROR;
             }
+        }
+
+        return FLAG_PARSE_OK;
+    }
+
+    FlagParseStatus flagset_parse_sa(FlagSet *fs, const StringArray *args)
+    {
+        if (!fs || !args)
+        {
+            fds_log(FERROR, "Invalid arguments passed to flagset_parse_sa");
+            return FLAG_PARSE_ERROR;
+        }
+        if (args->size > (usize)INT32_MAX)
+        {
+            fds_log(FERROR, "Too many arguments passed to flagset_parse_sa");
+            return FLAG_PARSE_ERROR;
+        }
+        return flagset_parse_ex(fs, (s32)args->size, args->data);
+    }
+
+    void flagset_parse(FlagSet *fs, s32 argc, char **argv)
+    {
+        FlagParseStatus status = flagset_parse_ex(fs, argc, argv);
+        if (status == FLAG_PARSE_HELP)
+        {
+            exit(0);
+        }
+        if (status == FLAG_PARSE_ERROR)
+        {
+            flagset_usage(fs);
+            exit(2);
         }
     }
 
-    usize flagset_narg(FlagSet *fs) { return fs->args_count; }
+    usize flagset_narg(FlagSet *fs) { return fs ? fs->args_count : 0; }
 
     SV flagset_arg(FlagSet *fs, usize i)
     {
-        if (i >= fs->args_count)
+        if (!fs || i >= fs->args_count)
             return sv_new();
         return fs->args[i];
     }
 
     void flagset_usage(FlagSet *fs)
     {
+        if (!fs)
+            return;
         if (fs->usage_func)
         {
             fs->usage_func();
@@ -9358,13 +9558,14 @@ typedef struct
             printf("  -%s", f->name);
             if (f->type == FLAG_STRING || f->type == FLAG_INT || f->type == FLAG_FLOAT)
                 printf(" <value>");
-            else if (f->type == FLAG_STRING_LIST || f->type == FLAG_INT_LIST ||
-                     f->type == FLAG_FLOAT_LIST)
+            else if (f->type == FLAG_STRING_LIST || f->type == FLAG_STRING_ARRAY ||
+                     f->type == FLAG_INT_LIST || f->type == FLAG_FLOAT_LIST)
                 printf(" <value> (repeatable)");
             if (f->required)
                 printf(" [required]");
             printf("\n\t%s (default: %s)\n", f->usage, f->defval);
         }
+        printf("  -/flag [value]\n\tvalidate flag and value without applying it\n");
         printf("  -h, --help\n\tshow this help message\n");
     }
 
@@ -10892,10 +11093,15 @@ typedef struct
         return ini_sb_append_n(sb, &value, 1);
     }
 
+    static bool ini_is_valid_array_literal(SV value);
+
     // Append a decoded value in a representation that round-trips through the parser.
     static bool ini_append_value(SB *out, SV value)
     {
         if (!out || (value.count && !value.data)) return false;
+        if (ini_is_valid_array_literal(value))
+            return ini_sb_append_sv(out, value);
+
         bool quote = value.count == 0 ||
                      ini_is_hspace(value.data[0]) ||
                      ini_is_hspace(value.data[value.count - 1]) ||
@@ -11237,6 +11443,516 @@ typedef struct
         return ok;
     }
 
+
+    // INI extended helpers (dotted sections, strict scalars, arrays)
+    // ================================================================================================================
+
+    static bool ini_next_array_elem(SV *cursor, SV *out_elem, bool *out_quoted,
+                                    bool *out_done, char *out_buf, usize buf_cap)
+    {
+        if (out_done) *out_done = false;
+        if (out_quoted) *out_quoted = false;
+        *cursor = ini_trim_hspace(*cursor);
+        if (!cursor->count)
+        {
+            if (out_done) *out_done = true;
+            return true;
+        }
+
+        if (cursor->data[0] == '"' || cursor->data[0] == '\'')
+        {
+            char quote = cursor->data[0];
+            if (out_quoted) *out_quoted = true;
+            usize src = 1;
+            usize dst = 0;
+            bool closed = false;
+            while (src < cursor->count)
+            {
+                char c = cursor->data[src++];
+                if (c == quote)
+                {
+                    closed = true;
+                    break;
+                }
+                if (c == '\\')
+                {
+                    if (src >= cursor->count) return false;
+                    char esc = cursor->data[src++];
+                    char decoded = 0;
+                    switch (esc)
+                    {
+                        case '\\': decoded = '\\'; break;
+                        case '"':  decoded = '"';  break;
+                        case '\'': decoded = '\''; break;
+                        case 'n':  decoded = '\n'; break;
+                        case 'r':  decoded = '\r'; break;
+                        case 't':  decoded = '\t'; break;
+                        default: return false;
+                    }
+                    if (out_buf)
+                    {
+                        if (dst >= buf_cap) return false;
+                        out_buf[dst] = decoded;
+                    }
+                    ++dst;
+                }
+                else
+                {
+                    if (c == '\0') return false;
+                    if (out_buf)
+                    {
+                        if (dst >= buf_cap) return false;
+                        out_buf[dst] = c;
+                    }
+                    ++dst;
+                }
+            }
+            if (!closed) return false;
+            if (out_elem) *out_elem = out_buf ? sv_from_parts(out_buf, dst) : sv_new();
+
+            sv_remove_prefix(cursor, src);
+            *cursor = ini_trim_hspace(*cursor);
+            if (cursor->count)
+            {
+                if (cursor->data[0] != ',') return false;
+                sv_remove_prefix(cursor, 1);
+            }
+            return true;
+        }
+
+        // Bare element up to next comma
+        usize end = 0;
+        while (end < cursor->count && cursor->data[end] != ',')
+            ++end;
+        SV elem = ini_trim_hspace(sv_from_parts(cursor->data, end));
+        if (!elem.count) return false;
+        // Reject unescaped quotes or brackets inside a bare item
+        for (usize i = 0; i < elem.count; ++i)
+        {
+            char c = elem.data[i];
+            if (c == '"' || c == '\'' || c == '[' || c == ']')
+                return false;
+        }
+        if (out_elem) *out_elem = elem;
+        if (end < cursor->count)
+            sv_remove_prefix(cursor, end + 1);
+        else
+            *cursor = sv_new();
+        return true;
+    }
+
+    static bool ini_is_valid_array_literal(SV value)
+    {
+        value = ini_trim_hspace(value);
+        if (value.count < 2 || value.data[0] != '[' || value.data[value.count - 1] != ']')
+            return false;
+        SV inner = sv_from_parts(value.data + 1, value.count - 2);
+        inner = ini_trim_hspace(inner);
+        if (!inner.count) return true;
+        while (inner.count)
+        {
+            bool done = false;
+            if (!ini_next_array_elem(&inner, NULL, NULL, &done, NULL, 0))
+                return false;
+            if (done) break;
+        }
+        return true;
+    }
+
+    static bool ini_parse_strict_s32(SV s, s32 *out_value)
+    {
+        s = ini_trim_hspace(s);
+        if (!s.count || !out_value) return false;
+        char buf[64];
+        if (s.count >= sizeof(buf)) return false;
+        memcpy(buf, s.data, s.count);
+        buf[s.count] = '\0';
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(buf, &end, 10);
+        if (errno != 0 || end == buf || *end != '\0' || v < INT32_MIN || v > INT32_MAX)
+            return false;
+        *out_value = (s32)v;
+        return true;
+    }
+
+    static bool ini_parse_strict_f32(SV s, f32 *out_value)
+    {
+        s = ini_trim_hspace(s);
+        if (!s.count || !out_value) return false;
+        char buf[64];
+        if (s.count >= sizeof(buf)) return false;
+        memcpy(buf, s.data, s.count);
+        buf[s.count] = '\0';
+        char *end = NULL;
+        errno = 0;
+        float v = strtof(buf, &end);
+        if (errno != 0 || end == buf || *end != '\0')
+            return false;
+        *out_value = v;
+        return true;
+    }
+
+    static bool ini_append_escaped_quoted(SB *sb, const char *s, usize len)
+    {
+        if (!ini_sb_append_char(sb, '"')) return false;
+        for (usize i = 0; i < len; ++i)
+        {
+            char c = s[i];
+            switch (c)
+            {
+                case '\\': if (!ini_sb_append_n(sb, "\\\\", 2)) return false; break;
+                case '"':  if (!ini_sb_append_n(sb, "\\\"", 2)) return false; break;
+                case '\n': if (!ini_sb_append_n(sb, "\\n", 2)) return false; break;
+                case '\r': if (!ini_sb_append_n(sb, "\\r", 2)) return false; break;
+                case '\t': if (!ini_sb_append_n(sb, "\\t", 2)) return false; break;
+                default:   if (!ini_sb_append_char(sb, c)) return false; break;
+            }
+        }
+        return ini_sb_append_char(sb, '"');
+    }
+
+    bool ini_has_section(const IniConfig *config, const char *section)
+    {
+        if (!config) return false;
+        SV name = sv_from_cstr(ini_section_name(section));
+        return ini_find_section_view((IniConfig *)config, name) != NULL;
+    }
+
+    bool ini_has_key(const IniConfig *config, const char *section, const char *key)
+    {
+        if (!config || !key) return false;
+        SV sec_name = sv_from_cstr(ini_section_name(section));
+        SV key_sv = sv_from_cstr(key);
+        return ini_find((IniConfig *)config, sec_name, key_sv) != NULL;
+    }
+
+    bool ini_get_sections_prefix(const IniConfig *config, const char *prefix,
+                                 da_SV *out_sections)
+    {
+        if (!config || !out_sections) return false;
+        out_sections->count = 0;
+        SV pref = prefix ? sv_from_cstr(prefix) : sv_new();
+        for (usize i = 0; i < config->count; ++i)
+        {
+            SV name = config->items[i].name;
+            if (!pref.count)
+            {
+                da_push(out_sections, name);
+            }
+            else if (name.count == pref.count && memcmp(name.data, pref.data, pref.count) == 0)
+            {
+                da_push(out_sections, name);
+            }
+            else if (name.count > pref.count &&
+                     memcmp(name.data, pref.data, pref.count) == 0 &&
+                     name.data[pref.count] == '.')
+            {
+                da_push(out_sections, name);
+            }
+        }
+        return true;
+    }
+
+    bool ini_get_child_sections(const IniConfig *config, const char *prefix,
+                                da_SV *out_children)
+    {
+        if (!config || !out_children) return false;
+        out_children->count = 0;
+        SV pref = prefix ? sv_from_cstr(prefix) : sv_new();
+        for (usize i = 0; i < config->count; ++i)
+        {
+            SV name = config->items[i].name;
+            SV child = sv_new();
+            if (!pref.count)
+            {
+                usize dot = sv_find_char(name, '.');
+                if (dot != SV_NPOS) continue;
+                child = name;
+            }
+            else
+            {
+                if (name.count <= pref.count + 1) continue;
+                if (memcmp(name.data, pref.data, pref.count) != 0) continue;
+                if (name.data[pref.count] != '.') continue;
+                SV rest = sv_from_parts(name.data + pref.count + 1, name.count - pref.count - 1);
+                usize dot = sv_find_char(rest, '.');
+                child = (dot == SV_NPOS) ? rest : sv_from_parts(rest.data, dot);
+            }
+
+            bool exists = false;
+            for (usize j = 0; j < out_children->count; ++j)
+            {
+                if (sv_eq(out_children->items[j], child))
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists)
+                da_push(out_children, child);
+        }
+        return true;
+    }
+
+    bool ini_get_int_ex(const IniConfig *config, const char *section,
+                        const char *key, s32 *out_value)
+    {
+        if (!config || !key || !out_value) return false;
+        IniKV *kv = ini_find((IniConfig *)config,
+                             sv_from_cstr(ini_section_name(section)),
+                             sv_from_cstr(key));
+        if (!kv) return false;
+        return ini_parse_strict_s32(kv->value, out_value);
+    }
+
+    bool ini_get_float_ex(const IniConfig *config, const char *section,
+                          const char *key, f32 *out_value)
+    {
+        if (!config || !key || !out_value) return false;
+        IniKV *kv = ini_find((IniConfig *)config,
+                             sv_from_cstr(ini_section_name(section)),
+                             sv_from_cstr(key));
+        if (!kv) return false;
+        return ini_parse_strict_f32(kv->value, out_value);
+    }
+
+    static bool ini_sv_eq_icase_cstr(SV v, const char *lit)
+    {
+        usize len = strlen(lit);
+        if (v.count != len) return false;
+        for (usize i = 0; i < len; ++i)
+        {
+            if (tolower((unsigned char)v.data[i]) != tolower((unsigned char)lit[i]))
+                return false;
+        }
+        return true;
+    }
+
+    bool ini_get_bool_ex(const IniConfig *config, const char *section,
+                         const char *key, bool *out_value)
+    {
+        if (!config || !key || !out_value) return false;
+        IniKV *kv = ini_find((IniConfig *)config,
+                             sv_from_cstr(ini_section_name(section)),
+                             sv_from_cstr(key));
+        if (!kv) return false;
+        SV v = ini_trim_hspace(kv->value);
+        if (ini_sv_eq_icase_cstr(v, "true") || sv_eq_cstr(v, "1") ||
+            ini_sv_eq_icase_cstr(v, "yes") || ini_sv_eq_icase_cstr(v, "on"))
+        {
+            *out_value = true;
+            return true;
+        }
+        if (ini_sv_eq_icase_cstr(v, "false") || sv_eq_cstr(v, "0") ||
+            ini_sv_eq_icase_cstr(v, "no") || ini_sv_eq_icase_cstr(v, "off"))
+        {
+            *out_value = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool ini_get_sa(const IniConfig *config, const char *section,
+                    const char *key, StringArray *out_values)
+    {
+        if (!config || !key || !out_values) return false;
+        IniKV *kv = ini_find((IniConfig *)config,
+                             sv_from_cstr(ini_section_name(section)),
+                             sv_from_cstr(key));
+        if (!kv) return false;
+        SV raw = ini_trim_hspace(kv->value);
+        if (raw.count < 2 || raw.data[0] != '[' || raw.data[raw.count - 1] != ']')
+            return false;
+
+        StringArray tmp = zero;
+        SV inner = ini_trim_hspace(sv_from_parts(raw.data + 1, raw.count - 2));
+        usize buf_cap = inner.count ? inner.count : 1;
+        char *buf = (char *)FDS_MALLOC(buf_cap);
+        if (!buf) return false;
+
+        bool ok = true;
+        while (inner.count)
+        {
+            SV elem = sv_new();
+            bool done = false;
+            if (!ini_next_array_elem(&inner, &elem, NULL, &done, buf, buf_cap))
+            {
+                ok = false;
+                break;
+            }
+            if (done) break;
+            if (!sa_push_sv(&tmp, elem))
+            {
+                ok = false;
+                break;
+            }
+        }
+        FDS_FREE(buf);
+
+        if (!ok)
+        {
+            sa_free(&tmp);
+            return false;
+        }
+
+        sa_free(out_values);
+        *out_values = tmp;
+        return true;
+    }
+
+    bool ini_get_int_list(const IniConfig *config, const char *section,
+                          const char *key, da_int *out_values)
+    {
+        if (!config || !key || !out_values) return false;
+        IniKV *kv = ini_find((IniConfig *)config,
+                             sv_from_cstr(ini_section_name(section)),
+                             sv_from_cstr(key));
+        if (!kv) return false;
+        SV raw = ini_trim_hspace(kv->value);
+        if (raw.count < 2 || raw.data[0] != '[' || raw.data[raw.count - 1] != ']')
+            return false;
+
+        da_int tmp = zero;
+        SV inner = ini_trim_hspace(sv_from_parts(raw.data + 1, raw.count - 2));
+        bool ok = true;
+        while (inner.count)
+        {
+            SV elem = sv_new();
+            bool quoted = false;
+            bool done = false;
+            if (!ini_next_array_elem(&inner, &elem, &quoted, &done, NULL, 0) || quoted)
+            {
+                ok = false;
+                break;
+            }
+            if (done) break;
+            s32 v = 0;
+            if (!ini_parse_strict_s32(elem, &v))
+            {
+                ok = false;
+                break;
+            }
+            da_push(&tmp, v);
+        }
+
+        if (!ok)
+        {
+            da_free(&tmp);
+            return false;
+        }
+
+        da_free(out_values);
+        *out_values = tmp;
+        return true;
+    }
+
+    bool ini_get_float_list(const IniConfig *config, const char *section,
+                            const char *key, da_float *out_values)
+    {
+        if (!config || !key || !out_values) return false;
+        IniKV *kv = ini_find((IniConfig *)config,
+                             sv_from_cstr(ini_section_name(section)),
+                             sv_from_cstr(key));
+        if (!kv) return false;
+        SV raw = ini_trim_hspace(kv->value);
+        if (raw.count < 2 || raw.data[0] != '[' || raw.data[raw.count - 1] != ']')
+            return false;
+
+        da_float tmp = zero;
+        SV inner = ini_trim_hspace(sv_from_parts(raw.data + 1, raw.count - 2));
+        bool ok = true;
+        while (inner.count)
+        {
+            SV elem = sv_new();
+            bool quoted = false;
+            bool done = false;
+            if (!ini_next_array_elem(&inner, &elem, &quoted, &done, NULL, 0) || quoted)
+            {
+                ok = false;
+                break;
+            }
+            if (done) break;
+            f32 v = 0.0f;
+            if (!ini_parse_strict_f32(elem, &v))
+            {
+                ok = false;
+                break;
+            }
+            da_push(&tmp, v);
+        }
+
+        if (!ok)
+        {
+            da_free(&tmp);
+            return false;
+        }
+
+        da_free(out_values);
+        *out_values = tmp;
+        return true;
+    }
+
+    bool ini_set_sa(IniConfig *config, const char *section,
+                    const char *key, const StringArray *values)
+    {
+        if (!config || !key || !values) return false;
+        SB sb = zero;
+        bool ok = ini_sb_append_char(&sb, '[');
+        for (usize i = 0; ok && i < values->size; ++i)
+        {
+            if (i > 0) ok = ini_sb_append_n(&sb, ", ", 2);
+            if (!ok) break;
+            const char *s = values->data[i] ? values->data[i] : "";
+            ok = ini_append_escaped_quoted(&sb, s, strlen(s));
+        }
+        if (ok) ok = ini_sb_append_char(&sb, ']');
+        if (ok) ok = ini_set(config, section, key, sb.items ? sb.items : "[]");
+        sb_free(&sb);
+        return ok;
+    }
+
+    bool ini_set_int_list(IniConfig *config, const char *section,
+                          const char *key, const s32 *values, usize count)
+    {
+        if (!config || !key || (count && !values)) return false;
+        SB sb = zero;
+        bool ok = ini_sb_append_char(&sb, '[');
+        char num[32];
+        for (usize i = 0; ok && i < count; ++i)
+        {
+            if (i > 0) ok = ini_sb_append_n(&sb, ", ", 2);
+            if (!ok) break;
+            int n = fds_snprintf(num, sizeof(num), "%d", (int)values[i]);
+            if (n < 0 || (usize)n >= sizeof(num)) { ok = false; break; }
+            ok = ini_sb_append_n(&sb, num, (usize)n);
+        }
+        if (ok) ok = ini_sb_append_char(&sb, ']');
+        if (ok) ok = ini_set(config, section, key, sb.items ? sb.items : "[]");
+        sb_free(&sb);
+        return ok;
+    }
+
+    bool ini_set_float_list(IniConfig *config, const char *section,
+                            const char *key, const f32 *values, usize count)
+    {
+        if (!config || !key || (count && !values)) return false;
+        SB sb = zero;
+        bool ok = ini_sb_append_char(&sb, '[');
+        char num[64];
+        for (usize i = 0; ok && i < count; ++i)
+        {
+            if (i > 0) ok = ini_sb_append_n(&sb, ", ", 2);
+            if (!ok) break;
+            int n = fds_snprintf(num, sizeof(num), "%g", (f64)values[i]);
+            if (n < 0 || (usize)n >= sizeof(num)) { ok = false; break; }
+            ok = ini_sb_append_n(&sb, num, (usize)n);
+        }
+        if (ok) ok = ini_sb_append_char(&sb, ']');
+        if (ok) ok = ini_set(config, section, key, sb.items ? sb.items : "[]");
+        sb_free(&sb);
+        return ok;
+    }
 
     // INI parse fuctions End
     // ================================================================================================================
@@ -17353,8 +18069,6 @@ typedef struct
     {
         switch (lm)
         {
-        case FDS_FMT_LEN_NONE:
-        case FDS_FMT_LEN_CAP_L:
         case FDS_FMT_LEN_HH: return (signed char)va_arg(*ap, int);
         case FDS_FMT_LEN_H: return (short)va_arg(*ap, int);
         case FDS_FMT_LEN_L: return (s64)va_arg(*ap, long);
@@ -17370,8 +18084,6 @@ typedef struct
     {
         switch (lm)
         {
-        case FDS_FMT_LEN_NONE:
-        case FDS_FMT_LEN_CAP_L:
         case FDS_FMT_LEN_HH:
 #if UCHAR_MAX <= INT_MAX
             return (unsigned char)va_arg(*ap, int);
@@ -17919,8 +18631,6 @@ typedef struct
                 usize written = sb->count - start_count;
                 switch (lm)
                 {
-                case FDS_FMT_LEN_NONE:
-                case FDS_FMT_LEN_CAP_L:
                 case FDS_FMT_LEN_HH: *va_arg(args, signed char *) = (signed char)written; break;
                 case FDS_FMT_LEN_H: *va_arg(args, short *) = (short)written; break;
                 case FDS_FMT_LEN_L: *va_arg(args, long *) = (long)written; break;
