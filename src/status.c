@@ -21,9 +21,15 @@ const char *status_update_check(const App *a)
         return "up to date";
     case UPDATE_FAILED:
         return a->update.latest[0] ? "update available" : "offline";
-    default:
-        return "";
+    case UPDATE_IDLE:
+    case UPDATE_DISABLED:
+    case UPDATE_DOWNLOADING:
+    case UPDATE_UNPACKING:
+    case UPDATE_INSTALLING:
+    case UPDATE_RESTART:
+        break;
     }
+    return "";
 }
 
 StatusLine status_settings(const App *a)
@@ -125,7 +131,12 @@ void status_updating(const App *a, UpdateProgress *out)
         out->progress = measured;
         snprintf(out->detail, sizeof(out->detail), "%lld / %lld files", (long long)u->done, (long long)u->total);
         break;
-    default:
+    case UPDATE_IDLE:
+    case UPDATE_DISABLED:
+    case UPDATE_CHECKING:
+    case UPDATE_UP_TO_DATE:
+    case UPDATE_RESTART:
+    case UPDATE_FAILED:
         out->item = "Everything is in place";
         snprintf(out->detail, sizeof(out->detail), "Starting v%s", u->latest);
         break;
@@ -161,11 +172,19 @@ void status_startup(const App *a, f32 shown, char *out, usize cap)
     case UPDATE_UP_TO_DATE:
         snprintf(out, cap, "Up to date  ·  v%s", LAUNCHER_VERSION);
         break;
-    default:
-        if (a->update.stage == UPDATE_FAILED && !a->update.latest[0])
+    case UPDATE_FAILED:
+        if (!a->update.latest[0])
+        {
             snprintf(out, cap, "Offline  ·  update check skipped");
-        else
-            snprintf(out, cap, "Update found  ·  v%s", a->update.latest);
+            break;
+        }
+        snprintf(out, cap, "Update found  ·  v%s", a->update.latest);
+        break;
+    case UPDATE_DOWNLOADING:
+    case UPDATE_UNPACKING:
+    case UPDATE_INSTALLING:
+    case UPDATE_RESTART:
+        snprintf(out, cap, "Update found  ·  v%s", a->update.latest);
         break;
     }
 }

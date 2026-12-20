@@ -1,6 +1,11 @@
 // access() and getenv() beyond ISO C, getifaddrs() beyond POSIX.
+// The precompiled header may have set them already.
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #include "linux.h"
 #include "../platform.h"
 

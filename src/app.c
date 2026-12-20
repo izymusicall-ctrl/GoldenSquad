@@ -67,9 +67,13 @@ bool update_window_visible(const App *a)
     case UPDATE_FAILED:
         // A failed check (offline, GitHub down) stays quiet; a failed update does not.
         return a->update.latest[0] != '\0';
-    default:
-        return false;
+    case UPDATE_IDLE:
+    case UPDATE_DISABLED:
+    case UPDATE_CHECKING:
+    case UPDATE_UP_TO_DATE:
+        break;
     }
+    return false;
 }
 
 bool update_checked(const App *a)
@@ -116,28 +120,20 @@ bool app_enabled(const App *a, Control c)
         return (s32)(c - NEWS_FIRST) < a->feed.count;
     if (c >= READER_ITEM_FIRST && c <= READER_ITEM_LAST)
         return (s32)(c - READER_ITEM_FIRST) < a->feed.count;
-    switch (c)
-    {
-    case NICK:
-    case ACCOUNT:
-        // A start in progress still uses the account, so it stays until the start is over.
+    // A start in progress still uses the account, so it stays until the start is over.
+    if (c == NICK || c == ACCOUNT)
         return a->state != PREPARING && !a->signing_in;
-    case PLAY:
+    if (c == PLAY)
         return a->state != PREPARING;
-    case BROWSE:
+    if (c == BROWSE)
         return !a->picking;
-    case ACCOUNT_LOGIN_TAB:
-    case ACCOUNT_REGISTER_TAB:
-    case ACCOUNT_SUBMIT:
+    if (c == ACCOUNT_LOGIN_TAB || c == ACCOUNT_REGISTER_TAB || c == ACCOUNT_SUBMIT)
         return !a->signing_in;
-    case ACCOUNT_REPEAT:
+    if (c == ACCOUNT_REPEAT)
         return a->registering;
-    case UPDATE_RETRY:
-    case UPDATE_SKIP:
+    if (c == UPDATE_RETRY || c == UPDATE_SKIP)
         return a->update.stage == UPDATE_FAILED;
-    default:
-        return true;
-    }
+    return true;
 }
 
 static void open_news(App *a, s32 index)
@@ -221,7 +217,20 @@ void app_activate(App *a, Control c)
     case UPDATE_SKIP:
         a->update_dismissed = true;
         break;
-    default:
+    // The slider and the text fields react to the press itself (ui/input.c);
+    // the rows of builds and news are handled above.
+    case NONE:
+    case SLIDER:
+    case ACCOUNT_NICK:
+    case ACCOUNT_PASSWORD:
+    case ACCOUNT_REPEAT:
+    case BUILD_FIRST:
+    case BUILD_LAST:
+    case NEWS_FIRST:
+    case NEWS_LAST:
+    case READER_ITEM_FIRST:
+    case READER_ITEM_LAST:
+    case CONTROL_COUNT:
         break;
     }
 }
@@ -363,7 +372,9 @@ void app_next_field(App *a)
     case EDIT_PASSWORD:
         app_edit(a, a->registering ? EDIT_REPEAT : EDIT_NICK);
         break;
-    default:
+    case EDIT_NONE:
+    case EDIT_REPEAT:
+    case EDIT_PATH:
         app_edit(a, EDIT_NICK);
         break;
     }

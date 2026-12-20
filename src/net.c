@@ -2,7 +2,12 @@
 // WinINet on Windows. Kept in its own file because the Windows side pulls in
 // <windows.h>, which must never meet raylib.h.
 #define FDS_EXT_HTTP_IMPL
+// Its switch over libcurl's error codes names the ones it tells apart and
+// leaves the other ninety to `default`.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wswitch-enum"
 #include "fds_ext_http.h"
+#pragma GCC diagnostic pop
 #include "net.h"
 #include "version.h"
 #include <stdio.h>
