@@ -17,9 +17,9 @@ typedef struct
     Account account;
 } GameAccount;
 
-// Play, on a background thread: bring the build's pack up to date
-// (pack.h), check the saved session when the build's server has accounts
-// (auth.h), install whatever Minecraft, Java and NeoForge files are missing
+// Play, on a background thread: check the saved session when the build's
+// server has accounts (auth.h), bring the build's pack up to date (pack.h),
+// install whatever Minecraft, Java and NeoForge files are missing
 // (minecraft.h), start the game and wait until it closes. The build lives in
 // <root>/<build id>. `account` is the saved session for `player`, or NULL.
 // Does nothing while a previous start or game is running.

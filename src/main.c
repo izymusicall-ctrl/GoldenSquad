@@ -1,106 +1,85 @@
 #include "app.h"
-#include "theme.h"
 #include "assets.h"
-#include "views.h"
+#include "embedded.h"
 #include "news.h"
-#include "settings.h"
-#include "folder_picker.h"
+#include "theme.h"
+#include "ui.h"
 #include "updater.h"
-#include "game.h"
-#include "auth.h"
-#include "signin.h"
+#include "views.h"
 #include <math.h>
 
+// The launcher is two halves that meet here: `app` knows and decides
+// (app.h), `ui` shows it and listens to the mouse and keyboard (ui.h).
+// Both are static: tens of kilobytes that have no business on the stack.
+static App app;
+static Ui ui;
 
-bool app_init(App *a)
+static bool start(void)
 {
     assets_locate();
-    a->nickname =  sb_from_cstr("GoldenPlayer");
-    // Room for the longest password up front: a buffer that grows would leave
-    // copies of it behind in freed memory.
-    a->password = sb_from_cstr("");
-    sb_reserve(&a->password, PASSWORD_LIMIT + 1);
-    a->password_repeat = sb_from_cstr("");
-    sb_reserve(&a->password_repeat, PASSWORD_LIMIT + 1);
-    a->draft_path_text = sb_from_cstr("");
-    a->ram =       RAM_DEFAULT;
-    a->draft_ram = RAM_DEFAULT;
-    if (!settings_default_install_dir(&a->install_dir))
-        fds_log(FWARN, "No default install folder, the player has to choose one");
-    settings_load(a);
-    
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIDDEN);
-    InitWindow(WINDOW_W, WINDOW_H, "GoldenSquad");
-    
-    if (!IsWindowReady()) return false;
-    
-    fit_initial_window();
-    
-    SetExitKey(KEY_NULL);
-    SetTargetFPS(FPS);
-    assets_load(&a->assets);
-    news_load(&a->feed, NEWS_DIR);
+    embedded_install();
+    app_init(&app);
+    if (!ui_open(&ui))
+        return false;
+    news_load(&app.feed, NEWS_DIR);
     updater_start(GetApplicationDirectory());
-    a->splash = true;
-    a->splash_epoch = GetTime();
     return true;
 }
-void app_shutdown(App *a)
+
+static void stop(void)
 {
-    DisableEventWaiting();
-    settings_save(a);
-    auth_wipe(a->password.items, a->password.capacity);
-    sb_free(&a->password);
-    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
-    sb_free(&a->password_repeat);
-    auth_wipe(&a->account, sizeof(a->account));
-    sb_free(&a->draft_path_text);
-    fds_path_free(&a->install_dir);
-    fds_path_free(&a->draft_dir);
-    folder_picker_shutdown();
-    game_shutdown();
-    signin_shutdown();
-    auth_shutdown();
-    updater_shutdown();
-    news_unload(&a->feed);
-    assets_unload(&a->assets);
-    CloseWindow();
+    app_shutdown(&app);
+    news_unload(&app.feed);
+    ui_close(&ui);
 }
+
+// Draws only when something changes: an idle launcher sleeps until the next
+// input event instead of redrawing the same picture sixty times a second.
+static void wait_for_events(bool waiting)
+{
+    if (ui.waiting == waiting)
+        return;
+    if (waiting)
+        EnableEventWaiting();
+    else
+        DisableEventWaiting();
+    ui.waiting = waiting;
+}
+
+static void frame(void)
+{
+    const Layout layout = layout_make(GetScreenWidth(), GetScreenHeight());
+    app_tick(&app);
+    if (ui_hidden_for_game(&ui, &app))
+    {
+        // Minecraft is running: nothing to draw, only check on it now and then.
+        WaitTime(0.25);
+        PollInputEvents();
+        return;
+    }
+    ui_input(&ui, &app, &layout);
+    const bool moving = ui_animate(&ui, &app, fminf(GetFrameTime(), 0.05f));
+    // The launcher is in view once the splash curtain has opened.
+    if (!ui.splash && ui.anim.open >= 1)
+        app_greet(&app);
+    wait_for_events(!moving && !app_busy(&app));
+
+    BeginDrawing();
+    render(&ui, &app, &layout, GetTime());
+    DrawFPS(0, 0);
+    EndDrawing();
+}
+
 int main(void)
 {
-    App a zeroe;
-    if (!app_init(&a))
+    if (!start())
         return 1;
+    while (!WindowShouldClose() && !app.restart)
+        frame();
+    stop();
 
-    while (!WindowShouldClose() && !a.restart)
-    {
-        Layout l = layout_make(GetScreenWidth(), GetScreenHeight());
-        bool active = app_update(&a, &l, fminf(GetFrameTime(), 0.05f));
-        if (IsWindowHidden())
-        {
-            // Minecraft is running: nothing to draw, only check on it now and then.
-            WaitTime(0.25);
-            PollInputEvents();
-            continue;
-        }
-        const bool should_wait = !active;
-        if (a.waiting != should_wait)
-        {
-            if (active)
-                DisableEventWaiting();
-            else
-                EnableEventWaiting();
-            a.waiting = should_wait;
-        }
-        BeginDrawing();
-        render(&a, &l, GetTime());
-        DrawFPS(0, 0);
-        EndDrawing();
-    }
-
-    app_shutdown(&a);
-    if (a.restart && !updater_relaunch())
-        return 1;
+    const bool relaunched = !app.restart || updater_relaunch();
+    fds_thread_cleanup();
     fds_allocator_destroy(fds_allocator_current());
-    return 0;
+    return relaunched ? 0 : 1;
 }

@@ -1,12 +1,15 @@
 #include "download.h"
 #include "files.h"
-#include "fds_ext_http.h"
+#include "net.h"
 #include <string.h>
 
 // Minecraft's assets are thousands of small files, so several connections
 // work through the list at once.
 #define DOWNLOAD_WORKERS  8
-#define DOWNLOAD_ATTEMPTS 3
+// A file that fails (a dropped connection, a server that does not answer in
+// time) is tried again this many times, after 1, 2, 4, 8 and 16 seconds.
+#define DOWNLOAD_RETRIES  5
+#define RETRY_DELAY_MS    1000
 
 typedef struct
 {
@@ -90,21 +93,10 @@ static bool on_progress(void *user, u64 downloaded, u64 total)
     return !stop(worker->batch);
 }
 
-static const char *file_name(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-#ifdef _WIN32
-    const char *backslash = strrchr(path, '\\');
-    if (!slash || (backslash && backslash > slash))
-        slash = backslash;
-#endif
-    return slash ? slash + 1 : path;
-}
-
 static bool fail(Batch *batch, const char *what, const Download *d)
 {
     fds_atomic_store_s32(&batch->failed, 1);
-    return task_fail(batch->task, "%s %s", what, file_name(d->path));
+    return task_fail(batch->task, "%s %s", what, files_name(d->path));
 }
 
 static bool fetch(Worker *worker, FdsHttpContext *http, usize index)
@@ -116,31 +108,26 @@ static bool fetch(Worker *worker, FdsHttpContext *http, usize index)
     if (!files_join(temp, sizeof(temp), batch->temp_dir, name))
         return fail(batch, "The path is too long for", d);
 
-    FdsHttpOptions options = fds_http_options_default();
-    options.user_agent = "GoldenSquad-Launcher";
-    options.connect_timeout_ms = 15000;
+    FdsHttpOptions options = net_options();
+    options.connect_timeout_ms = 30000;
+    // Slow Wi-Fi with eight files at once times out now and then; fds_ext_http
+    // retries those (and 5xx answers) itself. A retry starts the file over,
+    // and on_progress() counts from where it was, so progress stays right.
+    options.retry_count = DOWNLOAD_RETRIES;
+    options.retry_delay_ms = RETRY_DELAY_MS;
     options.progress = on_progress;
     options.progress_user = worker;
 
-    task_item(batch->task, file_name(d->path));
-    FdsHttpResponse response = {0};
-    for (s32 attempt = 0; attempt < DOWNLOAD_ATTEMPTS; attempt++)
-    {
-        // A retry starts the file over, so take back what it counted.
-        task_add(batch->task, -worker->reported);
-        worker->reported = 0;
-        response = fds_http_download_file(http, d->url, temp, &options);
-        if (response.result != FDS_HTTP_NETWORK_ERROR)
-            break;
-        fds_log(FWARN, "Retrying %s: %s", d->url, response.error);
-    }
+    task_item(batch->task, files_name(d->path));
+    const FdsHttpResponse response = fds_http_download_file(http, d->url, temp, &options);
     if (stop(batch))
         return false;
     if (response.result != FDS_HTTP_OK)
     {
         fds_atomic_store_s32(&batch->failed, 1);
-        return task_fail(batch->task, "Could not download %s: %s", file_name(d->path),
-                         response.error[0] ? response.error : fds_http_result_string(response.result));
+        // Finished files stay, so Play carries on from here.
+        return task_fail(batch->task, "Could not download %s (%s). Press Play to continue.", files_name(d->path),
+                         net_error(&response));
     }
 
     char sha[SHA1_HEX_SIZE];

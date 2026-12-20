@@ -1,7 +1,7 @@
 #include "pack.h"
 #include "download.h"
 #include "files.h"
-#include "fds_ext_http.h"
+#include "net.h"
 #include "json/json.h"
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +11,7 @@
 // installed pack.json.
 
 #define STATE_DIR     ".goldensquad"
+#define PACK_FILE_MAX ((s64)1 << 40) // 1 TiB: larger "size" values are damage
 #define PACK_MAX_SIZE (16 * 1024 * 1024)
 
 typedef struct
@@ -31,36 +32,29 @@ typedef struct
 // pack.json
 // ================================================================================================================
 
-// Relative, '/' separated, without empty, "." or ".." parts: a pack can only
-// ever write inside the game folder.
+// A path inside the game folder (files.h) that leaves the launcher's own
+// STATE_DIR alone: the pack must not overwrite what it remembers.
 static bool valid_path(SV path)
 {
-    if (path.count == 0 || path.count >= PATH_CAP)
-        return false;
-    usize start = 0;
-    for (usize i = 0; i <= path.count; i++)
+    const SV state = SV(STATE_DIR);
+    if (path.count >= state.count && (path.count == state.count || path.data[state.count] == '/'))
     {
-        if (i < path.count && path.data[i] != '/')
-        {
-            const u8 c = (u8)path.data[i];
-            if (c < 0x20 || c == '\\' || c == ':')
-                return false;
-            continue;
-        }
-        const SV part = {.count = i - start, .data = path.data + start};
-        if (part.count == 0 || sv_eq(part, SV(".")) || sv_eq(part, SV("..")))
+        char first[sizeof(STATE_DIR)];
+        memcpy(first, path.data, state.count);
+        first[state.count] = '\0';
+        if (files_same_path(first, STATE_DIR))
             return false;
-        start = i + 1;
     }
-    return true;
+    return files_valid_relative(path);
 }
 
 static bool valid_sha1(SV sha)
 {
-    if (sha.count != SHA1_HEX_SIZE - 1)
+    // Lower case only: it is compared with the digest sha1_file() prints.
+    if (sha.count != SHA1_HEX_SIZE - 1 || !sv_is_hex(sha))
         return false;
     for (usize i = 0; i < sha.count; i++)
-        if (!((sha.data[i] >= '0' && sha.data[i] <= '9') || (sha.data[i] >= 'a' && sha.data[i] <= 'f')))
+        if (sha.data[i] >= 'A' && sha.data[i] <= 'F')
             return false;
     return true;
 }
@@ -103,6 +97,15 @@ static bool copy_auth_server(char *out, usize cap, SV url)
     return true;
 }
 
+// A UDP port, or 0 when the field is missing.
+static bool copy_port(u16 *out, f64 port)
+{
+    if (port < 0 || port > 65535 || port != (f64)(s32)port)
+        return false;
+    *out = (u16)port;
+    return true;
+}
+
 static void pack_free(Pack *pack)
 {
     for (usize i = 0; i < pack->count; i++)
@@ -123,7 +126,8 @@ static bool pack_parse(SV text, Pack *pack)
                            json_get_string(&doc.root, "minecraft", "")) &&
               copy_version(pack->info.neoforge, sizeof(pack->info.neoforge),
                            json_get_string(&doc.root, "neoforge", "")) &&
-              copy_auth_server(pack->info.auth, sizeof(pack->info.auth), json_get_string(&doc.root, "auth", ""));
+              copy_auth_server(pack->info.auth, sizeof(pack->info.auth), json_get_string(&doc.root, "auth", "")) &&
+              copy_port(&pack->info.discover, json_get_number(&doc.root, "discover", 0));
     if (ok && files->as.array.count > 0)
         pack->files = fds_alloc(files->as.array.count * sizeof(PackFile));
 
@@ -133,7 +137,8 @@ static bool pack_parse(SV text, Pack *pack)
         const SV path = json_get_string(entry, "path", "");
         const SV sha = json_get_string(entry, "sha1", "");
         const f64 size = json_get_number(entry, "size", -1);
-        ok = valid_path(path) && valid_sha1(sha) && size >= 0;
+        // Whole bytes, and few enough that adding them all up cannot overflow.
+        ok = valid_path(path) && valid_sha1(sha) && size >= 0 && size <= (f64)PACK_FILE_MAX && size == (f64)(s64)size;
         if (!ok)
             break;
         PackFile *file = &pack->files[pack->count++];
@@ -161,7 +166,7 @@ static bool pack_parse(SV text, Pack *pack)
 static const PackFile *pack_find(const Pack *pack, const char *path)
 {
     for (usize i = 0; i < pack->count; i++)
-        if (!strcmp(pack->files[i].path, path))
+        if (files_same_path(pack->files[i].path, path))
             return &pack->files[i];
     return NULL;
 }
@@ -171,7 +176,7 @@ static bool pack_mirrors(const Pack *pack, const char *path)
     for (usize i = 0; i < pack->mirror.size; i++)
     {
         const usize len = strlen(pack->mirror.data[i]);
-        if (!strncmp(path, pack->mirror.data[i], len) && path[len] == '/')
+        if (files_same_prefix(path, pack->mirror.data[i], len) && path[len] == '/')
             return true;
     }
     return false;
@@ -181,22 +186,25 @@ static bool pack_mirrors(const Pack *pack, const char *path)
 // ================================================================================================================
 
 // The pack's files sit in minecraft/ beside pack.json.
-static bool file_url(char *out, usize cap, const char *pack_url, const char *path)
+static const char *file_url(const char *pack_url, const char *path)
 {
+    static const char folder[] = "minecraft/";
     const char *slash = strrchr(pack_url, '/');
     if (!slash)
-        return false;
-    s32 n = snprintf(out, cap, "%.*sminecraft/", (s32)(slash + 1 - pack_url), pack_url);
-    if (n <= 0 || (usize)n >= cap)
-        return false;
-    usize len = (usize)n;
+        return NULL;
+    const usize base = (usize)(slash + 1 - pack_url);
+    // Room for every byte of the path as "%XX".
+    char *out = temp_buf(base + sizeof(folder) + 3 * strlen(path));
+    if (!out)
+        return NULL;
+    memcpy(out, pack_url, base);
+    memcpy(out + base, folder, sizeof(folder) - 1);
+    usize len = base + sizeof(folder) - 1;
     static const char hex[] = "0123456789ABCDEF";
     for (const u8 *c = (const u8 *)path; *c; c++)
     {
         const bool plain = (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') ||
                            *c == '-' || *c == '_' || *c == '.' || *c == '~' || *c == '/';
-        if (len + 4 > cap)
-            return false;
         if (plain)
             out[len++] = (char)*c;
         else
@@ -207,7 +215,7 @@ static bool file_url(char *out, usize cap, const char *pack_url, const char *pat
         }
     }
     out[len] = '\0';
-    return true;
+    return out;
 }
 
 static bool needs_download(const char *local, const PackFile *file, const Pack *pack, const Pack *installed)
@@ -236,10 +244,11 @@ static bool plan(const char *url, const char *game_dir, const Pack *pack, const 
     {
         if (task_cancelled(task))
             return false;
+        TEMP_SCOPE();
         const PackFile *file = &pack->files[i];
-        char local[PATH_CAP], remote[4096];
-        if (!files_join(local, sizeof(local), game_dir, file->path) ||
-            !file_url(remote, sizeof(remote), url, file->path))
+        const char *local = files_temp_path("%s/%s", game_dir, file->path);
+        const char *remote = file_url(url, file->path);
+        if (!local || !remote)
             return task_fail(task, "The path of %s is too long", file->path);
         task_item(task, file->path);
         if (needs_download(local, file, pack, installed))
@@ -251,20 +260,28 @@ static bool plan(const char *url, const char *game_dir, const Pack *pack, const 
 
 static void remove_file(const char *game_dir, const char *path)
 {
-    char local[PATH_CAP];
-    if (!files_join(local, sizeof(local), game_dir, path) || fds_file_exists(local) != 0)
+    TEMP_SCOPE();
+    const char *local = files_temp_path("%s/%s", game_dir, path);
+    if (!local || fds_file_exists(local) != 0)
         return;
     fds_log(FINFO, "Removing %s, the pack no longer ships it", path);
     if (fds_file_delete_force(local) != 0)
         fds_log(FWARN, "Could not remove %s", local);
 }
 
-static void remove_stale(const char *game_dir, const Pack *pack, const Pack *installed)
+// Files the last install had and this pack no longer ships go before
+// anything is downloaded: a new file may need their place (a file that
+// became a folder, or a folder that became a file).
+static void remove_dropped(const char *game_dir, const Pack *pack, const Pack *installed)
 {
     for (usize i = 0; i < installed->count; i++)
         if (!pack_find(pack, installed->files[i].path))
             remove_file(game_dir, installed->files[i].path);
+}
 
+// Mirrored folders keep only what the pack ships, once it is all in place.
+static void remove_stale(const char *game_dir, const Pack *pack)
+{
     for (usize i = 0; i < pack->mirror.size; i++)
     {
         StringArray found zeroe;
@@ -276,24 +293,18 @@ static void remove_stale(const char *game_dir, const Pack *pack, const Pack *ins
     }
 }
 
-static bool fetch_pack(const char *url, void **data, usize *size, Task *task)
+// Downloads the pack.json at `url` into `text` (free() it after use) and
+// reads it into `pack` (pack_free() it after use).
+static bool fetch_pack(const char *url, Pack *pack, void **text, usize *size, Task *task)
 {
-    FdsHttpContext *http = fds_http_context_create();
-    if (!http)
-        return task_fail(task, "Could not start a network connection");
-    FdsHttpOptions options = fds_http_options_default();
-    options.user_agent = "GoldenSquad-Launcher";
-    options.connect_timeout_ms = 15000;
-    options.timeout_ms = 30000;
-    options.max_download_size = PACK_MAX_SIZE;
-    FdsHttpResponse response = fds_http_download_mem(http, url, data, size, &options);
-    fds_http_context_destroy(http);
-    if (response.result == FDS_HTTP_OK)
+    char error[256];
+    if (!net_fetch(url, PACK_MAX_SIZE, text, size, error, sizeof(error)))
+        return task_fail(task, "Could not download the build: %s", error);
+    if (pack_parse((SV){.count = *size, .data = *text}, pack))
         return true;
-    free(*data);
-    *data = NULL;
-    return task_fail(task, "Could not download the build: %s",
-                     response.error[0] ? response.error : fds_http_result_string(response.result));
+    free(*text);
+    *text = NULL;
+    return task_fail(task, "The build's pack.json is damaged");
 }
 
 static void read_installed(const char *state_file, Pack *installed)
@@ -312,44 +323,38 @@ static void read_installed(const char *state_file, Pack *installed)
 bool pack_info(const char *url, PackInfo *info, Task *task)
 {
     FDS_ASSERT(url && info && task, "Invalid arguments to pack_info()");
+    Pack pack;
     void *data = NULL;
     usize size = 0;
-    if (!fetch_pack(url, &data, &size, task))
+    if (!fetch_pack(url, &pack, &data, &size, task))
         return false;
-    Pack pack;
-    const bool ok = pack_parse((SV){.count = size, .data = data}, &pack);
-    free(data);
-    if (!ok)
-        return task_fail(task, "The build's pack.json is damaged");
     *info = pack.info;
     pack_free(&pack);
+    free(data);
     return true;
 }
 
 bool pack_install(const char *url, const char *game_dir, PackInfo *info, Task *task)
 {
     FDS_ASSERT(url && game_dir && info && task, "Invalid arguments to pack_install()");
-    char state_dir[PATH_CAP], state_file[PATH_CAP], download_dir[PATH_CAP];
-    if (!files_join(state_dir, sizeof(state_dir), game_dir, STATE_DIR) ||
-        !files_join(state_file, sizeof(state_file), state_dir, "pack.json") ||
-        !files_join(download_dir, sizeof(download_dir), state_dir, "download"))
+    TEMP_SCOPE();
+    const char *state_dir = files_temp_path("%s/%s", game_dir, STATE_DIR);
+    const char *state_file = files_temp_path("%s/%s/pack.json", game_dir, STATE_DIR);
+    const char *download_dir = files_temp_path("%s/%s/download", game_dir, STATE_DIR);
+    if (!state_dir || !state_file || !download_dir)
         return task_fail(task, "The install folder path is too long");
     if (fds_dir_create_all(game_dir) != 0)
         return task_fail(task, "Could not create %s. Choose another install folder in the settings.", game_dir);
 
     task_stage(task, "Checking for build updates", 0, false);
+    Pack pack, installed;
     void *data = NULL;
     usize size = 0;
-    if (!fetch_pack(url, &data, &size, task))
+    if (!fetch_pack(url, &pack, &data, &size, task))
         return false;
-    Pack pack, installed;
-    if (!pack_parse((SV){.count = size, .data = data}, &pack))
-    {
-        free(data);
-        return task_fail(task, "The build's pack.json is damaged");
-    }
     read_installed(state_file, &installed);
 
+    remove_dropped(game_dir, &pack, &installed);
     Downloads needed = {0};
     bool ok = plan(url, game_dir, &pack, &installed, &needed, task);
     if (ok)
@@ -359,7 +364,7 @@ bool pack_install(const char *url, const char *game_dir, PackInfo *info, Task *t
     }
     if (ok)
     {
-        remove_stale(game_dir, &pack, &installed);
+        remove_stale(game_dir, &pack);
         if (fds_dir_create_all(state_dir) != 0 || !fds_file_write_bytes(state_file, data, size))
             fds_log(FWARN, "Could not save %s, the next start checks every file again", state_file);
         fds_log(FINFO, "Build up to date in %s: %zu files, %zu downloaded", game_dir, pack.count, needed.count);

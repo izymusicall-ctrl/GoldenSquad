@@ -1,5 +1,6 @@
 #include "signin.h"
 #include "auth.h"
+#include "lan.h"
 #include "pack.h"
 #include "task.h"
 #include "fds_ext_http.h"
@@ -26,15 +27,17 @@ static s32 signin_thread(void *arg)
     fds_unused(arg);
     Task *task = &job.task;
     PackInfo info;
+    ServerAddress server;
     Account account = {0};
     char message[256];
     if (!fds_http_init())
         task_fail(task, "Could not start the network library");
     else if (pack_info(job.pack_url, &info, task))
     {
-        if (!info.auth[0])
+        if (!info.auth[0] && !info.discover)
             task_fail(task, "This build's server has no accounts, just press Play");
-        else if (auth_login(info.auth, job.name, job.password, job.registering, &account, message,
+        else if (lan_server_address(&info, &server, task) &&
+                 auth_login(server.auth, job.name, job.password, job.registering, &account, message,
                             sizeof(message)) != AUTH_OK)
             task_fail(task, "%s", message);
     }

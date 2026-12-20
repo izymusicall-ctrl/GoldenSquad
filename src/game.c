@@ -1,6 +1,7 @@
 #include "game.h"
 #include "auth.h"
 #include "files.h"
+#include "lan.h"
 #include "minecraft.h"
 #include "pack.h"
 #include "task.h"
@@ -46,13 +47,17 @@ static bool account_failed(GameAccountEvent event, const char *message)
 
 // Builds whose server has accounts only let signed in players through, with
 // the session the account window got (signin.h) while the server still
-// accepts it. `account` stays empty for builds without accounts.
-static bool sign_in(const PackInfo *info, Account *account, Task *task)
+// accepts it. `account` stays empty for builds without accounts; `server`
+// says where the server is when it was found on the local network.
+static bool sign_in(const PackInfo *info, Account *account, ServerAddress *server, Task *task)
 {
     *account = (Account){0};
-    if (!info->auth[0])
-        return true;
-    if (!game.saved.token[0] || strcmp(game.saved.server, info->auth) != 0 || strcmp(game.saved.name, game.player) != 0)
+    if (!lan_server_address(info, server, task))
+        return !info->auth[0] && !info->discover;
+    // A session belongs to the server that made it: a server found at a new
+    // address asks for the password again.
+    if (!game.saved.token[0] || strcmp(game.saved.server, server->auth) != 0 ||
+        strcmp(game.saved.name, game.player) != 0)
         return account_failed(GAME_ACCOUNT_NEED_PASSWORD, "Sign in to play on this server");
     task_stage(task, "Signing in", 0, false);
     char message[256];
@@ -72,6 +77,9 @@ static bool sign_in(const PackInfo *info, Account *account, Task *task)
 static s32 game_thread(void *arg)
 {
     fds_unused(arg);
+    // pack.c and minecraft.c keep their paths in this thread's temp arena,
+    // freed when the thread ends.
+    TEMP_THREAD_SCOPE();
     Task *task = &game.task;
     if (!fds_http_init())
     {
@@ -80,8 +88,17 @@ static s32 game_thread(void *arg)
     }
     PackInfo info;
     Account account;
-    if (!pack_install(game.pack_url, game.game_dir, &info, task) || !sign_in(&info, &account, task))
+    ServerAddress server;
+    // The session is checked before the pack is installed, so a player who
+    // still has to sign in is asked at once, not after a long download.
+    task_stage(task, "Checking for build updates", 0, false);
+    if (!pack_info(game.pack_url, &info, task) || !sign_in(&info, &account, &server, task))
         return 0;
+    if (!pack_install(game.pack_url, game.game_dir, &info, task))
+    {
+        auth_wipe(&account, sizeof(account));
+        return 0;
+    }
     const GameSetup setup = {
         .root = game.root,
         .game_dir = game.game_dir,
@@ -92,8 +109,11 @@ static s32 game_thread(void *arg)
     };
     PlatformProcess minecraft;
     if (!minecraft_install(&setup, task))
+    {
+        auth_wipe(&account, sizeof(account));
         return 0;
-    const bool handed_off = auth_handoff(game.game_dir, &account);
+    }
+    const bool handed_off = auth_handoff(game.game_dir, &account, server.game);
     auth_wipe(&account, sizeof(account));
     if (!handed_off)
     {
@@ -167,12 +187,14 @@ bool game_move_install(const char *from, const char *to)
     for (usize i = 0; i < BUILD_COUNT; i++)
         names[2 + i] = builds[i].id;
 
+    TEMP_SCOPE();
     bool moved[array_len(names)] = {0};
     bool ok = true;
     for (usize i = 0; i < array_len(names) && ok; i++)
     {
-        char src[PATH_CAP], dst[PATH_CAP];
-        ok = files_join(src, sizeof(src), from, names[i]) && files_join(dst, sizeof(dst), to, names[i]);
+        const char *src = files_temp_path("%s/%s", from, names[i]);
+        const char *dst = files_temp_path("%s/%s", to, names[i]);
+        ok = src && dst;
         if (!ok || fds_dir_exists(src) != 0 || fds_dir_exists(dst) == 0)
             continue;
         moved[i] = ok = fds_rename(src, dst) == 0;
@@ -183,9 +205,9 @@ bool game_move_install(const char *from, const char *to)
     }
     for (usize i = 0; i < array_len(names) && !ok; i++)
     {
-        char src[PATH_CAP], dst[PATH_CAP];
-        if (moved[i] && files_join(src, sizeof(src), from, names[i]) && files_join(dst, sizeof(dst), to, names[i]) &&
-            fds_rename(dst, src) != 0)
+        const char *src = files_temp_path("%s/%s", from, names[i]);
+        const char *dst = files_temp_path("%s/%s", to, names[i]);
+        if (moved[i] && src && dst && fds_rename(dst, src) != 0)
             fds_log(FERROR, "Could not move %s back to %s", dst, src);
     }
     return ok;

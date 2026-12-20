@@ -3,7 +3,12 @@
 #include "../platform.h"
 
 #define WIN32_LEAN_AND_MEAN
+// Winsock before <windows.h>, which would otherwise pull in the old one.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <objbase.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,8 +98,17 @@ bool platform_replace_file(const char *src, const char *dst) {
       char old[PATH_CAP];
       snprintf(old, sizeof(old), "%s.old", dst);
       wchar_t *wold = widen(old);
-      ok = wold && MoveFileExW(wdst, wold, MOVEFILE_REPLACE_EXISTING) != 0 &&
-           MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING) != 0;
+      const bool aside =
+          wold && MoveFileExW(wdst, wold, MOVEFILE_REPLACE_EXISTING) != 0;
+      ok = aside && MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING) != 0;
+      // An antivirus still scanning `src` can refuse the second move: put the
+      // old file back rather than leave no launcher at all.
+      if (aside && !ok) {
+        const DWORD error = GetLastError();
+        if (!MoveFileExW(wold, wdst, MOVEFILE_REPLACE_EXISTING))
+          fds_log(FERROR, "Could not restore %s from %s.old", dst, dst);
+        SetLastError(error);
+      }
       fds_free(wold);
     }
   }
@@ -137,7 +151,38 @@ bool platform_write_private_file(const char *path, const void *data,
                                  usize size) {
   FDS_ASSERT(path && (data || size == 0),
              "Invalid arguments to platform_write_private_file()");
-  return fds_file_write_bytes(path, data, size);
+  // Only the owner and SYSTEM may open it, whatever folder it is in (the
+  // install folder can be anywhere, C:\Games or a synced folder). Windows
+  // keeps the security of a file it overwrites, so the old one goes first.
+  wchar_t *wpath = widen(path);
+  if (!wpath)
+    return false;
+  DeleteFileW(wpath);
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  bool ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &descriptor,
+                NULL) != 0;
+  SECURITY_ATTRIBUTES security = {.nLength = sizeof(security),
+                                  .lpSecurityDescriptor = descriptor};
+  HANDLE file = ok ? CreateFileW(wpath, GENERIC_WRITE, 0, &security,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                   : INVALID_HANDLE_VALUE;
+  ok = file != INVALID_HANDLE_VALUE;
+  const u8 *bytes = data;
+  while (ok && size > 0) {
+    DWORD written = 0;
+    const DWORD chunk = size > 0x40000000 ? 0x40000000 : (DWORD)size;
+    ok = WriteFile(file, bytes, chunk, &written, NULL) != 0 && written > 0;
+    bytes += written;
+    size -= written;
+  }
+  if (file != INVALID_HANDLE_VALUE && !CloseHandle(file))
+    ok = false;
+  if (!ok)
+    fds_log(FERROR, "Could not write %s (error %lu)", path, GetLastError());
+  LocalFree(descriptor);
+  fds_free(wpath);
+  return ok;
 }
 
 // Appends `arg` quoted the way CommandLineToArgvW and the C runtime read it.
@@ -252,4 +297,115 @@ bool platform_relaunch(const char *executable) {
             GetLastError());
   fds_free(wexe);
   return ok;
+}
+
+static void send_probe(SOCKET sock, u32 address, u16 port, const char *probe) {
+  struct sockaddr_in to = {0};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(port);
+  to.sin_addr.s_addr = address;
+  // A network without a route just does not answer.
+  (void)sendto(sock, probe, (int)strlen(probe), 0, (struct sockaddr *)&to,
+               sizeof(to));
+}
+
+// Windows sends 255.255.255.255 out of one adapter only, so each network gets
+// its own broadcast address too.
+static void send_probe_to_networks(SOCKET sock, u16 port, const char *probe) {
+  ULONG size = 16 * 1024;
+  IP_ADAPTER_ADDRESSES *list = NULL;
+  ULONG status = ERROR_BUFFER_OVERFLOW;
+  for (s32 tries = 0; tries < 3 && status == ERROR_BUFFER_OVERFLOW; tries++) {
+    free(list);
+    list = malloc(size);
+    if (!list)
+      return;
+    status = GetAdaptersAddresses(AF_INET,
+                                  GAA_FLAG_SKIP_ANYCAST |
+                                      GAA_FLAG_SKIP_MULTICAST |
+                                      GAA_FLAG_SKIP_DNS_SERVER,
+                                  NULL, list, &size);
+  }
+  if (status == NO_ERROR) {
+    for (IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) {
+      if (a->OperStatus != IfOperStatusUp)
+        continue;
+      for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u;
+           u = u->Next) {
+        const struct sockaddr_in *in =
+            (const struct sockaddr_in *)u->Address.lpSockaddr;
+        const u8 prefix = u->OnLinkPrefixLength;
+        if (in->sin_family != AF_INET || prefix == 0 || prefix >= 31)
+          continue;
+        const u32 mask = htonl(0xFFFFFFFFu << (32 - prefix));
+        send_probe(sock, in->sin_addr.s_addr | ~mask, port, probe);
+      }
+    }
+  }
+  free(list);
+}
+
+bool platform_lan_query(u16 port, const char *probe, s32 timeout_ms,
+                        char *reply, usize cap, char host[16]) {
+  FDS_ASSERT(port && probe && reply && cap > 1 && host,
+             "Invalid arguments to platform_lan_query()");
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    fds_log(FWARN, "Could not start Winsock");
+    return false;
+  }
+  const SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock == INVALID_SOCKET) {
+    fds_log(FWARN, "Could not open a UDP socket: %d", WSAGetLastError());
+    WSACleanup();
+    return false;
+  }
+  const BOOL on = TRUE;
+  setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof(on));
+  send_probe_to_networks(sock, port, probe);
+  send_probe(sock, htonl(INADDR_BROADCAST), port, probe);
+  send_probe(sock, htonl(INADDR_LOOPBACK), port, probe);
+
+  bool found = false;
+  const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+  for (ULONGLONG now = GetTickCount64(); !found && now < deadline;
+       now = GetTickCount64()) {
+    const ULONGLONG left = deadline - now;
+    fd_set ready;
+    FD_ZERO(&ready);
+    FD_SET(sock, &ready);
+    struct timeval wait = {.tv_sec = (long)(left / 1000),
+                           .tv_usec = (long)(left % 1000) * 1000};
+    const int ready_count = select(0, &ready, NULL, NULL, &wait);
+    if (ready_count < 0 && WSAGetLastError() == WSAEINTR)
+      continue;
+    if (ready_count <= 0)
+      break;
+    struct sockaddr_in from;
+    int from_len = sizeof(from);
+    const int n = recvfrom(sock, reply, (int)cap - 1, 0,
+                           (struct sockaddr *)&from, &from_len);
+    // An unreachable probe reports itself as a failed receive: keep waiting.
+    if (n <= 0 || from.sin_family != AF_INET)
+      continue;
+    reply[n] = '\0';
+    found = inet_ntop(AF_INET, &from.sin_addr, host, 16) != NULL;
+  }
+  closesocket(sock);
+  WSACleanup();
+  return found;
+}
+
+bool platform_is_link(const char *path) {
+  FDS_ASSERT(path, "Invalid arguments to platform_is_link()");
+  wchar_t *wpath = widen(path);
+  const DWORD attributes = wpath ? GetFileAttributesW(wpath) : INVALID_FILE_ATTRIBUTES;
+  fds_free(wpath);
+  return attributes != INVALID_FILE_ATTRIBUTES &&
+         (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool platform_make_private_folder(const char *path) {
+  FDS_ASSERT(path, "Invalid arguments to platform_make_private_folder()");
+  return true;
 }

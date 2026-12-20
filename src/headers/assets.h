@@ -1,7 +1,7 @@
 #ifndef GS_ASSETS_H
 #define GS_ASSETS_H
 #pragma once
-#include "app.h"
+#include "ui.h"
 
 // An installed launcher keeps assets/ beside its executable; make that the
 // working directory so it starts from anywhere. A development build runs from

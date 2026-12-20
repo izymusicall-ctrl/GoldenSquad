@@ -3,7 +3,8 @@
 #include "app.h"
 
 // The account window's Sign in and Create account, on a background thread:
-// reads the build's pack.json for its account server (pack.h) and signs in,
+// reads the build's pack.json for its account server (pack.h), finds it on
+// the local network when the pack says so (lan.h) and signs in,
 // or creates the account first (auth.h). It only gets a session; Play starts
 // the game with it later.
 

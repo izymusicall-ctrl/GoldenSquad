@@ -1,11 +1,9 @@
 #ifndef GS_VIEWS_H
 #define GS_VIEWS_H
 #pragma once
-#include "app.h"
+#include "ui.h"
 
-void fit_initial_window(void);
-
-void render(const App *app, const Layout *layout, f64 now);
+void render(const Ui *ui, const App *app, const Layout *layout, f64 now);
 
 // Height of a news article laid out `width` pixels wide; the reader's scroll
 // range comes from it.

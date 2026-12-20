@@ -1081,6 +1081,15 @@ extern "C"
     // Add '\0' at the end
     void sb_append_null(SB *sb);
 
+    // Bytes `codepoint` takes in UTF-8: 1 to 4, or 0 when it is not a Unicode
+    // scalar value (a surrogate, or above U+10FFFF).
+    usize fds_utf8_size(u32 codepoint);
+    // Appends `codepoint` encoded as UTF-8. Returns the bytes added.
+    usize sb_append_codepoint(SB *sb, u32 codepoint);
+    // Removes the last UTF-8 character, however many bytes it takes. Returns
+    // the bytes removed.
+    usize sb_pop_codepoint(SB *sb);
+
     // Appends one character
     void sb_append_char(SB *sb, char c);
     // Appends a quoted JSON string, escaping quotes, backslashes and controls.
@@ -1339,6 +1348,11 @@ extern "C"
     void sv_trim(SV *sv);
     void sv_slice(SV *sv, usize begin, usize end);
     void sv_remove_suffix(SV *sv, usize count);
+    // Copies `sv` into the fixed buffer `dst` of `cap` bytes, cut to fit and
+    // always NUL-terminated (cap must be at least 1). True when nothing was cut.
+    bool sv_copy_to_buf(SV sv, char *dst, usize cap);
+    // Whether `sv` is not empty and holds hexadecimal digits only.
+    bool sv_is_hex(SV sv);
     s32 sv_ends_with(SV sv, SV suffix);
     s32 sv_starts_with(SV sv, SV prefix);
     s32 sv_starts_with_char(SV sv, char c);
@@ -1629,6 +1643,13 @@ extern "C"
     // StringView variant; inputs may be NULL only when input_count is zero.
     s32 fds_needs_rebuild_many_sv(SV output_path, const SV *inputs,
                                   usize input_count);
+    // Same question answered from the dependency file a compiler writes with
+    // -MMD -MF <depfile> ("out.o: a.c a.h \\\n b.h"): 1 when `output_path` or
+    // the depfile is missing, or when a listed file is newer than the output
+    // or gone (a deleted header must recompile, not fail); 0 when up to date;
+    // -1 on invalid arguments.
+    s32 fds_needs_rebuild_depfile(const char *output_path,
+                                  const char *depfile_path);
 
     s32 fds_mkdir_if_not_exists(const char *dirpath);
     // mkdir -p: creates `dirpath` and every missing parent. Returns 0 if the
@@ -7176,6 +7197,30 @@ typedef struct
             sv->data = EMPTY_STR;
     }
 
+    bool sv_copy_to_buf(SV sv, char *dst, usize cap)
+    {
+        if (!dst || cap == 0)
+            return false;
+        const usize n = sv.data ? (sv.count < cap - 1 ? sv.count : cap - 1) : 0;
+        if (n > 0)
+            memcpy(dst, sv.data, n);
+        dst[n] = '\0';
+        return n == sv.count;
+    }
+
+    bool sv_is_hex(SV sv)
+    {
+        if (!sv.data || sv.count == 0)
+            return false;
+        for (usize i = 0; i < sv.count; i++)
+        {
+            const char c = sv.data[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;
+        }
+        return true;
+    }
+
     s32 sv_ends_with(SV sv, SV suffix)
     {
         if (suffix.count == 0)
@@ -7609,6 +7654,51 @@ typedef struct
         if (!sb || !sb_grow(sb, 0))
             return;
         sb->items[sb->count] = '\0';
+    }
+
+    usize fds_utf8_size(u32 codepoint)
+    {
+        if (codepoint < 0x80)
+            return 1;
+        if (codepoint < 0x800)
+            return 2;
+        if (codepoint >= 0xD800 && codepoint <= 0xDFFF)
+            return 0;
+        if (codepoint < 0x10000)
+            return 3;
+        return codepoint <= 0x10FFFF ? 4 : 0;
+    }
+
+    usize sb_append_codepoint(SB *sb, u32 codepoint)
+    {
+        const usize size = fds_utf8_size(codepoint);
+        if (!sb || size == 0)
+            return 0;
+        // The lead byte says how long the sequence is; the rest carry 6 bits each.
+        static const u8 lead[] = {0, 0x00, 0xC0, 0xE0, 0xF0};
+        char bytes[4];
+        for (usize i = size - 1; i > 0; i--)
+        {
+            bytes[i] = (char)(0x80 | (codepoint & 0x3F));
+            codepoint >>= 6;
+        }
+        bytes[0] = (char)(lead[size] | codepoint);
+        sb_append_n(sb, bytes, size);
+        sb_append_null(sb);
+        return size;
+    }
+
+    usize sb_pop_codepoint(SB *sb)
+    {
+        if (!sb || sb->count == 0)
+            return 0;
+        const usize before = sb->count;
+        // Continuation bytes look like 10xxxxxx: step back to the lead byte.
+        do
+            sb->count--;
+        while (sb->count > 0 && ((u8)sb->items[sb->count] & 0xC0) == 0x80);
+        sb->items[sb->count] = '\0';
+        return before - sb->count;
     }
 
     void sb_append_char(SB *sb, char c)
@@ -12663,6 +12753,64 @@ typedef struct
                 return 1;
         }
         return 0;
+    }
+
+    s32 fds_needs_rebuild_depfile(const char *output_path,
+                                  const char *depfile_path)
+    {
+        if (!output_path || !depfile_path)
+            return -1;
+
+        FdsFileInfo output_info;
+        if (fds_file_stat(output_path, &output_info) != 0)
+            return 1;
+        char *text = NULL;
+        usize size = 0;
+        if (!fds_read_entire_file(depfile_path, &text, &size))
+            return 1;
+
+        // The target ends at the first ':' followed by whitespace, so the
+        // colon of "C:\\dir" is not mistaken for it.
+        usize i = 0;
+        while (i < size && !(text[i] == ':' && (i + 1 == size || text[i + 1] == ' ' || text[i + 1] == '\t' ||
+                                                  text[i + 1] == '\r' || text[i + 1] == '\n')))
+            i++;
+        i = i < size ? i + 1 : size;
+
+        s32 result = 0;
+        char path[4096];
+        while (result == 0 && i < size)
+        {
+            // Skips separators and line continuations between two paths.
+            if (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')
+            {
+                i++;
+                continue;
+            }
+            if (text[i] == '\\' && i + 1 < size && (text[i + 1] == '\n' || text[i + 1] == '\r'))
+            {
+                i += 2;
+                continue;
+            }
+            usize len = 0;
+            while (i < size && text[i] != ' ' && text[i] != '\t' && text[i] != '\r' && text[i] != '\n')
+            {
+                // "\ " is a space inside a path; "\<newline>" ends it.
+                if (text[i] == '\\' && i + 1 < size && (text[i + 1] == '\n' || text[i + 1] == '\r'))
+                    break;
+                if (text[i] == '\\' && i + 1 < size && text[i + 1] == ' ')
+                    i++;
+                if (len + 1 < sizeof(path))
+                    path[len++] = text[i];
+                i++;
+            }
+            path[len] = '\0';
+            FdsFileInfo input_info;
+            if (fds_file_stat(path, &input_info) != 0 || fds_file_info_is_newer(&input_info, &output_info))
+                result = 1;
+        }
+        fds_free(text);
+        return result;
     }
 
     s32 fds_needs_rebuild_many_sv(SV output_path, const SV *inputs,

@@ -1,4 +1,5 @@
 #include "assets.h"
+#include "embedded.h"
 #include "theme.h"
 #include <stdio.h>
 #include <string.h>
@@ -45,7 +46,8 @@ static Texture2D load_image(const char *file)
 {
 
     Texture2D t = {0};
-    if (!file || !FileExists(file))
+    // From disk, or the copy built into the launcher (embedded.h).
+    if (!file || (!FileExists(file) && !embedded_find(file)))
     {
         if (file) fds_log(FWARN, "Image not found: %s", file);
         return t;

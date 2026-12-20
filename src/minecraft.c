@@ -1,8 +1,9 @@
 #include "minecraft.h"
+#include "files.h"
 #include "download.h"
 #include "md5.h"
 #include "version.h"
-#include "fds_ext_http.h"
+#include "net.h"
 #include "json/json.h"
 #include <stdarg.h>
 #include <stdlib.h>
@@ -26,39 +27,37 @@
 #define PATH_LIST_SEP ":"
 #endif
 
+// Paths and other short texts live in the thread's temp arena (fds.h), not
+// on the stack: minecraft_install() and minecraft_launch() open a TEMP_SCOPE()
+// and everything below them allocates into it. Loops open one per pass.
 typedef struct
 {
     const GameSetup *setup;
-    char shared[PATH_CAP];  // <root>/minecraft
-    char runtime[PATH_CAP]; // <root>/runtime
-    char temp[PATH_CAP];    // <root>/minecraft/.goldensquad, launcher scratch space
-    char neoforge_id[64];   // "neoforge-21.1.268", the name NeoForge installs itself under
+    const char *shared;   // <root>/minecraft
+    const char *runtime;  // <root>/runtime
+    const char *temp;     // <root>/minecraft/.goldensquad, launcher scratch space
+    const char *neoforge_id; // "neoforge-21.1.268", the name NeoForge installs itself under
 } Dirs;
 
-static bool pathf(char *out, usize cap, const char *fmt, ...) FDS_PRINTF_FMT(3, 4);
-static bool pathf(char *out, usize cap, const char *fmt, ...)
+// A copy of `text` in the temp arena, "" when it is empty or does not fit.
+static const char *temp_text(SV text)
 {
-    va_list args;
-    va_start(args, fmt);
-    s32 n = vsnprintf(out, cap, fmt, args);
-    va_end(args);
-    return n > 0 && (usize)n < cap;
+    const char *copy = text.count > 0 ? fixed_arena_strndup(temp_arena_get(), text.data, text.count) : NULL;
+    return copy ? copy : "";
 }
 
 static bool dirs_make(Dirs *d, const GameSetup *setup, Task *task)
 {
-    *d = (Dirs){.setup = setup};
-    if (!pathf(d->shared, sizeof(d->shared), "%s/minecraft", setup->root) ||
-        !pathf(d->runtime, sizeof(d->runtime), "%s/runtime", setup->root) ||
-        !pathf(d->temp, sizeof(d->temp), "%s/.goldensquad", d->shared) ||
-        !pathf(d->neoforge_id, sizeof(d->neoforge_id), "neoforge-%s", setup->neoforge))
+    *d = (Dirs){
+        .setup = setup,
+        .shared = files_temp_path("%s/minecraft", setup->root),
+        .runtime = files_temp_path("%s/runtime", setup->root),
+        .temp = files_temp_path("%s/minecraft/.goldensquad", setup->root),
+        .neoforge_id = files_temp_path("neoforge-%s", setup->neoforge),
+    };
+    if (!d->shared || !d->runtime || !d->temp || !d->neoforge_id)
         return task_fail(task, "The install folder path is too long");
     return true;
-}
-
-static void copy_sv(char *out, usize cap, SV sv)
-{
-    snprintf(out, cap, "%.*s", (s32)sv.count, sv.data);
 }
 
 // JSON files
@@ -96,28 +95,13 @@ static bool load_json(const char *url, const char *sha1, const char *cache, cons
 
     void *data = NULL;
     usize size = 0;
-    FdsHttpResponse response = {.result = FDS_HTTP_INIT_FAILED};
-    FdsHttpContext *http = fds_http_context_create();
-    if (http)
+    char error[256];
+    if (!net_fetch(url, JSON_MAX_SIZE, &data, &size, error, sizeof(error)))
     {
-        FdsHttpOptions options = fds_http_options_default();
-        options.user_agent = "GoldenSquad-Launcher";
-        options.connect_timeout_ms = 15000;
-        options.timeout_ms = 60000;
-        options.max_download_size = JSON_MAX_SIZE;
-        response = fds_http_download_mem(http, url, &data, &size, &options);
-        fds_http_context_destroy(http);
-    }
-    if (response.result != FDS_HTTP_OK)
-    {
-        free(data);
-        if (cached)
-        {
-            fds_log(FWARN, "Could not download %s, using the saved copy: %s", what, response.error);
-            return read_json(cache, what, out, task);
-        }
-        return task_fail(task, "Could not download %s: %s", what,
-                         response.error[0] ? response.error : fds_http_result_string(response.result));
+        if (!cached)
+            return task_fail(task, "Could not download %s: %s", what, error);
+        fds_log(FWARN, "Could not download %s, using the saved copy: %s", what, error);
+        return read_json(cache, what, out, task);
     }
     if (sha1)
     {
@@ -195,14 +179,6 @@ static void library_key(char *out, usize cap, SV name)
         snprintf(out, cap, "%.*s:%.*s", (s32)parts[0].count, parts[0].data, (s32)parts[1].count, parts[1].data);
 }
 
-static bool contains(const StringArray *list, const char *item)
-{
-    for (usize i = 0; i < list->size; i++)
-        if (!strcmp(list->data[i], item))
-            return true;
-    return false;
-}
-
 // Adds the libraries `version` needs on this system. With `downloads` set,
 // queues those that can be downloaded; with `classpath` set, appends each
 // library unless an earlier one has the same key.
@@ -218,17 +194,21 @@ static bool add_libraries(const Dirs *d, const JsonValue *version, Downloads *do
             json_is(download_info, JSON_OBJECT) ? json_object_get_c(download_info, "artifact") : NULL;
         if (!rules_allow(library) || !json_is(artifact, JSON_OBJECT))
             continue;
+        TEMP_SCOPE();
         const SV path = json_get_string(artifact, "path", "");
-        const SV url = json_get_string(artifact, "url", "");
-        char file[PATH_CAP], link[2048], sha1[SHA1_HEX_SIZE], key[256];
-        if (!pathf(file, sizeof(file), "%s/libraries/%.*s", d->shared, (s32)path.count, path.data))
+        const char *url = temp_text(json_get_string(artifact, "url", ""));
+        // Only ever inside libraries/, whatever the version file says.
+        if (!files_valid_relative(path))
+            return task_fail(task, "The library list of Minecraft or NeoForge is damaged");
+        const char *file = files_temp_path("%s/libraries/%.*s", d->shared, (s32)path.count, path.data);
+        if (!file)
             return task_fail(task, "The install folder path is too long");
-        copy_sv(link, sizeof(link), url);
-        copy_sv(sha1, sizeof(sha1), json_get_string(artifact, "sha1", ""));
-        if (downloads && url.count > 0)
-            downloads_add(downloads, link, file, (s64)json_get_number(artifact, "size", -1), sha1, false);
+        if (downloads && url[0])
+            downloads_add(downloads, url, file, (s64)json_get_number(artifact, "size", -1),
+                          temp_text(json_get_string(artifact, "sha1", "")), false);
+        char key[256];
         library_key(key, sizeof(key), json_get_string(library, "name", ""));
-        if (classpath && !contains(keys, key))
+        if (classpath && !sa_contains(keys, key))
         {
             sa_push(keys, key);
             sa_push(classpath, file);
@@ -239,16 +219,16 @@ static bool add_libraries(const Dirs *d, const JsonValue *version, Downloads *do
 
 static bool load_version(const Dirs *d, const char *id, Json *out, Task *task)
 {
-    char path[PATH_CAP];
-    if (!pathf(path, sizeof(path), "%s/versions/%s/%s.json", d->shared, id, id))
+    const char *path = files_temp_path("%s/versions/%s/%s.json", d->shared, id, id);
+    if (!path)
         return task_fail(task, "The install folder path is too long");
     return read_json(path, "the version file", out, task);
 }
 
 static bool download_missing(const Dirs *d, Downloads *downloads, const char *stage, Task *task)
 {
-    char temp[PATH_CAP];
-    if (!pathf(temp, sizeof(temp), "%s/download", d->temp))
+    const char *temp = files_temp_path("%s/download", d->temp);
+    if (!temp)
         return task_fail(task, "The install folder path is too long");
     downloads_keep_missing(downloads);
     task_stage(task, stage, downloads_size(downloads), true);
@@ -258,21 +238,21 @@ static bool download_missing(const Dirs *d, Downloads *downloads, const char *st
 // Java
 // ================================================================================================================
 
-static void java_component(const JsonValue *version, char *out, usize cap)
+static const char *java_component(const JsonValue *version)
 {
     const JsonValue *java = json_object_get_c(version, "javaVersion");
-    copy_sv(out, cap, json_get_string(java, "component", "java-runtime-delta"));
+    return temp_text(json_get_string(java, "component", "java-runtime-delta"));
 }
 
-static bool java_path(const Dirs *d, const char *component, char *out, usize cap)
+static const char *java_path(const Dirs *d, const char *component)
 {
-    return pathf(out, cap, "%s/%s/%s", d->runtime, component, JAVA_BINARY);
+    return files_temp_path("%s/%s/%s", d->runtime, component, JAVA_BINARY);
 }
 
 static bool queue_java(const Dirs *d, const char *component, Downloads *downloads, Task *task)
 {
-    char cache[PATH_CAP], manifest_url[1024], manifest_sha1[SHA1_HEX_SIZE];
-    if (!pathf(cache, sizeof(cache), "%s/java-runtimes.json", d->runtime))
+    const char *cache = files_temp_path("%s/java-runtimes.json", d->runtime);
+    if (!cache)
         return task_fail(task, "The install folder path is too long");
     Json list;
     if (!load_json(JAVA_LIST, NULL, cache, "the Java list", &list, task))
@@ -281,15 +261,17 @@ static bool queue_java(const Dirs *d, const char *component, Downloads *download
     const JsonValue *releases = json_is(platform, JSON_OBJECT) ? json_object_get_c(platform, component) : NULL;
     const JsonValue *release = json_is(releases, JSON_ARRAY) ? json_array_at_c(releases, 0) : NULL;
     const JsonValue *manifest = json_is(release, JSON_OBJECT) ? json_object_get_c(release, "manifest") : NULL;
-    copy_sv(manifest_url, sizeof(manifest_url), json_get_string(manifest, "url", ""));
-    copy_sv(manifest_sha1, sizeof(manifest_sha1), json_get_string(manifest, "sha1", ""));
+    const char *manifest_url = temp_text(json_get_string(manifest, "url", ""));
+    const char *manifest_sha1 = temp_text(json_get_string(manifest, "sha1", ""));
     json_free(&list);
     if (!manifest_url[0])
         return task_fail(task, "Mojang offers no Java %s for this system", component);
 
     Json files;
-    if (!pathf(cache, sizeof(cache), "%s/%s.json", d->runtime, component) ||
-        !load_json(manifest_url, manifest_sha1, cache, "the Java file list", &files, task))
+    cache = files_temp_path("%s/%s.json", d->runtime, component);
+    if (!cache)
+        return task_fail(task, "The install folder path is too long");
+    if (!load_json(manifest_url, manifest_sha1, cache, "the Java file list", &files, task))
         return false;
     const JsonValue *entries = json_object_get_c(&files.root, "files");
     bool ok = json_is(entries, JSON_OBJECT);
@@ -301,12 +283,17 @@ static bool queue_java(const Dirs *d, const char *component, Downloads *download
             continue;
         const JsonValue *download_info = json_object_get_c(&entry->value, "downloads");
         const JsonValue *raw = json_is(download_info, JSON_OBJECT) ? json_object_get_c(download_info, "raw") : NULL;
-        char file[PATH_CAP], url[1024], sha1[SHA1_HEX_SIZE];
-        ok = pathf(file, sizeof(file), "%s/%s/%.*s", d->runtime, component, (s32)entry->key.count, entry->key.data);
-        copy_sv(url, sizeof(url), json_get_string(raw, "url", ""));
-        copy_sv(sha1, sizeof(sha1), json_get_string(raw, "sha1", ""));
+        TEMP_SCOPE();
+        // Only ever inside runtime/<component>/, whatever the list says.
+        const char *file = files_valid_relative(entry->key)
+                               ? files_temp_path("%s/%s/%.*s", d->runtime, component, (s32)entry->key.count,
+                                                 entry->key.data)
+                               : NULL;
+        const char *url = temp_text(json_get_string(raw, "url", ""));
+        ok = file != NULL;
         if (ok && url[0])
-            downloads_add(downloads, url, file, (s64)json_get_number(raw, "size", -1), sha1,
+            downloads_add(downloads, url, file, (s64)json_get_number(raw, "size", -1),
+                          temp_text(json_get_string(raw, "sha1", "")),
                           json_get_bool(&entry->value, "executable", 0) != 0);
     }
     json_free(&files);
@@ -319,11 +306,11 @@ static bool queue_java(const Dirs *d, const char *component, Downloads *download
 static bool queue_assets(const Dirs *d, const JsonValue *version, Downloads *downloads, Task *task)
 {
     const JsonValue *index = json_object_get_c(version, "assetIndex");
-    char id[64], url[1024], sha1[SHA1_HEX_SIZE], cache[PATH_CAP];
-    copy_sv(id, sizeof(id), json_get_string(index, "id", ""));
-    copy_sv(url, sizeof(url), json_get_string(index, "url", ""));
-    copy_sv(sha1, sizeof(sha1), json_get_string(index, "sha1", ""));
-    if (!id[0] || !pathf(cache, sizeof(cache), "%s/assets/indexes/%s.json", d->shared, id))
+    const char *id = temp_text(json_get_string(index, "id", ""));
+    const char *url = temp_text(json_get_string(index, "url", ""));
+    const char *sha1 = temp_text(json_get_string(index, "sha1", ""));
+    const char *cache = id[0] ? files_temp_path("%s/assets/indexes/%s.json", d->shared, id) : NULL;
+    if (!cache)
         return task_fail(task, "The Minecraft version file names no assets");
 
     Json assets;
@@ -334,11 +321,15 @@ static bool queue_assets(const Dirs *d, const JsonValue *version, Downloads *dow
     for (usize i = 0; ok && i < objects->as.object.count; i++)
     {
         const JsonValue *object = &objects->as.object.items[i].value;
-        char hash[SHA1_HEX_SIZE], file[PATH_CAP], link[256];
-        copy_sv(hash, sizeof(hash), json_get_string(object, "hash", ""));
-        ok = strlen(hash) == SHA1_HEX_SIZE - 1 &&
-             pathf(file, sizeof(file), "%s/assets/objects/%.2s/%s", d->shared, hash, hash) &&
-             pathf(link, sizeof(link), "%s/%.2s/%s", ASSETS_URL, hash, hash);
+        TEMP_SCOPE();
+        const SV hash_sv = json_get_string(object, "hash", "");
+        ok = hash_sv.count == SHA1_HEX_SIZE - 1 && sv_is_hex(hash_sv);
+        if (!ok)
+            break;
+        const char *hash = temp_text(hash_sv);
+        const char *file = files_temp_path("%s/assets/objects/%.2s/%s", d->shared, hash, hash);
+        const char *link = temp_sprintf("%s/%.2s/%s", ASSETS_URL, hash, hash);
+        ok = file && link;
         if (ok)
             downloads_add(downloads, link, file, (s64)json_get_number(object, "size", -1), hash, false);
     }
@@ -350,8 +341,9 @@ static bool queue_assets(const Dirs *d, const JsonValue *version, Downloads *dow
 static bool fetch_version(const Dirs *d, Json *version, Task *task)
 {
     const char *id = d->setup->minecraft;
-    char cache[PATH_CAP], url[1024] = "", sha1[SHA1_HEX_SIZE] = "";
-    if (!pathf(cache, sizeof(cache), "%s/versions/version_manifest_v2.json", d->shared))
+    const char *url = "", *sha1 = "";
+    const char *cache = files_temp_path("%s/versions/version_manifest_v2.json", d->shared);
+    if (!cache)
         return task_fail(task, "The install folder path is too long");
     Json list;
     if (!load_json(VERSION_LIST, NULL, cache, "the Minecraft version list", &list, task))
@@ -362,13 +354,14 @@ static bool fetch_version(const Dirs *d, Json *version, Task *task)
         const JsonValue *entry = json_array_at_c(versions, i);
         if (!sv_eq_cstr(json_get_string(entry, "id", ""), id))
             continue;
-        copy_sv(url, sizeof(url), json_get_string(entry, "url", ""));
-        copy_sv(sha1, sizeof(sha1), json_get_string(entry, "sha1", ""));
+        url = temp_text(json_get_string(entry, "url", ""));
+        sha1 = temp_text(json_get_string(entry, "sha1", ""));
     }
     json_free(&list);
     if (!url[0])
         return task_fail(task, "Minecraft %s does not exist", id);
-    if (!pathf(cache, sizeof(cache), "%s/versions/%s/%s.json", d->shared, id, id))
+    cache = files_temp_path("%s/versions/%s/%s.json", d->shared, id, id);
+    if (!cache)
         return task_fail(task, "The install folder path is too long");
     return load_json(url, sha1, cache, "the Minecraft version file", version, task);
 }
@@ -378,10 +371,10 @@ static bool queue_minecraft(const Dirs *d, const JsonValue *version, Downloads *
     const char *id = d->setup->minecraft;
     const JsonValue *download_info = json_object_get_c(version, "downloads");
     const JsonValue *client = json_is(download_info, JSON_OBJECT) ? json_object_get_c(download_info, "client") : NULL;
-    char jar[PATH_CAP], url[1024], sha1[SHA1_HEX_SIZE];
-    copy_sv(url, sizeof(url), json_get_string(client, "url", ""));
-    copy_sv(sha1, sizeof(sha1), json_get_string(client, "sha1", ""));
-    if (!url[0] || !pathf(jar, sizeof(jar), "%s/versions/%s/%s.jar", d->shared, id, id))
+    const char *url = temp_text(json_get_string(client, "url", ""));
+    const char *sha1 = temp_text(json_get_string(client, "sha1", ""));
+    const char *jar = files_temp_path("%s/versions/%s/%s.jar", d->shared, id, id);
+    if (!url[0] || !jar)
         return task_fail(task, "The Minecraft version file names no game");
     // NeoForge's installer builds its patched game from this jar.
     downloads_add(downloads, url, jar, (s64)json_get_number(client, "size", -1), sha1, false);
@@ -395,32 +388,20 @@ static bool queue_minecraft(const Dirs *d, const JsonValue *version, Downloads *
 static bool neoforge_installed(const Dirs *d)
 {
     const char *v = d->setup->neoforge;
-    char json[PATH_CAP], client[PATH_CAP];
-    return pathf(json, sizeof(json), "%s/versions/%s/%s.json", d->shared, d->neoforge_id, d->neoforge_id) &&
-           pathf(client, sizeof(client), "%s/libraries/net/neoforged/neoforge/%s/neoforge-%s-client.jar", d->shared,
-                 v, v) &&
-           fds_file_exists(json) == 0 && fds_file_exists(client) == 0;
+    const char *json = files_temp_path("%s/versions/%s/%s.json", d->shared, d->neoforge_id, d->neoforge_id);
+    const char *client =
+        files_temp_path("%s/libraries/net/neoforged/neoforge/%s/neoforge-%s-client.jar", d->shared, v, v);
+    return json && client && fds_file_exists(json) == 0 && fds_file_exists(client) == 0;
 }
 
 static bool fetch_text(const char *url, char *out, usize cap)
 {
-    FdsHttpContext *http = fds_http_context_create();
-    if (!http)
-        return false;
-    FdsHttpOptions options = fds_http_options_default();
-    options.user_agent = "GoldenSquad-Launcher";
-    options.connect_timeout_ms = 15000;
-    options.max_download_size = cap - 1;
     void *data = NULL;
     usize size = 0;
-    FdsHttpResponse response = fds_http_download_mem(http, url, &data, &size, &options);
-    fds_http_context_destroy(http);
-    const bool ok = response.result == FDS_HTTP_OK && size < cap;
-    if (ok)
-    {
-        memcpy(out, data, size);
-        out[size] = '\0';
-    }
+    char error[256];
+    if (!net_fetch(url, cap - 1, &data, &size, error, sizeof(error)))
+        return false;
+    const bool ok = sv_copy_to_buf(sv_from_parts((const char *)data, size), out, cap);
     free(data);
     return ok;
 }
@@ -430,11 +411,12 @@ static bool fetch_text(const char *url, char *out, usize cap)
 static bool run_neoforge_installer(const Dirs *d, const char *java, Task *task)
 {
     const char *v = d->setup->neoforge;
-    char url[1024], sha1_url[1100], sha1[64] = "", installer[PATH_CAP], profiles[PATH_CAP];
-    if (!pathf(url, sizeof(url), "%s/%s/neoforge-%s-installer.jar", NEOFORGE_URL, v, v) ||
-        !pathf(sha1_url, sizeof(sha1_url), "%s.sha1", url) ||
-        !pathf(installer, sizeof(installer), "%s/neoforge-%s-installer.jar", d->temp, v) ||
-        !pathf(profiles, sizeof(profiles), "%s/launcher_profiles.json", d->shared))
+    char sha1[64] = "";
+    const char *url = temp_sprintf("%s/%s/neoforge-%s-installer.jar", NEOFORGE_URL, v, v);
+    const char *sha1_url = temp_sprintf("%s/%s/neoforge-%s-installer.jar.sha1", NEOFORGE_URL, v, v);
+    const char *installer = files_temp_path("%s/neoforge-%s-installer.jar", d->temp, v);
+    const char *profiles = files_temp_path("%s/launcher_profiles.json", d->shared);
+    if (!url || !sha1_url || !installer || !profiles)
         return task_fail(task, "The install folder path is too long");
     if (!fetch_text(sha1_url, sha1, sizeof(sha1)) || strlen(sha1) < SHA1_HEX_SIZE - 1)
         return task_fail(task, "Could not download NeoForge %s", v);
@@ -471,6 +453,7 @@ static bool run_neoforge_installer(const Dirs *d, const char *java, Task *task)
 bool minecraft_install(const GameSetup *setup, Task *task)
 {
     FDS_ASSERT(setup && task, "Invalid arguments to minecraft_install()");
+    TEMP_SCOPE();
     Dirs d;
     if (!dirs_make(&d, setup, task))
         return false;
@@ -479,8 +462,7 @@ bool minecraft_install(const GameSetup *setup, Task *task)
     Json version;
     if (!fetch_version(&d, &version, task))
         return false;
-    char component[64], java[PATH_CAP];
-    java_component(&version.root, component, sizeof(component));
+    const char *component = java_component(&version.root);
     Downloads downloads = {0};
     bool ok = queue_minecraft(&d, &version.root, &downloads, task) &&
               download_missing(&d, &downloads, "Downloading Minecraft", task);
@@ -492,7 +474,8 @@ bool minecraft_install(const GameSetup *setup, Task *task)
     downloads_free(&downloads);
     if (!ok)
         return false;
-    if (!java_path(&d, component, java, sizeof(java)))
+    const char *java = java_path(&d, component);
+    if (!java)
         return task_fail(task, "The install folder path is too long");
 
     if (!neoforge_installed(&d) && !run_neoforge_installer(&d, java, task))
@@ -606,17 +589,16 @@ static bool build_command(const Dirs *d, const JsonValue *vanilla, const JsonVal
                           Task *task)
 {
     const GameSetup *setup = d->setup;
-    char component[64], java[PATH_CAP], natives[PATH_CAP], libraries[PATH_CAP], assets[PATH_CAP],
-        asset_index[64], uuid[33], memory[32], main_class[256];
-    java_component(vanilla, component, sizeof(component));
-    copy_sv(asset_index, sizeof(asset_index), json_get_string(json_object_get_c(vanilla, "assetIndex"), "id", ""));
-    copy_sv(main_class, sizeof(main_class), json_get_string(neoforge, "mainClass", ""));
+    char uuid[33], memory[32];
+    const char *asset_index = temp_text(json_get_string(json_object_get_c(vanilla, "assetIndex"), "id", ""));
+    const char *main_class = temp_text(json_get_string(neoforge, "mainClass", ""));
     offline_uuid(setup->player, uuid);
     snprintf(memory, sizeof(memory), "-Xmx%dM", setup->ram_mb);
-    if (!java_path(d, component, java, sizeof(java)) ||
-        !pathf(natives, sizeof(natives), "%s/versions/%s/natives", d->shared, d->neoforge_id) ||
-        !pathf(libraries, sizeof(libraries), "%s/libraries", d->shared) ||
-        !pathf(assets, sizeof(assets), "%s/assets", d->shared))
+    const char *java = java_path(d, java_component(vanilla));
+    const char *natives = files_temp_path("%s/versions/%s/natives", d->shared, d->neoforge_id);
+    const char *libraries = files_temp_path("%s/libraries", d->shared);
+    const char *assets = files_temp_path("%s/assets", d->shared);
+    if (!java || !natives || !libraries || !assets)
         return task_fail(task, "The install folder path is too long");
     if (fds_dir_create_all(natives) != 0)
         return task_fail(task, "Could not create %s", natives);
@@ -666,12 +648,13 @@ bool minecraft_launch(const GameSetup *setup, PlatformProcess *game, Task *task)
 {
     FDS_ASSERT(setup && game && task, "Invalid arguments to minecraft_launch()");
     task_stage(task, "Starting Minecraft", 0, false);
+    TEMP_SCOPE();
     Dirs d;
-    char logs[PATH_CAP], log[PATH_CAP];
     if (!dirs_make(&d, setup, task))
         return false;
-    if (!pathf(logs, sizeof(logs), "%s/logs", setup->game_dir) ||
-        !pathf(log, sizeof(log), "%s/launcher-output.log", logs))
+    const char *logs = files_temp_path("%s/logs", setup->game_dir);
+    const char *log = files_temp_path("%s/logs/launcher-output.log", setup->game_dir);
+    if (!logs || !log)
         return task_fail(task, "The install folder path is too long");
     if (fds_dir_create_all(logs) != 0)
         return task_fail(task, "Could not create %s", logs);

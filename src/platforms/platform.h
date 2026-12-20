@@ -39,12 +39,20 @@ void platform_cleanup_replaced(const char *dir);
 // exit right away on Windows.
 bool platform_relaunch(const char *executable);
 
+// Lets only the current user into the folder `path`: mode 0700 on Linux.
+// Nothing to do on Windows, where %APPDATA% belongs to the user already.
+bool platform_make_private_folder(const char *path);
+
+// Whether `path` is a symbolic link (or, on Windows, a junction or any other
+// reparse point) rather than a real file or folder. Folder walks that delete
+// files must not follow one: it leads outside the folder being cleaned.
+bool platform_is_link(const char *path);
+
 // Lets `path` run as a program. Nothing to do on Windows.
 bool platform_make_executable(const char *path);
 
 // Writes `size` bytes to `path`, replacing it, so that only the current user
-// can read it: mode 0600 on Linux. On Windows the file inherits the folder's
-// permissions, which under the user's profile are private already.
+// can read it: mode 0600 on Linux, an owner-only access list on Windows.
 bool platform_write_private_file(const char *path, const void *data, usize size);
 
 // A program started by platform_spawn(): its process id on Linux, its
@@ -66,6 +74,12 @@ bool platform_process_wait(PlatformProcess *process, s32 timeout_ms, s32 *exit_c
 
 // Stops following the program without stopping it, and releases `process`.
 void platform_process_release(PlatformProcess *process);
+
+// Sends the datagram `probe` to UDP `port` as a broadcast on every local
+// network (and to this computer), then waits up to `timeout_ms` for the first
+// answer. On true `reply` holds it, NUL-terminated and cut to `cap - 1`
+// bytes, and `host` the IPv4 address it came from ("192.168.0.12").
+bool platform_lan_query(u16 port, const char *probe, s32 timeout_ms, char *reply, usize cap, char host[16]);
 
 // Shows the system folder dialog and waits for it. Blocking: call it through
 // folder_picker.h, which runs it off the UI thread. `out` receives UTF-8.

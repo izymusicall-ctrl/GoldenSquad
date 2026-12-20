@@ -1,4 +1,6 @@
 #include "news.h"
+#include "embedded.h"
+#include <raylib.h> // LoadFileText(), which also reads the built-in copies
 #include <stdlib.h>
 #include <string.h>
 
@@ -93,30 +95,29 @@ static bool parse_news(char *text, NewsItem *item, const char *path)
 
 void news_load(NewsFeed *feed, const char *dir)
 {
-
     FDS_ASSERT(feed && dir, "Invalid arguments to news_load()");
-    *feed = (NewsFeed){0};
-    if (!DirectoryExists(dir))
-    {
-        fds_log(FWARN, "News folder not found: %s", dir);
-        return;
-    }
+    memset(feed, 0, sizeof(*feed));
+    // From disk when the folder is there, else the copies built into the launcher.
+    StringArray files zeroe;
+    embedded_list(dir, ".txt", &files);
+    if (files.size == 0)
+        fds_log(FWARN, "No news in %s", dir);
 
-    FilePathList files = LoadDirectoryFilesEx(dir, ".txt", false);
-    qsort(files.paths, files.count, sizeof(char *), compare_desc);
-    for (u32 i = 0; i < files.count && feed->count < NEWS_MAX; i++)
+    sa_sort(&files, compare_desc);
+    for (usize i = 0; i < files.size && feed->count < NEWS_MAX; i++)
     {
-        char *text = LoadFileText(files.paths[i]);
+        char *text = LoadFileText(files.data[i]);
         if (!text)
             continue;
-        NewsItem item = {0};
-        if (parse_news(text, &item, files.paths[i]))
-            feed->items[feed->count++] = item;
+        NewsItem *item = &feed->items[feed->count];
+        memset(item, 0, sizeof(*item));
+        if (parse_news(text, item, files.data[i]))
+            feed->count++;
         UnloadFileText(text);
     }
-    if (files.count > NEWS_MAX)
-        fds_log(FWARN, "Only the newest %d of %u news files are shown", NEWS_MAX, files.count);
-    UnloadDirectoryFiles(files);
+    if (files.size > NEWS_MAX)
+        fds_log(FWARN, "Only the newest %d of %zu news files are shown", NEWS_MAX, files.size);
+    sa_free(&files);
     fds_log(FINFO, "Loaded %d news items from %s", feed->count, dir);
 }
 
@@ -124,5 +125,5 @@ void news_unload(NewsFeed *feed)
 {
     for (s32 i = 0; i < feed->count; i++)
         fds_free(feed->items[i].body);
-    *feed = (NewsFeed){0};
+    memset(feed, 0, sizeof(*feed));
 }

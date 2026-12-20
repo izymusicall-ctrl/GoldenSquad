@@ -63,6 +63,63 @@ void label(Font font, const char *text, Rectangle r, f32 size, f32 spacing, Colo
     DrawTextEx(font, text, (Vector2){roundf(x), roundf(r.y + (r.height - size) / 2)}, size, spacing, ink);
 }
 
+// How many bytes of `text` fit in `width` when broken between words: at
+// least one word, so a word too long for a line still gets one of its own.
+static usize line_break(Font font, const char *text, f32 size, f32 width, char *line, usize cap)
+{
+    usize fit = 0;
+    for (usize i = 0; text[i] && i + 1 < cap;)
+    {
+        while (text[i] == ' ' && i + 1 < cap)
+            i++;
+        while (text[i] && text[i] != ' ' && i + 1 < cap)
+            i++;
+        memcpy(line, text, i);
+        line[i] = '\0';
+        if (fit > 0 && MeasureTextEx(font, line, size, 0).x > width)
+            break;
+        fit = i;
+    }
+    line[fit] = '\0';
+    return fit;
+}
+
+usize text_lines(Font font, const char *text, f32 size, f32 width)
+{
+    FDS_ASSERT(text != NULL, "Text is NULL");
+    char line[256];
+    usize count = 0;
+    while (*text)
+    {
+        const usize taken = line_break(font, text, size, width, line, sizeof(line));
+        if (taken == 0)
+            break;
+        text += taken;
+        while (*text == ' ')
+            text++;
+        count++;
+    }
+    return count;
+}
+
+void label_lines(Font font, const char *text, Rectangle r, f32 size, f32 line_height, Color ink)
+{
+    FDS_ASSERT(text != NULL && line_height > 0, "Invalid arguments to label_lines()");
+    char line[256];
+    for (f32 y = r.y; *text; y += line_height)
+    {
+        // The last line that fits takes whatever is left, shrunk by label().
+        const bool last = y + 2 * line_height > r.y + r.height;
+        const usize taken = line_break(font, text, size, last ? INFINITY : r.width, line, sizeof(line));
+        if (taken == 0)
+            break;
+        label(font, line, (Rectangle){r.x, y, r.width, line_height}, size, 0, ink, ALIGN_LEFT);
+        text += taken;
+        while (*text == ' ')
+            text++;
+    }
+}
+
 // Uppercases ASCII and Cyrillic, which TextToUpper() leaves alone.
 static const char *upper(const char *text)
 {
@@ -378,7 +435,8 @@ void tab_button(const Assets *a, Rectangle r, const char *text, bool active, f32
     label(a->bold, upper(text), r, theme.caption, theme.tracking, ink, ALIGN_CENTER);
 }
 
-// The nickname in the top bar, with a green light while a session is saved.
+// The nickname in the top bar. The light is green and the name bright while
+// a session is saved; a name that still has to sign in is dimmed.
 void account_badge(const Assets *a, Rectangle r, const char *name, bool signed_in, f32 hover)
 {
     FDS_ASSERT(a && name, "Invalid arguments to account_badge()");
@@ -391,8 +449,8 @@ void account_badge(const Assets *a, Rectangle r, const char *name, bool signed_i
     DrawCircleV(dot, 3.5f, light);
     box.x += 16;
     box.width -= 16;
-    label(a->regular, name[0] ? name : "Not signed in", box, theme.body - 1, 0, name[0] ? theme.ink : theme.muted,
-          ALIGN_LEFT);
+    const Color ink = signed_in ? theme.ink : ColorLerp(theme.muted, theme.ink, hover);
+    label(a->regular, name[0] ? name : "Not signed in", box, theme.body - 1, 0, ink, ALIGN_LEFT);
 }
 
 // Long paths keep their end visible ("…/share/goldensquad"): that is the part

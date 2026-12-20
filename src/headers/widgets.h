@@ -1,6 +1,6 @@
 #ifndef GS_WIDGETS_H
 #define GS_WIDGETS_H
-#include "app.h"
+#include "ui.h"
 
 typedef enum
 {
@@ -12,6 +12,11 @@ typedef enum
 // Text is shrunk to fit `area` and vertically centered in it.
 void label(Font font, const char *text, Rectangle area, f32 size, f32 spacing, Color ink, Align align);
 
+// Left-aligned text broken between words onto as many lines as `area` is
+// tall; what is left over is shrunk into the last one.
+void label_lines(Font font, const char *text, Rectangle area, f32 size, f32 line_height, Color ink);
+// How many lines label_lines() needs for `text` in an area `width` wide.
+usize text_lines(Font font, const char *text, f32 size, f32 width);
 // Uppercase, letter-spaced caption.
 void eyebrow(const Assets *assets, const char *text, Rectangle area, Color ink, Align align);
 

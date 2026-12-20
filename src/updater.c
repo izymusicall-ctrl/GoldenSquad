@@ -3,7 +3,7 @@
 #include "updater.h"
 #include "files.h"
 #include "version.h"
-#include "fds_ext_http.h"
+#include "net.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,13 +15,6 @@
 //TODO: vscode intelisense break for some reason in this file 
 // and i dont know why fix this later 
 
-
-static void copy_sv(char *dst, usize cap, SV sv)
-{
-    usize n = sv.count < cap - 1 ? sv.count : cap - 1;
-    memcpy(dst, sv.data, n);
-    dst[n] = '\0';
-}
 
 typedef struct
 {
@@ -127,10 +120,7 @@ static bool is_newer(const char *latest, const char *current)
 
 static FdsHttpOptions http_options(void)
 {
-    FdsHttpOptions options = fds_http_options_default();
-    // GitHub's API rejects requests without a User-Agent.
-    options.user_agent = "GoldenSquad-Launcher/" LAUNCHER_VERSION;
-    options.connect_timeout_ms = 10000;
+    FdsHttpOptions options = net_options();
     options.progress = on_progress;
     return options;
 }
@@ -159,7 +149,7 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
             set_stage(UPDATE_UP_TO_DATE, NULL, 0);
             return false;
         }
-        fail("Could not reach GitHub: %s", response.error[0] ? response.error : fds_http_result_string(response.result));
+        fail("Could not reach GitHub: %s", net_error(&response));
         return false;
     }
 
@@ -172,7 +162,7 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
         return false;
     }
 
-    copy_sv(release->tag, sizeof(release->tag), json_get_string(&doc.root, "tag_name", ""));
+    sv_copy_to_buf(json_get_string(&doc.root, "tag_name", ""), release->tag, sizeof(release->tag));
     if (!is_newer(release->tag, LAUNCHER_VERSION))
     {
         fds_log(FINFO, "Up to date: v%s, latest release %s", LAUNCHER_VERSION, release->tag);
@@ -201,7 +191,7 @@ static bool fetch_release(FdsHttpContext *http, Release *release)
         SV name = json_get_string(asset, "name", "");
         if (name.count != strlen(UPDATE_ASSET) || memcmp(name.data, UPDATE_ASSET, name.count) != 0)
             continue;
-        copy_sv(release->url, sizeof(release->url), json_get_string(asset, "browser_download_url", ""));
+        sv_copy_to_buf(json_get_string(asset, "browser_download_url", ""), release->url, sizeof(release->url));
         release->size = (s64)json_get_number(asset, "size", 0);
         found = release->url[0] != '\0';
     }
@@ -221,7 +211,7 @@ static bool download(FdsHttpContext *http, const Release *release, const char *a
         return false;
     if (response.result != FDS_HTTP_OK)
     {
-        fail("Download failed: %s", response.error[0] ? response.error : fds_http_result_string(response.result));
+        fail("Download failed: %s", net_error(&response));
         return false;
     }
     if (release->size > 0 && (s64)response.bytes_written != release->size)
@@ -253,14 +243,6 @@ static bool unpack(const char *archive, const char *files)
     return ok;
 }
 
-static bool contains(const StringArray *list, const char *item)
-{
-    for (usize i = 0; i < list->size; i++)
-        if (!strcmp(list->data[i], item))
-            return true;
-    return false;
-}
-
 // assets/ belongs to the launcher alone, so it mirrors the release exactly:
 // whatever the release no longer ships (a deleted news item, an old image)
 // is removed too. Nothing outside assets/ is ever deleted.
@@ -270,12 +252,11 @@ static void remove_stale_assets(const StringArray *shipped)
     files_collect(up.app_dir, "assets", &installed);
     for (usize i = 0; i < installed.size; i++)
     {
-        char path[PATH_CAP];
-        if (contains(shipped, installed.data[i]) || !files_join(path, sizeof(path), up.app_dir, installed.data[i]))
+        TEMP_SCOPE();
+        const char *path = files_temp_path("%s/%s", up.app_dir, installed.data[i]);
+        if (sa_contains(shipped, installed.data[i]) || !path)
             continue;
-        char item[PATH_CAP];
-        snprintf(item, sizeof(item), "Removing %s", installed.data[i]);
-        set_progress((s64)shipped->size, 0, item);
+        set_progress((s64)shipped->size, 0, temp_sprintf("Removing %s", installed.data[i]));
         if (fds_file_delete_force(path) != 0)
             fds_log(FWARN, "Could not remove %s", path);
     }
@@ -289,13 +270,7 @@ static bool install(const char *files)
 
     // The new executable goes last, so a failure part way leaves a launcher
     // that still starts.
-    const char *exe_name = strrchr(up.executable, '/');
-#ifdef _WIN32
-    const char *backslash = strrchr(up.executable, '\\');
-    if (!exe_name || (backslash && backslash > exe_name))
-        exe_name = backslash;
-#endif
-    exe_name = exe_name ? exe_name + 1 : up.executable;
+    const char *exe_name = files_name(up.executable);
     s64 exe_index = -1;
     for (usize i = 0; i < list.size; i++)
         if (!strcmp(list.data[i], exe_name))
@@ -315,8 +290,10 @@ static bool install(const char *files)
     for (usize i = 0; i < list.size && ok; i++)
     {
         set_progress((s64)i, 0, list.data[i]);
-        char src[PATH_CAP], dst[PATH_CAP];
-        ok = files_join(src, sizeof(src), files, list.data[i]) && files_join(dst, sizeof(dst), up.app_dir, list.data[i]);
+        TEMP_SCOPE();
+        const char *src = files_temp_path("%s/%s", files, list.data[i]);
+        const char *dst = files_temp_path("%s/%s", up.app_dir, list.data[i]);
+        ok = src && dst;
         if (ok)
         {
             fds_dir_create_parents(dst);
@@ -337,11 +314,14 @@ static bool install(const char *files)
 static s32 updater_thread(void *arg)
 {
     fds_unused(arg);
+    // Paths live in this thread's temp arena, freed when the thread ends.
+    TEMP_THREAD_SCOPE();
     set_stage(UPDATE_CHECKING, NULL, 0);
 
-    char work[PATH_CAP], archive[PATH_CAP], files[PATH_CAP];
-    if (!files_join(work, sizeof(work), up.app_dir, ".update") ||
-        !files_join(archive, sizeof(archive), work, UPDATE_ASSET) || !files_join(files, sizeof(files), work, "files"))
+    const char *work = files_temp_path("%s/.update", up.app_dir);
+    const char *archive = files_temp_path("%s/.update/%s", up.app_dir, UPDATE_ASSET);
+    const char *files = files_temp_path("%s/.update/files", up.app_dir);
+    if (!work || !archive || !files)
     {
         fail("The launcher folder path is too long");
         return 0;
@@ -393,7 +373,8 @@ void updater_start(const char *app_dir)
 {
     FDS_ASSERT(app_dir, "Invalid arguments to updater_start()");
     fds_mutex_init(&up.lock);
-    up.status = (UpdateStatus){.stage = UPDATE_DISABLED};
+    memset(&up.status, 0, sizeof(up.status));
+    up.status.stage = UPDATE_DISABLED;
 
     // Only a launcher installed from a release archive has assets/ beside it;
     // a development build in build/ must never overwrite itself.
@@ -401,8 +382,9 @@ void updater_start(const char *app_dir)
     usize len = strlen(up.app_dir);
     while (len > 1 && (up.app_dir[len - 1] == '/' || up.app_dir[len - 1] == '\\'))
         up.app_dir[--len] = '\0';
-    char assets[PATH_CAP];
-    if (!files_join(assets, sizeof(assets), up.app_dir, "assets") || fds_dir_exists(assets) != 0)
+    TEMP_SCOPE();
+    const char *assets = files_temp_path("%s/assets", up.app_dir);
+    if (!assets || fds_dir_exists(assets) != 0)
     {
         fds_log(FINFO, "Development layout (no assets/ beside the executable): updates are off");
         return;
@@ -423,11 +405,18 @@ void updater_poll(UpdateStatus *out)
     fds_mutex_unlock(&up.lock);
 }
 
+// The stage alone: a whole UpdateStatus is several kilobytes to copy.
+static UpdateStage current_stage(void)
+{
+    fds_mutex_lock(&up.lock);
+    const UpdateStage stage = up.status.stage;
+    fds_mutex_unlock(&up.lock);
+    return stage;
+}
+
 void updater_retry(void)
 {
-    UpdateStatus status;
-    updater_poll(&status);
-    if (status.stage != UPDATE_FAILED)
+    if (current_stage() != UPDATE_FAILED)
         return;
     if (up.started)
         fds_thread_join(&up.thread, NULL);
@@ -443,11 +432,10 @@ void updater_shutdown(void)
     if (!up.started)
         return;
     fds_atomic_store_s32(&up.cancel, 1);
-    UpdateStatus status;
-    updater_poll(&status);
+    const UpdateStage stage = current_stage();
     // Never abandon an install half way; anything else can simply be dropped.
-    if (status.stage == UPDATE_INSTALLING || status.stage == UPDATE_UNPACKING || status.stage == UPDATE_DOWNLOADING ||
-        status.stage == UPDATE_RESTART || status.stage == UPDATE_FAILED || status.stage == UPDATE_UP_TO_DATE)
+    if (stage == UPDATE_INSTALLING || stage == UPDATE_UNPACKING || stage == UPDATE_DOWNLOADING ||
+        stage == UPDATE_RESTART || stage == UPDATE_FAILED || stage == UPDATE_UP_TO_DATE)
         fds_thread_join(&up.thread, NULL);
     else
         fds_thread_detach(&up.thread);

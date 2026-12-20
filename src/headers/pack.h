@@ -23,6 +23,9 @@ typedef struct
     // Base URL of the server's account API without a trailing slash (auth.h),
     // empty when players need no account.
     char auth[AUTH_SERVER_CAP];
+    // Without `auth`: the UDP port to find the server on the local network
+    // with (lan.h), or 0.
+    u16 discover;
 } PackInfo;
 
 // Downloads only the pack.json at `url` and reads what it runs on and its

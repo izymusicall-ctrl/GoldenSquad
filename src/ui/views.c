@@ -1,15 +1,12 @@
 #include "views.h"
 #include "widgets.h"
+#include "status.h"
 #include "theme.h"
 #include "version.h"
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
 #include <rlgl.h>
-#include <rlgl.h>
-#ifdef __linux__
-#include "platforms/linux/linux.h"
-#endif
 
 
 static f32 clamp01(f32 t)
@@ -36,53 +33,37 @@ static f32 ease_out_back(f32 t)
     return 1 + (c + 1) * u * u * u + c * u * u;
 }
 
+static Color tone_ink(StatusTone tone)
+{
+    switch (tone)
+    {
+    case TONE_BUSY:
+        return theme.gold;
+    case TONE_PROBLEM:
+        return theme.error;
+    case TONE_HINT:
+        break;
+    }
+    return theme.muted;
+}
+
 // How far a part of the launcher has slid into place as the splash curtain
 // opens: 0 still hidden .. 1 in place. Later `delay`s arrive later.
-static f32 entrance(const App *a, f32 delay)
+static f32 entrance(const Ui *ui, f32 delay)
 {
-    return ease_out((a->anim.open - delay) / (1 - delay));
+    return ease_out((ui->anim.open - delay) / (1 - delay));
 }
 
-static f32 hero_shift(const App *a)
+static f32 hero_shift(const Ui *ui)
 {
-    return -60 * (1 - entrance(a, 0.2f));
+    return -60 * (1 - entrance(ui, 0.2f));
 }
 
-void fit_initial_window(void)
-{
-    const s32 monitor = GetCurrentMonitor();
-    const Vector2 origin = GetMonitorPosition(monitor);
-    Rectangle area = {origin.x, origin.y, (f32)GetMonitorWidth(monitor),
-                      (f32)GetMonitorHeight(monitor)};
-#ifdef __linux__
-    LinuxWorkArea desktop;
-    if (linux_get_work_area(&desktop))
-    {
-        Rectangle usable = GetCollisionRec(
-            area, (Rectangle){(f32)desktop.x, (f32)desktop.y,
-                              (f32)desktop.width, (f32)desktop.height});
-        if (usable.width > 0 && usable.height > 0)
-            area = usable;
-    }
-#endif
-    if (area.width > 0 && area.height > 0)
-    {
-        s32 width = (s32)fmaxf(MIN_W, fminf(WINDOW_W, area.width));
-        s32 height = (s32)fmaxf(MIN_H, fminf(WINDOW_H, area.height));
-        SetWindowSize(width, height);
-        SetWindowPosition(
-            (s32)(area.x + fmaxf(0, area.width - (f32)width) / 2),
-            (s32)(area.y + fmaxf(0, area.height - (f32)height) / 2));
-    }
-    SetWindowMinSize(MIN_W, MIN_H);
-    ClearWindowState(FLAG_WINDOW_HIDDEN);
-}
-
-static void draw_background(const App *a, const Layout *l)
+static void draw_background(const Ui *ui, const Layout *l)
 {
 
     const Rectangle r = l->window;
-    const Texture2D t = a->assets.canyon;
+    const Texture2D t = ui->assets.canyon;
     ClearBackground(theme.bg);
     if (IsTextureValid(t))
     {
@@ -100,33 +81,25 @@ static void draw_background(const App *a, const Layout *l)
                            Fade(theme.bg, 0.92f));
 }
 
-static void draw_topbar(const App *a, const Layout *l, f64 now)
+static void draw_topbar(const Ui *ui, const App *a, const Layout *l)
 {
-
     const Rectangle b = l->brand;
-    coin(a->assets.bold, (Vector2){b.x + 14, b.y + b.height / 2}, 14, 0);
-    label(a->assets.bold, "GOLDENSQUAD", (Rectangle){b.x + 38, b.y, 150, b.height}, theme.body - 1,
+    coin(ui->assets.bold, (Vector2){b.x + 14, b.y + b.height / 2}, 14, 0);
+    label(ui->assets.bold, "GOLDENSQUAD", (Rectangle){b.x + 38, b.y, 150, b.height}, theme.body - 1,
           theme.tracking + 1, theme.ink, ALIGN_LEFT);
-    const char *status = "";
-    switch (a->update.stage)
-    {
-    case UPDATE_CHECKING:   status = "  ·  checking for updates"; break;
-    case UPDATE_UP_TO_DATE: status = "  ·  up to date"; break;
-    case UPDATE_FAILED:     status = a->update.latest[0] ? "  ·  update available" : "  ·  offline"; break;
-    default:                break;
-    }
-    eyebrow(&a->assets, TextFormat("launcher v%s%s", LAUNCHER_VERSION, status), l->brand_status, theme.muted,
-            ALIGN_LEFT);
+    const char *check = status_update_check(a);
+    eyebrow(&ui->assets, TextFormat("launcher v%s%s%s", LAUNCHER_VERSION, check[0] ? "  ·  " : "", check),
+            l->brand_status, theme.muted, ALIGN_LEFT);
 
-    fds_unused(now);
     const bool signed_in = app_signed_in(a);
-    identicon(l->avatar, a->nickname.items, a->anim.hover[NICK]);
-    account_badge(&a->assets, l->nick, signed_in ? a->account.name : "", signed_in, a->anim.hover[NICK]);
+    const char *player = status_player(a);
+    identicon(l->avatar, player, ui->anim.hover[NICK]);
+    account_badge(&ui->assets, l->nick, player, signed_in, ui->anim.hover[NICK]);
     if (signed_in)
-        ghost_button(&a->assets, l->account, "Sign out", a->anim.hover[ACCOUNT], true);
+        ghost_button(&ui->assets, l->account, "Sign out", ui->anim.hover[ACCOUNT], true);
     else
-        action_button(&a->assets, l->account, "Sign in", a->anim.hover[ACCOUNT]);
-    icon_button(l->settings, a->anim.hover[SETTINGS]);
+        action_button(&ui->assets, l->account, "Sign in", ui->anim.hover[ACCOUNT]);
+    icon_button(l->settings, ui->anim.hover[SETTINGS]);
 
     const f32 y = l->topbar.height - 1;
     DrawRectangleGradientH((s32)l->topbar.x, (s32)y, (s32)(l->topbar.width / 2), 1, Fade(theme.edge, 0),
@@ -135,88 +108,78 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
                            Fade(theme.edge, 0.9f), Fade(theme.edge, 0));
 }
 
-static void draw_hero(const App *a, const Layout *l)
+static void draw_hero(const Ui *ui, const App *a, const Layout *l)
 {
 
     pill(l->badge, Fade(theme.bg, 0.6f), Fade(theme.edge, 0.9f));
     Vector2 dot = {l->badge.x + 16, l->badge.y + l->badge.height / 2};
     DrawCircleV(dot, 6, Fade(theme.success, 0.25f));
     DrawCircleV(dot, 3.5f, theme.success);
-    eyebrow(&a->assets, "Server preview",
+    eyebrow(&ui->assets, "Server preview",
             (Rectangle){dot.x + 12, l->badge.y, l->badge.width - 40, l->badge.height}, theme.ink, ALIGN_LEFT);
 
     // Until the curtain is open, the splash coin is on its way here instead.
-    // Until the curtain is open, the splash coin is on its way here instead.
     const Rectangle c = l->coin;
-    if (a->anim.open >= 1)
-        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
-    if (a->anim.open >= 1)
-        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
+    if (ui->anim.open >= 1)
+        coin(ui->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, ui->anim.coin);
 
     const char *first = "Golden", *second = "Squad";
     const f32 size = theme.display, spacing = -1;
-    f32 width = MeasureTextEx(a->assets.bold, first, size, spacing).x;
+    f32 width = MeasureTextEx(ui->assets.bold, first, size, spacing).x;
     Rectangle title = l->title;
-    label(a->assets.bold, first, title, size, spacing, theme.gold, ALIGN_LEFT);
+    label(ui->assets.bold, first, title, size, spacing, theme.gold, ALIGN_LEFT);
     title.x += width + spacing;
     title.width -= width;
-    label(a->assets.bold, second, title, size, spacing, theme.ink, ALIGN_LEFT);
+    label(ui->assets.bold, second, title, size, spacing, theme.ink, ALIGN_LEFT);
 
-    label(a->assets.regular, "Minecraft server launcher for the squad", l->tagline, theme.body + 1, 0,
+    label(ui->assets.regular, "Minecraft server launcher for the squad", l->tagline, theme.body + 1, 0,
           theme.muted, ALIGN_LEFT);
 
     for (s32 i = 0; i < NEWS_COUNT && i < a->feed.count; i++)
-        news_card(&a->assets, l->news[i], &a->feed.items[i], a->anim.hover[NEWS_FIRST + i]);
+        news_card(&ui->assets, l->news[i], &a->feed.items[i], ui->anim.hover[NEWS_FIRST + i]);
 }
 
-static void draw_dock(const App *a, const Layout *l, f64 now)
+static void draw_dock(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
     const Rectangle d = l->dock;
     blade(d, theme.cut * 1.5f, Fade(theme.panel, 0.88f), Fade(theme.bg, 0.94f));
     blade_outline(d, theme.cut * 1.5f, theme.line, Fade(theme.edge, 0.85f));
 
-    eyebrow(&a->assets, "Select build", l->builds_header, theme.muted, ALIGN_LEFT);
-    eyebrow(&a->assets, builds[a->selected].id, l->builds_header, theme.gold, ALIGN_RIGHT);
+    eyebrow(&ui->assets, "Select build", l->builds_header, theme.muted, ALIGN_LEFT);
+    eyebrow(&ui->assets, builds[a->selected].id, l->builds_header, theme.gold, ALIGN_RIGHT);
     for (size_t i = 0; i < BUILD_COUNT; i++)
-        build_card(&a->assets, l->builds[i], &builds[i], a->assets.icons[i], i == a->selected,
-                   a->anim.hover[BUILD_FIRST + i]);
+        build_card(&ui->assets, l->builds[i], &builds[i], ui->assets.icons[i], i == a->selected,
+                   ui->anim.hover[BUILD_FIRST + i]);
 
     const f32 divider = l->play.x - theme.pad;
     DrawRectangleGradientV((s32)divider, (s32)(d.y + theme.pad), 1, (s32)(d.height - 2 * theme.pad),
                            Fade(theme.edge, 0), Fade(theme.edge, 0.9f));
 
-    const bool busy = a->state == PREPARING;
-    const TaskStatus *t = &a->task;
-    const char *status = "Ready to launch";
-    switch (a->state)
+    PlayStatus status;
+    status_play(a, &status);
+    // A problem needs to be read in full: it takes the whole width, on up to
+    // three lines around the row. Anything else shares the row with the memory.
+    const f32 size = theme.caption, memory = 120;
+    Rectangle line = l->status;
+    if (status.problem)
     {
-    case READY:         break;
-    case PREPARING:     status = t->item[0] ? TextFormat("%s: %s", t->stage, t->item) : t->stage; break;
-    case PLAYING:       status = "Minecraft is running"; break;
-    case NEED_PASSWORD: status = t->error; break;
-    case UNAVAILABLE:   status = "This build is not available yet"; break;
-    case LAUNCH_FAILED: status = t->error; break;
+        const usize needed = text_lines(ui->assets.regular, status.line, size, line.width);
+        const f32 height = size + 1, lines = (f32)(needed < 3 ? needed : 3);
+        line.y += (line.height - lines * height) / 2;
+        line.height = lines * height;
+        label_lines(ui->assets.regular, status.line, line, size, height, theme.error);
     }
-    const bool problem = a->state == NEED_PASSWORD || a->state == UNAVAILABLE ||
-                         a->state == LAUNCH_FAILED;
-    label(a->assets.regular, status, l->status, theme.caption + 1, 0, problem ? theme.error : theme.muted,
-          ALIGN_LEFT);
-    eyebrow(&a->assets, TextFormat("%d MB RAM", a->ram), l->status, theme.ink, ALIGN_RIGHT);
-
-    const Build *b = &builds[a->selected];
-    const f32 mb = 1024 * 1024;
-    const char *title = busy ? "Preparing" : "Play";
-    const char *subtitle = TextFormat("%s  ·  %s", b->name, b->version);
-    if (busy && t->bytes && t->total > 0)
-        subtitle = TextFormat("%s  ·  %.0f / %.0f MB", b->name, (f64)((f32)t->done / mb), (f64)((f32)t->total / mb));
-    else if (busy && t->total > 0)
-        subtitle = TextFormat("%s  ·  %d%%", b->name, (s32)(100 * a->progress));
-    else if (busy)
-        subtitle = b->name;
-    play_button(&a->assets, l->play, title, subtitle, a->progress, a->anim.hover[PLAY], a->anim.press, busy, now);
+    else
+    {
+        line.width -= memory;
+        label(ui->assets.regular, status.line, line, size + 1, 0, theme.muted, ALIGN_LEFT);
+        eyebrow(&ui->assets, TextFormat("%d MB RAM", a->ram), l->status, theme.ink, ALIGN_RIGHT);
+    }
+    play_button(&ui->assets, l->play, status.title, status.detail, a->progress, ui->anim.hover[PLAY],
+                ui->anim.press, status.busy, now);
 }
 
-static void draw_settings_modal(const App *a, const Layout *l, f64 now)
+static void draw_settings_modal(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
 
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.62f));
@@ -227,49 +190,41 @@ static void draw_settings_modal(const App *a, const Layout *l, f64 now)
     blade_outline(m, theme.cut * 2, theme.line, theme.edge);
 
     Rectangle row = {m.x + p, m.y + p - 4, m.width - 2 * p, theme.heading + 4};
-    label(a->assets.bold, "Launcher settings", row, theme.heading, 0, theme.ink, ALIGN_LEFT);
+    label(ui->assets.bold, "Launcher settings", row, theme.heading, 0, theme.ink, ALIGN_LEFT);
     row.y += row.height + 2;
     row.height = theme.row;
-    label(a->assets.regular, "Memory and where the game is installed", row, theme.caption + 2, 0, theme.muted,
+    label(ui->assets.regular, "Memory and where the game is installed", row, theme.caption + 2, 0, theme.muted,
           ALIGN_LEFT);
 
     Rectangle value = {m.x + p, l->slider.y - theme.heading - 2 * theme.gap, m.width - 2 * p, theme.heading};
-    eyebrow(&a->assets, "Allocated memory", value, theme.muted, ALIGN_LEFT);
-    label(a->assets.bold, TextFormat("%d MB", a->draft_ram), value, theme.heading, 0, theme.gold, ALIGN_RIGHT);
+    eyebrow(&ui->assets, "Allocated memory", value, theme.muted, ALIGN_LEFT);
+    label(ui->assets.bold, TextFormat("%d MB", a->draft_ram), value, theme.heading, 0, theme.gold, ALIGN_RIGHT);
 
     const s32 steps = (RAM_MAX - RAM_MIN) / RAM_STEP + 1;
-    block_slider(l->slider, steps, a->anim.ram, a->anim.hover[SLIDER]);
+    block_slider(l->slider, steps, ui->anim.ram, ui->anim.hover[SLIDER]);
 
     Rectangle range = {l->slider.x, l->slider.y + l->slider.height + theme.small, l->slider.width, theme.row};
-    eyebrow(&a->assets, TextFormat("%d GB", RAM_MIN / 1024), range, theme.muted, ALIGN_LEFT);
-    eyebrow(&a->assets, TextFormat("%d GB", RAM_MAX / 1024), range, theme.muted, ALIGN_RIGHT);
+    eyebrow(&ui->assets, TextFormat("%d GB", RAM_MIN / 1024), range, theme.muted, ALIGN_LEFT);
+    eyebrow(&ui->assets, TextFormat("%d GB", RAM_MAX / 1024), range, theme.muted, ALIGN_RIGHT);
 
     Rectangle heading = {l->path.x, l->path.y - theme.row - theme.small, l->path.width, theme.row};
-    eyebrow(&a->assets, "Install location", heading, theme.muted, ALIGN_LEFT);
+    eyebrow(&ui->assets, "Install location", heading, theme.muted, ALIGN_LEFT);
     const bool editing = a->editing == EDIT_PATH;
     const char *path = a->draft_path_text.items ? a->draft_path_text.items : "";
-    path_field(&a->assets, l->path, path, editing, editing && fmod(now - a->caret_epoch, 1.0) < 0.5,
-               a->anim.hover[PATH]);
-    ghost_button(&a->assets, l->browse, a->picking ? "Waiting..." : "Browse", a->anim.hover[BROWSE], !a->picking);
-    ghost_button(&a->assets, l->path_reset, "Default", a->anim.hover[PATH_RESET], true);
+    path_field(&ui->assets, l->path, path, editing, editing && fmod(now - ui->caret_epoch, 1.0) < 0.5,
+               ui->anim.hover[PATH]);
+    ghost_button(&ui->assets, l->browse, a->picking ? "Waiting..." : "Browse", ui->anim.hover[BROWSE], !a->picking);
+    ghost_button(&ui->assets, l->path_reset, "Default", ui->anim.hover[PATH_RESET], true);
 
-    const char *hint = "Click the path to type it yourself";
-    Color hint_ink = theme.muted;
-    if (editing)    hint = "Type a full path, Enter to finish";
-    if (a->picking) hint = "Choose a folder in the dialog";
-    if (a->settings_error)
-    {
-        hint = a->settings_error;
-        hint_ink = theme.error;
-    }
-    label(a->assets.regular, hint, l->settings_hint, theme.caption, 0, hint_ink, ALIGN_LEFT);
+    const StatusLine hint = status_settings(a);
+    label(ui->assets.regular, hint.text, l->settings_hint, theme.caption, 0, tone_ink(hint.tone), ALIGN_LEFT);
 
     Rectangle esc = {m.x + p, l->save.y, 200, l->save.height};
-    eyebrow(&a->assets, "Esc to cancel", esc, theme.muted, ALIGN_LEFT);
-    action_button(&a->assets, l->save, "Save", a->anim.hover[SAVE]);
+    eyebrow(&ui->assets, "Esc to cancel", esc, theme.muted, ALIGN_LEFT);
+    action_button(&ui->assets, l->save, "Save", ui->anim.hover[SAVE]);
 }
 
-static void draw_account_window(const App *a, const Layout *l, f64 now)
+static void draw_account_window(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.62f));
     const Rectangle m = l->account_window;
@@ -277,21 +232,21 @@ static void draw_account_window(const App *a, const Layout *l, f64 now)
     blade_glow(m, theme.cut * 2, theme.amber, 0.5f);
     blade(m, theme.cut * 2, theme.panel, theme.bg);
     blade_outline(m, theme.cut * 2, theme.line, theme.edge);
-    close_button(l->account_close, a->anim.hover[ACCOUNT_CLOSE]);
+    close_button(l->account_close, ui->anim.hover[ACCOUNT_CLOSE]);
 
     Rectangle row = {m.x + p, m.y + p - 4, m.width - 2 * p - theme.icon_button, theme.heading + 4};
-    label(a->assets.bold, a->registering ? "Create an account" : "Sign in", row, theme.heading, 0, theme.ink,
+    label(ui->assets.bold, a->registering ? "Create an account" : "Sign in", row, theme.heading, 0, theme.ink,
           ALIGN_LEFT);
     row.y += row.height + 2;
     row.height = theme.row;
-    label(a->assets.regular, "Your nickname on the GoldenSquad server is yours alone", row, theme.caption + 2, 0,
+    label(ui->assets.regular, "Your nickname on the GoldenSquad server is yours alone", row, theme.caption + 2, 0,
           theme.muted, ALIGN_LEFT);
 
-    tab_button(&a->assets, l->account_login_tab, "Sign in", !a->registering, a->anim.hover[ACCOUNT_LOGIN_TAB]);
-    tab_button(&a->assets, l->account_register_tab, "Create account", a->registering,
-               a->anim.hover[ACCOUNT_REGISTER_TAB]);
+    tab_button(&ui->assets, l->account_login_tab, "Sign in", !a->registering, ui->anim.hover[ACCOUNT_LOGIN_TAB]);
+    tab_button(&ui->assets, l->account_register_tab, "Create account", a->registering,
+               ui->anim.hover[ACCOUNT_REGISTER_TAB]);
 
-    const bool caret = fmod(now - a->caret_epoch, 1.0) < 0.5;
+    const bool caret = fmod(now - ui->caret_epoch, 1.0) < 0.5;
     const struct
     {
         Rectangle r;
@@ -311,32 +266,27 @@ static void draw_account_window(const App *a, const Layout *l, f64 now)
     {
         const Rectangle heading = {fields[i].r.x, fields[i].r.y - theme.row - theme.small, fields[i].r.width,
                                    theme.row};
-        eyebrow(&a->assets, fields[i].title, heading, theme.muted, ALIGN_LEFT);
+        eyebrow(&ui->assets, fields[i].title, heading, theme.muted, ALIGN_LEFT);
         const bool editing = a->editing == fields[i].field;
-        text_field(&a->assets, fields[i].r, fields[i].placeholder, fields[i].text ? fields[i].text : "",
-                   fields[i].secret, editing, editing && caret, a->anim.hover[fields[i].control]);
+        text_field(&ui->assets, fields[i].r, fields[i].placeholder, fields[i].text ? fields[i].text : "",
+                   fields[i].secret, editing, editing && caret, ui->anim.hover[fields[i].control]);
     }
 
-    Rectangle hint = l->account_hint;
+    // The sign-in tab has no third field, so its hint moves up into that place.
+    Rectangle hint_area = l->account_hint;
     if (!a->registering)
-        hint.y = l->account_repeat.y - theme.row;
-    if (a->signing_in)
-        label(a->assets.regular, "Asking the server...", hint, theme.caption + 1, 0, theme.gold, ALIGN_LEFT);
-    else if (a->account_error[0])
-        label(a->assets.regular, a->account_error, hint, theme.caption + 1, 0, theme.error, ALIGN_LEFT);
-    else
-        label(a->assets.regular,
-              a->registering ? "The first account with a nickname keeps it. Use at least 6 characters."
-                             : "Tab moves between the fields, Enter signs in",
-              hint, theme.caption + 1, 0, theme.muted, ALIGN_LEFT);
+        hint_area.y = l->account_repeat.y - theme.row;
+    hint_area.height = l->account_submit.y - theme.gap - hint_area.y;
+    const StatusLine hint = status_account(a);
+    label_lines(ui->assets.regular, hint.text, hint_area, theme.caption + 1, theme.row, tone_ink(hint.tone));
 
     Rectangle esc = {m.x + p, l->account_submit.y, 200, l->account_submit.height};
-    eyebrow(&a->assets, "Esc to cancel", esc, theme.muted, ALIGN_LEFT);
-    if (a->signing_in)
-        ghost_button(&a->assets, l->account_submit, "Please wait", 0, false);
+    eyebrow(&ui->assets, "Esc to cancel", esc, theme.muted, ALIGN_LEFT);
+    if (!app_enabled(a, ACCOUNT_SUBMIT))
+        ghost_button(&ui->assets, l->account_submit, "Please wait", 0, false);
     else
-        action_button(&a->assets, l->account_submit, a->registering ? "Create account" : "Sign in",
-                      a->anim.hover[ACCOUNT_SUBMIT]);
+        action_button(&ui->assets, l->account_submit, a->registering ? "Create account" : "Sign in",
+                      ui->anim.hover[ACCOUNT_SUBMIT]);
 }
 
 // News article layout
@@ -375,32 +325,38 @@ static void article_wrap(Article *ar, Font font, const char *src, usize len, f32
                          f32 height, Color ink)
 {
     const f32 width = ar->area.width - indent;
-    char line[1024];
+    // One buffer: a word is appended in place and taken back if it does not fit.
+    char line[512];
     usize used = 0, i = 0;
     while (i < len)
     {
         while (i < len && src[i] == ' ')
             i++;
-        usize start = i;
+        const usize start = i;
         while (i < len && src[i] != ' ')
             i++;
         usize word = i - start;
         if (word == 0)
             break;
-        if (word >= sizeof(line) - 2)
-            word = sizeof(line) - 2;
+        if (word > sizeof(line) - 1)
+            word = sizeof(line) - 1;
 
-        char candidate[1024];
-        s32 n = snprintf(candidate, sizeof(candidate), "%.*s%s%.*s", (s32)used, line, used ? " " : "", (s32)word,
-                         src + start);
-        bool fits = n > 0 && (usize)n < sizeof(candidate) &&
-                    MeasureTextEx(font, candidate, size, spacing).x <= width;
-        if (fits || used == 0)
+        const usize gap = used ? 1 : 0;
+        bool fits = used + gap + word < sizeof(line);
+        if (fits)
         {
-            memcpy(line, candidate, (usize)n + 1);
-            used = (usize)n;
+            if (gap)
+                line[used] = ' ';
+            memcpy(line + used + gap, src + start, word);
+            line[used + gap + word] = '\0';
+            fits = used == 0 || MeasureTextEx(font, line, size, spacing).x <= width;
+        }
+        if (fits)
+        {
+            used += gap + word;
             continue;
         }
+        line[used] = '\0';
         article_emit(ar, font, line, indent, size, spacing, height, ink);
         memcpy(line, src + start, word);
         line[word] = '\0';
@@ -476,9 +432,9 @@ f32 news_article_height(const Assets *assets, const NewsItem *item, f32 width)
     return article_layout(&ar, item);
 }
 
-static void draw_news_reader(const App *a, const Layout *l, f64 now)
+static void draw_news_reader(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
-    const f32 k = a->anim.reader;
+    const f32 k = ui->anim.reader;
     if (k <= 0 || a->feed.count == 0)
         return;
 
@@ -502,21 +458,21 @@ static void draw_news_reader(const App *a, const Layout *l, f64 now)
 
     BeginScissorMode((s32)r.x, (s32)r.y, (s32)r.width, (s32)r.height);
     Rectangle header = {l->reader_list.x, l->reader.y + 24, l->reader_list.width, theme.icon_button};
-    eyebrow(&a->assets, "All news", header, Fade(theme.ink, fade), ALIGN_LEFT);
-    eyebrow(&a->assets, TextFormat("%d", a->feed.count), header, Fade(theme.muted, fade), ALIGN_RIGHT);
+    eyebrow(&ui->assets, "All news", header, Fade(theme.ink, fade), ALIGN_LEFT);
+    eyebrow(&ui->assets, TextFormat("%d", a->feed.count), header, Fade(theme.muted, fade), ALIGN_RIGHT);
     EndScissorMode();
 
     const Rectangle list = l->reader_list;
     BeginScissorMode((s32)list.x - 8, (s32)list.y, (s32)list.width + 16, (s32)list.height);
     for (s32 i = 0; i < a->feed.count; i++)
     {
-        Rectangle item = reader_item_rect(l, i, a->reader_items.offset);
+        Rectangle item = reader_item_rect(l, i, ui->reader_items.offset);
         if (item.y + item.height < list.y || item.y > list.y + list.height)
             continue;
         const f32 stagger = ease_out((k - 0.8f - 0.02f * (f32)i) / 0.2f);
         item.x -= (1 - stagger) * 18;
-        reader_item(&a->assets, item, &a->feed.items[i], i == a->reader_item,
-                    a->anim.hover[READER_ITEM_FIRST + i], fade * stagger);
+        reader_item(&ui->assets, item, &a->feed.items[i], i == a->reader_item,
+                    ui->anim.hover[READER_ITEM_FIRST + i], fade * stagger);
     }
     EndScissorMode();
 
@@ -527,10 +483,10 @@ static void draw_news_reader(const App *a, const Layout *l, f64 now)
     const Rectangle body = l->reader_body;
     const NewsItem *item = &a->feed.items[a->reader_item];
     Article ar = {
-        .assets = &a->assets,
+        .assets = &ui->assets,
         .area = body,
-        .scroll = a->reader_text.offset,
-        .elapsed = now - a->reader_epoch,
+        .scroll = ui->reader_text.offset,
+        .elapsed = now - ui->reader_epoch,
         .fade = fade,
         .draw = true,
     };
@@ -542,28 +498,22 @@ static void draw_news_reader(const App *a, const Layout *l, f64 now)
     {
         const f32 track_x = body.x + body.width + 12;
         const f32 thumb_h = fmaxf(32, body.height * body.height / content);
-        const f32 thumb_y = body.y + (body.height - thumb_h) * (a->reader_text.offset / (content - body.height));
+        const f32 thumb_y = body.y + (body.height - thumb_h) * (ui->reader_text.offset / (content - body.height));
         DrawRectangleRec((Rectangle){track_x, body.y, 2, body.height}, Fade(theme.edge, 0.5f * fade));
         DrawRectangleRec((Rectangle){track_x - 1, thumb_y, 4, thumb_h}, Fade(theme.gold, 0.8f * fade));
     }
 
-    close_button(l->reader_close, a->anim.hover[READER_CLOSE]);
+    close_button(l->reader_close, ui->anim.hover[READER_CLOSE]);
 }
 
 // Update window
 // ================================================================================================================
 
-static const char *megabytes(s64 bytes)
-{
-    return TextFormat("%.1f MB", (f64)bytes / (1024.0 * 1024.0));
-}
-
-static void draw_update_steps(const App *a, Rectangle row, f64 now)
+static void draw_update_steps(const Ui *ui, const UpdateProgress *progress, Rectangle row, f64 now)
 {
     static const char *names[] = {"Download", "Unpack", "Install", "Restart"};
-    const UpdateStatus *u = &a->update;
-    const s32 current = (s32)u->step - (s32)UPDATE_DOWNLOADING;
-    const bool failed = u->stage == UPDATE_FAILED;
+    const s32 current = progress->step;
+    const bool failed = progress->failed;
     const f32 slot = row.width / (f32)array_len(names);
     for (s32 i = 0; i < (s32)array_len(names); i++)
     {
@@ -571,7 +521,7 @@ static void draw_update_steps(const App *a, Rectangle row, f64 now)
         const Vector2 at = {x + 9, row.y + row.height / 2};
         const bool done = i < current, active = i == current;
         // The connector runs from the end of this label to the next marker.
-        const f32 text = MeasureTextEx(a->assets.bold, TextToUpper(names[i]), theme.caption, theme.tracking).x;
+        const f32 text = MeasureTextEx(ui->assets.bold, TextToUpper(names[i]), theme.caption, theme.tracking).x;
         const f32 from = at.x + 16 + text + 10, to = at.x + slot - 14;
         if (i + 1 < (s32)array_len(names) && to > from)
             DrawRectangleRec((Rectangle){from, at.y - 1, to - from, 2},
@@ -587,16 +537,18 @@ static void draw_update_steps(const App *a, Rectangle row, f64 now)
                 DrawPoly(at, 4, 3.5f + 1.5f * (f32)sin(now * 5), 0, theme.gold);
         }
         Color ink = done ? theme.ink : active ? (failed ? theme.error : theme.gold) : theme.muted;
-        eyebrow(&a->assets, names[i], (Rectangle){at.x + 16, row.y, slot - 32, row.height}, ink, ALIGN_LEFT);
+        eyebrow(&ui->assets, names[i], (Rectangle){at.x + 16, row.y, slot - 32, row.height}, ink, ALIGN_LEFT);
     }
 }
 
-static void draw_update_window(const App *a, const Layout *l, f64 now)
+static void draw_update_window(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
     if (!update_window_visible(a))
         return;
     const UpdateStatus *u = &a->update;
-    const bool failed = u->stage == UPDATE_FAILED;
+    UpdateProgress progress;
+    status_updating(a, &progress);
+    const bool failed = progress.failed;
 
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.78f));
     const Rectangle r = l->update;
@@ -605,82 +557,54 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
     blade_outline(r, theme.cut * 2, theme.line, theme.edge);
 
     const Rectangle c = l->update_coin;
-    if (a->anim.open >= 1)
-        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
-    if (a->anim.open >= 1)
-        coin(a->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, a->anim.coin);
+    if (ui->anim.open >= 1)
+        coin(ui->assets.bold, (Vector2){c.x + c.width / 2, c.y + c.height / 2}, c.width / 2, ui->anim.coin);
     const f32 tx = c.x + c.width + 18, tw = r.x + r.width - 2 * theme.pad - tx;
-    label(a->assets.bold, failed ? "Update failed" : "Updating GoldenSquad", (Rectangle){tx, c.y, tw, 30},
+    label(ui->assets.bold, failed ? "Update failed" : "Updating GoldenSquad", (Rectangle){tx, c.y, tw, 30},
           theme.heading + 2, 0, theme.ink, ALIGN_LEFT);
-    label(a->assets.bold, TextFormat("v%s  →  v%s", LAUNCHER_VERSION, u->latest), (Rectangle){tx, c.y + 30, tw, 22},
+    label(ui->assets.bold, TextFormat("v%s  →  v%s", LAUNCHER_VERSION, u->latest), (Rectangle){tx, c.y + 30, tw, 22},
           theme.body - 1, 0, theme.gold, ALIGN_LEFT);
 
-    draw_update_steps(a, (Rectangle){l->update_item.x, r.y + 110, l->update_item.width, 24}, now);
+    draw_update_steps(ui, &progress, (Rectangle){l->update_item.x, r.y + 110, l->update_item.width, 24}, now);
 
     // What is happening right now.
     const Rectangle item = l->update_item;
-    const char *stage = "Restarting";
-    const char *detail = TextFormat("Starting v%s", u->latest);
-    const char *name = u->item;
-    f32 value = 1;
-    switch (u->step)
-    {
-    case UPDATE_DOWNLOADING:
-        stage = "Downloading";
-        value = u->total > 0 ? (f32)u->done / (f32)u->total : 0;
-        detail = u->speed > 0 ? TextFormat("%s / %s  ·  %s/s", megabytes(u->done), megabytes(u->total),
-                                           megabytes((s64)u->speed))
-                              : TextFormat("%s / %s", megabytes(u->done), megabytes(u->total));
-        break;
-    case UPDATE_UNPACKING:
-        stage = "Unpacking";
-        detail = "";
-        break;
-    case UPDATE_INSTALLING:
-        stage = "Installing";
-        value = u->total > 0 ? (f32)u->done / (f32)u->total : 0;
-        detail = TextFormat("%lld / %lld files", (long long)u->done, (long long)u->total);
-        break;
-    default:
-        name = "Everything is in place";
-        break;
-    }
-    eyebrow(&a->assets, failed ? "Stopped" : stage, (Rectangle){item.x, item.y, item.width / 2, 16},
+    eyebrow(&ui->assets, progress.stage, (Rectangle){item.x, item.y, item.width / 2, 16},
             failed ? theme.error : theme.gold, ALIGN_LEFT);
-    eyebrow(&a->assets, detail, (Rectangle){item.x + item.width / 2, item.y, item.width / 2, 16}, theme.muted,
-            ALIGN_RIGHT);
-    label(a->assets.regular, name, (Rectangle){item.x, item.y + 20, item.width, 24}, theme.body, 0, theme.ink,
-          ALIGN_LEFT);
-    block_progress(l->update_progress, value, now, u->stage == UPDATE_UNPACKING);
+    eyebrow(&ui->assets, progress.detail, (Rectangle){item.x + item.width / 2, item.y, item.width / 2, 16},
+            theme.muted, ALIGN_RIGHT);
+    label(ui->assets.regular, progress.item, (Rectangle){item.x, item.y + 20, item.width, 24}, theme.body, 0,
+          theme.ink, ALIGN_LEFT);
+    block_progress(l->update_progress, progress.progress, now, progress.unmeasured);
 
     const Rectangle notes = l->update_notes;
     if (failed)
     {
-        Article ar = {.assets = &a->assets, .area = notes, .elapsed = 1e9, .fade = 1, .draw = true};
-        article_wrap(&ar, a->assets.bold, u->error, strlen(u->error), 0, theme.body, 0, theme.reader_line,
+        Article ar = {.assets = &ui->assets, .area = notes, .elapsed = 1e9, .fade = 1, .draw = true};
+        article_wrap(&ar, ui->assets.bold, u->error, strlen(u->error), 0, theme.body, 0, theme.reader_line,
                      theme.error);
         ar.y += theme.small;
         const char *hint = TextFormat("Retry, or skip to keep playing on v%s for now.", LAUNCHER_VERSION);
-        article_wrap(&ar, a->assets.regular, hint, strlen(hint), 0, theme.body - 1, 0, theme.reader_line,
+        article_wrap(&ar, ui->assets.regular, hint, strlen(hint), 0, theme.body - 1, 0, theme.reader_line,
                      theme.muted);
-        action_button(&a->assets, l->update_retry, "Retry", a->anim.hover[UPDATE_RETRY]);
-        ghost_button(&a->assets, l->update_skip, "Skip", a->anim.hover[UPDATE_SKIP], true);
+        action_button(&ui->assets, l->update_retry, "Retry", ui->anim.hover[UPDATE_RETRY]);
+        ghost_button(&ui->assets, l->update_skip, "Skip", ui->anim.hover[UPDATE_SKIP], true);
         return;
     }
 
     DrawRectangleRec((Rectangle){notes.x, notes.y - theme.pad, notes.width, 1}, Fade(theme.edge, 0.7f));
-    eyebrow(&a->assets, TextFormat("What's new in v%s", u->latest), (Rectangle){notes.x, notes.y, notes.width, 16},
+    eyebrow(&ui->assets, TextFormat("What's new in v%s", u->latest), (Rectangle){notes.x, notes.y, notes.width, 16},
             theme.muted, ALIGN_LEFT);
     const Rectangle text = {notes.x, notes.y + 26, notes.width, notes.height - 26};
-    Article ar = {.assets = &a->assets, .area = text, .elapsed = 1e9, .fade = 1, .draw = true};
+    Article ar = {.assets = &ui->assets, .area = text, .elapsed = 1e9, .fade = 1, .draw = true};
     BeginScissorMode((s32)text.x - 8, (s32)text.y, (s32)text.width + 16, (s32)text.height);
     if (u->notes[0])
         article_body(&ar, u->notes);
     else
-        article_wrap(&ar, a->assets.regular, "No release notes.", 17, 0, theme.body, 0, theme.reader_line,
+        article_wrap(&ar, ui->assets.regular, "No release notes.", 17, 0, theme.body, 0, theme.reader_line,
                      theme.muted);
     EndScissorMode();
-    label(a->assets.regular, "The launcher restarts by itself once the update is installed.",
+    label(ui->assets.regular, "The launcher restarts by itself once the update is installed.",
           (Rectangle){notes.x, l->update_skip.y, notes.width, l->update_skip.height}, theme.caption + 1, 0,
           theme.muted, ALIGN_LEFT);
 }
@@ -688,37 +612,13 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
 // Splash
 // ================================================================================================================
 
-static const char *splash_status(const App *a, f32 t, f64 now)
-{
-    if (t < 0.45f)
-        return "Loading assets";
-    if (t < 0.9f)
-        return TextFormat("Loading news  ·  %d %s", a->feed.count, a->feed.count == 1 ? "article" : "articles");
-    switch (a->update.stage)
-    {
-    case UPDATE_IDLE:
-    case UPDATE_CHECKING:
-        return TextFormat("Checking for updates%.*s", (s32)fmod(now * 3, 4), "...");
-    case UPDATE_DISABLED:
-        return "Development build  ·  updates are off";
-    case UPDATE_UP_TO_DATE:
-        return TextFormat("Up to date  ·  v%s", LAUNCHER_VERSION);
-    case UPDATE_FAILED:
-        if (!a->update.latest[0])
-            return "Offline  ·  update check skipped";
-        return TextFormat("Update found  ·  v%s", a->update.latest);
-    default:
-        return TextFormat("Update found  ·  v%s", a->update.latest);
-    }
-}
-
 // "GOLDENSQUAD" letter by letter, each one rising into place.
-static void draw_splash_title(const App *a, Rectangle r, f32 t)
+static void draw_splash_title(const Ui *ui, Rectangle r, f32 t)
 {
     const char *text = "GOLDENSQUAD";
     const usize golden = 6, count = strlen(text);
     const f32 size = 46, spacing = 9;
-    const Font font = a->assets.bold;
+    const Font font = ui->assets.bold;
     f32 width = 0;
     for (usize i = 0; i < count; i++)
         width += MeasureTextEx(font, TextFormat("%c", text[i]), size, 0).x + (i + 1 < count ? spacing : 0);
@@ -737,12 +637,12 @@ static void draw_splash_title(const App *a, Rectangle r, f32 t)
 // coin pops up, the title spells itself out and the bar follows the loading
 // and the update check. Then the curtain parts along a golden seam, the coin
 // flies to its place and the launcher slides in behind it.
-static void draw_splash(const App *a, const Layout *l, f64 now)
+static void draw_splash(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
-    const f32 open = a->anim.open;
-    if (!a->splash && open >= 1)
+    const f32 open = ui->anim.open;
+    if (!ui->splash && open >= 1)
         return;
-    const f32 t = (f32)(now - a->splash_epoch);
+    const f32 t = (f32)(now - ui->splash_epoch);
     const Rectangle w = l->window;
     const f32 half = w.height / 2;
     const f32 part = ease_in_out(open / 0.75f) * (half + 4);
@@ -756,7 +656,7 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
     DrawRectangleRec((Rectangle){w.x, w.y, w.width, half}, theme.bg);
     DrawCircleGradient(home, 150, Fade(theme.amber, 0.16f * ease_out(t / 0.8f)),
                        Fade(theme.amber, 0));
-    draw_splash_title(a, l->splash_title, t);
+    draw_splash_title(ui, l->splash_title, t);
     DrawRectangleGradientV(0, (s32)(half - 40), (s32)w.width, 40, Fade(theme.amber, 0), Fade(theme.amber, 0.3f * seam));
     DrawRectangleRec((Rectangle){0, half - 2, w.width, 2}, Fade(theme.gold, seam));
     rlPopMatrix();
@@ -765,14 +665,18 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
     rlPushMatrix();
     rlTranslatef(0, part, 0);
     DrawRectangleRec((Rectangle){w.x, half, w.width, w.height - half}, theme.bg);
-    eyebrow(&a->assets, "Minecraft server launcher", l->splash_tagline, Fade(theme.muted, ease_out((t - 0.8f) / 0.4f)),
+    eyebrow(&ui->assets, "Minecraft server launcher", l->splash_tagline, Fade(theme.muted, ease_out((t - 0.8f) / 0.4f)),
             ALIGN_CENTER);
     const bool checked = update_checked(a);
     const f32 progress = fminf(clamp01(t / theme.splash_min), checked ? 1 : 0.85f);
-    block_progress(l->splash_progress, a->splash ? progress : 1, now, false);
+    block_progress(l->splash_progress, ui->splash ? progress : 1, now, false);
     const Color status = Fade(theme.muted, ease_out((t - 0.2f) / 0.3f));
-    eyebrow(&a->assets, splash_status(a, t, now), l->splash_status, status, ALIGN_LEFT);
-    eyebrow(&a->assets, TextFormat("%d%%", (s32)roundf((a->splash ? progress : 1) * 100)), l->splash_status, status,
+    char doing[96];
+    status_startup(a, t, doing, sizeof(doing));
+    // Dots count up for as long as the answer is on its way.
+    const s32 dots = checked ? 0 : (s32)fmod(now * 3, 4);
+    eyebrow(&ui->assets, TextFormat("%s%.*s", doing, dots, "..."), l->splash_status, status, ALIGN_LEFT);
+    eyebrow(&ui->assets, TextFormat("%d%%", (s32)roundf((ui->splash ? progress : 1) * 100)), l->splash_status, status,
             ALIGN_RIGHT);
     DrawRectangleGradientV(0, (s32)half, (s32)w.width, 40, Fade(theme.amber, 0.3f * seam), Fade(theme.amber, 0));
     DrawRectangleRec((Rectangle){0, half, w.width, 2}, Fade(theme.gold, seam));
@@ -781,7 +685,7 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
     // The coin flies to where it lives: the update window if one is opening,
     // otherwise the hero, which is still sliding in.
     Rectangle dest = l->coin;
-    dest.x += hero_shift(a);
+    dest.x += hero_shift(ui);
     if (update_window_visible(a))
         dest = l->update_coin;
     const f32 fly = ease_in_out(open / 0.85f);
@@ -789,7 +693,7 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
     const Vector2 at = {home.x + (to.x - home.x) * fly, home.y + (to.y - home.y) * fly};
     const f32 radius = (sc.width / 2 * ease_out_back(t / 0.7f)) * (1 - fly) + dest.width / 2 * fly;
     if (radius > 1)
-        coin(a->assets.bold, at, radius, a->anim.coin);
+        coin(ui->assets.bold, at, radius, ui->anim.coin);
 
     // The window itself fades in from black.
     const f32 dark = 1 - ease_out(t / 0.5f);
@@ -797,46 +701,31 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
         DrawRectangleRec(w, Fade(BLACK, dark));
 }
 
-void render(const App *a, const Layout *l, f64 now)
+void render(const Ui *ui, const App *a, const Layout *l, f64 now)
 {
-
-    draw_background(a, l);
-
-    // While the curtain opens, each part slides in from its own edge.
-    rlPushMatrix();
-    rlTranslatef(hero_shift(a), 0, 0);
+    draw_background(ui, l);
 
     // While the curtain opens, each part slides in from its own edge.
     rlPushMatrix();
-    rlTranslatef(hero_shift(a), 0, 0);
-    draw_hero(a, l);
+    rlTranslatef(hero_shift(ui), 0, 0);
+    draw_hero(ui, a, l);
     rlPopMatrix();
 
     rlPushMatrix();
-    rlTranslatef(0, 90 * (1 - entrance(a, 0.35f)), 0);
+    rlTranslatef(0, 90 * (1 - entrance(ui, 0.35f)), 0);
+    draw_dock(ui, a, l, now);
     rlPopMatrix();
 
     rlPushMatrix();
-    rlTranslatef(0, 90 * (1 - entrance(a, 0.35f)), 0);
-    draw_dock(a, l, now);
-    rlPopMatrix();
-
-    rlPushMatrix();
-    rlTranslatef(0, -theme.topbar * (1 - entrance(a, 0.3f)), 0);
-    rlPopMatrix();
-
-    rlPushMatrix();
-    rlTranslatef(0, -theme.topbar * (1 - entrance(a, 0.3f)), 0);
-    draw_topbar(a, l, now);
-    rlPopMatrix();
-
+    rlTranslatef(0, -theme.topbar * (1 - entrance(ui, 0.3f)), 0);
+    draw_topbar(ui, a, l);
     rlPopMatrix();
 
     if (a->modal)
-        draw_settings_modal(a, l, now);
+        draw_settings_modal(ui, a, l, now);
     if (a->account_window)
-        draw_account_window(a, l, now);
-    draw_news_reader(a, l, now);
-    draw_update_window(a, l, now);
-    draw_splash(a, l, now);
+        draw_account_window(ui, a, l, now);
+    draw_news_reader(ui, a, l, now);
+    draw_update_window(ui, a, l, now);
+    draw_splash(ui, a, l, now);
 }

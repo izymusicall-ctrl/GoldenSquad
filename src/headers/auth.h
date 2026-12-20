@@ -39,11 +39,16 @@ void auth_logout_start(const Account *account);
 // Waits for a logout still in progress.
 void auth_shutdown(void);
 
+// Whether `token` has the shape of a session token: 64 hexadecimal digits.
+bool auth_valid_token(SV token);
+
 // Gives the game its session: <game_dir>/.goldensquad/auth.txt holds
-// "name=<nick>" and "token=<token>" lines and only the player can read it.
-// Without a session (`account` NULL or empty) the file is removed, so the
-// game never picks up an old one.
-bool auth_handoff(const char *game_dir, const Account *account);
+// "name=<nick>" and "token=<token>" lines and only the player can read it,
+// plus "server=<host:port>" when `server` is not empty: the server found on
+// the local network (lan.h), which the game's "Join the server" goes to.
+// With neither (`account` NULL or empty) the file is removed, so the game
+// never picks up an old one.
+bool auth_handoff(const char *game_dir, const Account *account, const char *server);
 
 // Overwrites secrets, in a way the compiler does not skip as a dead store.
 void auth_wipe(void *data, usize size);

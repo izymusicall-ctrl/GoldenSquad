@@ -1,4 +1,7 @@
 #include "settings.h"
+#include "auth.h"
+#include "files.h"
+#include "platforms/platform.h"
 #include <string.h>
 
 static char *settings_ini_path(void)
@@ -45,19 +48,6 @@ static bool valid_nickname(SV nick)
     return true;
 }
 
-static bool valid_token(SV token)
-{
-    if (token.count != AUTH_TOKEN_SIZE - 1)
-        return false;
-    for (usize i = 0; i < token.count; i++)
-    {
-        char c = token.data[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-            return false;
-    }
-    return true;
-}
-
 // The session from the last sign-in. All three parts or none: a token is only
 // good for its own name on its own server.
 static void load_account(const IniConfig *ini, Account *out)
@@ -65,7 +55,7 @@ static void load_account(const IniConfig *ini, Account *out)
     SV name = ini_get(ini, "Account", "name");
     SV token = ini_get(ini, "Account", "token");
     SV server = ini_get(ini, "Account", "server");
-    if (name.count == 0 || !valid_nickname(name) || !valid_token(token) || server.count == 0 ||
+    if (name.count == 0 || !valid_nickname(name) || !auth_valid_token(token) || server.count == 0 ||
         server.count >= sizeof(out->server))
         return;
     *out = (Account){0};
@@ -134,6 +124,16 @@ void settings_load(App *a)
     ini_free(&ini);
 }
 
+// Closes the folder that holds `file` to everyone but the player.
+static void make_folder_private(const char *file)
+{
+    const char *name = files_name(file);
+    char folder[PATH_CAP];
+    // Without the separator in front of the name.
+    if (name > file && sv_copy_to_buf(sv_from_parts(file, (usize)(name - file) - 1), folder, sizeof(folder)))
+        platform_make_private_folder(folder);
+}
+
 bool settings_save(const App *a)
 {
     char *config_file = settings_ini_path();
@@ -149,6 +149,8 @@ bool settings_save(const App *a)
         fds_free(config_file);
         return false;
     }
+    // The file keeps the session token: only the player may look inside.
+    make_folder_private(config_file);
 
     IniConfig ini = (fds_file_exists(config_file) == 0)
                         ? ini_parse(config_file)

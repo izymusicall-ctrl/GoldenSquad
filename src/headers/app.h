@@ -2,7 +2,6 @@
 #define GS_APP_H
 #pragma once
 #include "fds.h"
-#include "raylib.h"
 #include "platforms/platform.h"
 
 #define NICK_LIMIT     16
@@ -28,15 +27,6 @@
 #define AUTH_SERVER_CAP 256 // "http://example.org:25566", see pack.h
 #define AUTH_TOKEN_SIZE 65  // 64 hex characters and '\0'
 
-
-
-typedef struct {
-  Font regular;
-  Font bold;
-  Texture2D canyon;
-  Texture2D icons[BUILD_COUNT];
-} Assets;
-
 typedef struct
 {
     const char *name;
@@ -59,12 +49,6 @@ typedef struct
     NewsItem items[NEWS_MAX];
     s32 count;
 } NewsFeed;
-
-// Smoothly animated scroll position of a list or text area.
-typedef struct
-{
-    f32 offset, target;
-} Scroll;
 
 typedef enum
 {
@@ -142,68 +126,6 @@ typedef enum
     LAUNCH_FAILED, // TaskStatus.error says why
 } LauncherState;
 
-
-typedef struct {
-    f32 margin;
-    f32 gap;
-    f32 pad;
-    f32 small;
-    f32 line;
-    f32 accent;
-    f32 radius;
-    f32 cut;
-    f32 topbar;
-    f32 dock;
-    f32 input;
-    f32 nick_width;
-    f32 account_width;
-    f32 icon_button;
-    f32 news;
-    f32 news_width;
-    f32 play_width;
-    f32 row;
-    f32 track;
-    f32 thumb;
-    f32 modal_width;
-    f32 modal_height;
-    f32 account_window_width;
-    f32 account_window_height;
-    f32 reader_width;
-    f32 reader_list;
-    f32 reader_item;
-    f32 reader_line;
-    f32 update_width;
-    f32 update_height;
-    f32 body;
-    f32 caption;
-    f32 heading;
-    f32 display;
-    f32 coin;
-    f32 coin_speed;
-    f32 tracking;
-    f32 splash_min;  // seconds the splash stays at least, so it never just flickers
-    f32 splash_max;  // seconds it waits for the update check before giving up on it
-    f32 splash_open; // seconds the curtain takes to open onto the launcher
-    f32 splash_min;  // seconds the splash stays at least, so it never just flickers
-    f32 splash_max;  // seconds it waits for the update check before giving up on it
-    f32 splash_open; // seconds the curtain takes to open onto the launcher
-    Color bg, panel, glass, edge, ink, muted, gold, amber, shadow, error, success;
-} Theme;
-
-typedef struct
-{
-    Rectangle window, topbar, brand, brand_status, avatar, nick, account, settings;
-    Rectangle badge, coin, title, tagline, news[NEWS_COUNT];
-    Rectangle dock, builds_header, builds[BUILD_COUNT], status, play;
-    Rectangle modal, slider, path, browse, path_reset, settings_hint, save;
-    Rectangle account_window, account_close, account_login_tab, account_register_tab, account_nick, account_password,
-        account_repeat, account_hint, account_submit;
-    Rectangle reader, reader_close, reader_list, reader_body;
-    Rectangle update, update_coin, update_item, update_progress, update_notes, update_retry, update_skip;
-    Rectangle splash_coin, splash_title, splash_tagline, splash_progress, splash_status;
-    Rectangle splash_coin, splash_title, splash_tagline, splash_progress, splash_status;
-} Layout;
-
 typedef enum
 {
     NONE,
@@ -239,18 +161,10 @@ typedef enum
     CONTROL_COUNT
 } Control;
 
+// Everything the launcher knows and decides. Nothing in here draws or reads
+// the mouse: src/ui/ shows this state and turns input into the calls below.
 typedef struct
 {
-    f32 hover[CONTROL_COUNT], press, ram;
-    f32 coin;   // spin angle of the logo coin, radians
-    f32 reader; // 0 closed .. 1 fully unfolded news reader
-    f32 open;   // 0 while the splash covers the launcher .. 1 once its curtain is open
-    f32 open;   // 0 while the splash covers the launcher .. 1 once its curtain is open
-} Animation;
-
-typedef struct
-{
-    Assets assets;
     NewsFeed feed;
     SB nickname;
     SB password; // typed for the next sign-in, wiped once it succeeds; never saved
@@ -277,43 +191,67 @@ typedef struct
     // News reader
     bool reader;
     s32 reader_item;
-    f64 reader_epoch; // when the current item was opened, drives the text reveal
-    Scroll reader_text, reader_items;
-
-    // Splash: covers the launcher while it loads and checks for an update.
-    bool splash;
-    f64 splash_epoch; // when the splash appeared, drives its entrance
-
-    // Splash: covers the launcher while it loads and checks for an update.
-    bool splash;
-    f64 splash_epoch; // when the splash appeared, drives its entrance
 
     // Self update
     UpdateStatus update;
     bool update_dismissed; // the player chose to keep this version for now
     bool restart;          // leave the main loop and start the new version
-    f64 restart_at;
+    f64 restart_at;        // fds_time_now() at which to do so, 0 until it is known
 
     EditField editing;
-    bool waiting;
-    Control held;
     LauncherState state;
     TaskStatus task;
-    f32 progress;
-    f64 caret_epoch;
-    Animation anim;
+    f32 progress; // of the current Play step, negative when its length is unknown
 } App;
 
-
-extern const Theme theme;
+// The window that is open on top of the others and takes all the input.
+typedef enum
+{
+    WINDOW_MAIN,
+    WINDOW_SETTINGS,
+    WINDOW_ACCOUNT,
+    WINDOW_READER,
+    WINDOW_UPDATE,
+} AppWindow;
 
 extern const Build builds[BUILD_COUNT];
 
-
-
-bool app_init(App *app);
+// Sets the defaults and loads the saved settings.
+void app_init(App *app);
+// Stops the background work and frees what `app` holds.
 void app_shutdown(App *app);
-bool app_update(App *app, const Layout *layout, f32 dt);
+// Call every frame: takes in what the background work (the updater, Play,
+// signing in, the folder dialog) reported since the last one.
+void app_tick(App *app);
+// Whether background work is under way, so its progress must keep being shown.
+bool app_busy(const App *app);
+
+AppWindow app_window(const App *app);
+// The window `control` belongs to.
+AppWindow app_window_of(Control control);
+// Whether `control` reacts right now.
+bool app_enabled(const App *app, Control control);
+// What a click on `control` does.
+void app_activate(App *app, Control control);
+// Escape: leaves the text field, or else closes the topmost window.
+void app_escape(App *app);
+// Asks a player without a session to sign in, once, when the launcher shows.
+void app_greet(App *app);
+
+// Text fields. app_edit() moves the keyboard to `field`, or out of every
+// field with EDIT_NONE. The others act on the field being edited and return
+// whether its text changed.
+void app_edit(App *app, EditField field);
+// The control that shows `field`, NONE for EDIT_NONE; and the other way round.
+Control app_field_control(EditField field);
+EditField app_control_field(Control control);
+bool app_type(App *app, s32 codepoint);
+bool app_erase(App *app);
+// Enter: sends the account window, or else leaves the field.
+void app_enter(App *app);
+// Tab: the next field of the account window.
+void app_next_field(App *app);
+
 // Whether the update window covers the launcher.
 bool update_window_visible(const App *app);
 // Whether the update check has an answer: up to date, updating, failed or off.
