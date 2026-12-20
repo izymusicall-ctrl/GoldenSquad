@@ -106,6 +106,7 @@ static AuthResult request(const char *server, const char *endpoint, const SB *bo
     code_out[0] = '\0';
     char url[AUTH_SERVER_CAP + 32];
     const s32 n = snprintf(url, sizeof(url), "%s/api/%s", server, endpoint);
+    fds_log(FDEBUG, "Sending account request: %s", endpoint);
     if (n <= 0 || (usize)n >= sizeof(url))
     {
         snprintf(message, cap, "The account server address is too long");
@@ -137,7 +138,7 @@ static AuthResult request(const char *server, const char *endpoint, const SB *bo
 
     *answer = fds_json_parse_sv((SV){.count = size, .data = data});
     fds_free(data);
-    if (!answer->ok || !json_is(&answer->root, FDS_JSON_OBJECT))
+    if (!answer->ok || !fds_json_is(&answer->root, FDS_JSON_OBJECT))
     {
         // A proxy's error page, or a server that is not the account API.
         fds_log(FWARN, "%s answered HTTP %ld without valid JSON", url, response.http_status);
@@ -218,7 +219,7 @@ AuthResult auth_login(const char *server, const char *name, const char *password
         snprintf(message, cap, "This nickname is already taken, choose another one");
     if (result != AUTH_OK)
         return result;
-
+    fds_log(FDEBUG, "Account server accepted sign-in");
     // The server may spell the name differently, but it must be the same name.
     const SV canonical = fds_json_get_string(&answer.root, "name", "");
     const SV token = fds_json_get_string(&answer.root, "token", "");

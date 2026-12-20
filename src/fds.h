@@ -7,7 +7,7 @@
 //      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.3.5
+//	Version: 0.3.7
 //	Development rules: see FDS_MANIFEST.md.
 //
 //
@@ -1658,6 +1658,13 @@ extern "C"
     fds_cmd_result fds_cmd_run_sa(const FdsCmd *cmd);
 
     bool fds_cmd_run_detached(const char *cmd_utf8);
+
+    // Checks whether an executable exists without running it.
+    // Searches PATH (using FDS_PATH_LIST_SEP and PATHEXT on Windows).
+    // If `name` contains a path separator, checks that path directly.
+    // If `out_path` is non-NULL, it receives the resolved UTF-8 path (release with sb_free).
+    bool fds_find_executable(const char *name, SB *out_path);
+    bool fds_has_executable(const char *name);
 
     // Async / non-blocking process API (FdsProc)
     FdsProc fds_proc_start_ex(const char *cmd_utf8, FdsProcIOMode io_mode);
@@ -13751,6 +13758,180 @@ typedef struct
         }
         return true;
 #endif
+    }
+
+    static bool fds_exec_candidate_exists(const char *candidate_utf8)
+    {
+        if (!candidate_utf8 || !candidate_utf8[0])
+            return false;
+#ifdef _WIN32
+        FDS_INTERNAL_ARENA_SCOPE();
+        wchar_t *wpath = fds_internal_utf8_to_utf16(candidate_utf8);
+        if (!wpath)
+            return false;
+        DWORD attrs = GetFileAttributesW(wpath);
+        return attrs != INVALID_FILE_ATTRIBUTES &&
+               !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+#else
+        struct stat st;
+        return stat(candidate_utf8, &st) == 0 &&
+               S_ISREG(st.st_mode) &&
+               access(candidate_utf8, X_OK) == 0;
+#endif
+    }
+
+    static bool fds_exec_probe_with_ext(const char *base_path,
+                                        bool has_ext,
+                                        SV pathext_sv,
+                                        SB *out_path)
+    {
+#ifdef _WIN32
+        SV exts = has_ext ? sv_new() : pathext_sv;
+        for (;;)
+        {
+            usize esep = has_ext ? SV_NPOS : sv_find_char(exts, ';');
+            SV ext = has_ext ? sv_new()
+                             : ((esep == SV_NPOS) ? exts : sv_from_parts(exts.data, esep));
+
+            if (has_ext || ext.count > 0)
+            {
+                SB candidate = sb_from_cstr(base_path);
+                if (ext.count > 0)
+                    sb_append_n(&candidate, ext.data, ext.count);
+                const char *cstr = sb_to_cstr(&candidate);
+                if (cstr && fds_exec_candidate_exists(cstr))
+                {
+                    if (out_path)
+                    {
+                        sb_free(out_path);
+                        *out_path = candidate;
+                    }
+                    else
+                    {
+                        sb_free(&candidate);
+                    }
+                    return true;
+                }
+                sb_free(&candidate);
+            }
+
+            if (has_ext || esep == SV_NPOS)
+                break;
+            exts = sv_from_parts(exts.data + esep + 1, exts.count - esep - 1);
+        }
+        return false;
+#else
+        (void)has_ext;
+        (void)pathext_sv;
+        if (fds_exec_candidate_exists(base_path))
+        {
+            if (out_path)
+            {
+                sb_free(out_path);
+                *out_path = sb_from_cstr(base_path);
+            }
+            return true;
+        }
+        return false;
+#endif
+    }
+
+    bool fds_find_executable(const char *name, SB *out_path)
+    {
+        if (!name || !name[0])
+            return false;
+
+        bool has_sep = (strchr(name, '/') != NULL || strchr(name, '\\') != NULL);
+#ifdef _WIN32
+        const char *slash = strrchr(name, '/');
+        const char *bslash = strrchr(name, '\\');
+        const char *base = name;
+        if (slash && slash + 1 > base) base = slash + 1;
+        if (bslash && bslash + 1 > base) base = bslash + 1;
+        bool has_ext = strchr(base, '.') != NULL;
+
+        char *pathext_owned = has_ext ? NULL : fds_env_get("PATHEXT");
+        const char *pathext_cstr =
+            (pathext_owned && pathext_owned[0]) ? pathext_owned : ".COM;.EXE;.BAT;.CMD";
+        SV pathext_sv = sv_from_cstr(pathext_cstr);
+#else
+        bool has_ext = false;
+        SV pathext_sv = sv_new();
+#endif
+
+        bool found = false;
+        if (has_sep)
+        {
+            found = fds_exec_probe_with_ext(name, has_ext, pathext_sv, out_path);
+#ifdef _WIN32
+            FDS_FREE(pathext_owned);
+#endif
+            return found;
+        }
+
+        char *path_env = fds_env_get("PATH");
+        if (!path_env || !path_env[0])
+        {
+            FDS_FREE(path_env);
+#ifdef _WIN32
+            FDS_FREE(pathext_owned);
+#endif
+            return false;
+        }
+
+        const char list_sep = FDS_PATH_LIST_SEP[0];
+        SV env = sv_from_cstr(path_env);
+        while (env.count > 0)
+        {
+            usize sep = sv_find_char(env, list_sep);
+            SV dir = (sep == SV_NPOS) ? env : sv_from_parts(env.data, sep);
+            env = (sep == SV_NPOS)
+                      ? sv_new()
+                      : sv_from_parts(env.data + sep + 1, env.count - sep - 1);
+
+#ifdef _WIN32
+            // Strip optional surrounding quotes in Windows PATH entries.
+            if (dir.count >= 2 && dir.data[0] == '"' && dir.data[dir.count - 1] == '"')
+            {
+                dir.data += 1;
+                dir.count -= 2;
+            }
+#endif
+            if (!dir.count)
+                continue;
+
+            SB candidate = sb_new();
+            sb_append_n(&candidate, dir.data, dir.count);
+            char last = candidate.count > 0 ? candidate.items[candidate.count - 1] : '\0';
+#ifdef _WIN32
+            if (last != '\\' && last != '/')
+                sb_append_char(&candidate, '\\');
+#else
+            if (last != '/')
+                sb_append_char(&candidate, '/');
+#endif
+            sb_append(&candidate, name);
+
+            const char *cstr = sb_to_cstr(&candidate);
+            if (cstr && fds_exec_probe_with_ext(cstr, has_ext, pathext_sv, out_path))
+            {
+                sb_free(&candidate);
+                found = true;
+                break;
+            }
+            sb_free(&candidate);
+        }
+
+        FDS_FREE(path_env);
+#ifdef _WIN32
+        FDS_FREE(pathext_owned);
+#endif
+        return found;
+    }
+
+    bool fds_has_executable(const char *name)
+    {
+        return fds_find_executable(name, NULL);
     }
 
     static bool fds_file_info_is_newer(const FdsFileInfo *a,

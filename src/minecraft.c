@@ -109,7 +109,7 @@ static bool load_json(const char *url, const char *sha1, const char *cache, cons
     }
     if (response.result != FDS_HTTP_OK)
     {
-        free(data);
+        fds_free(data);
         if (cached)
         {
             fds_log(FWARN, "Could not download %s, using the saved copy: %s", what, response.error);
@@ -126,14 +126,14 @@ static bool load_json(const char *url, const char *sha1, const char *cache, cons
         sha1_end(&hash, sha);
         if (strcmp(sha, sha1) != 0)
         {
-            free(data);
+            fds_free(data);
             return task_fail(task, "%s arrived damaged, try again", what);
         }
     }
     if (fds_dir_create_parents(cache) != 0 || !fds_file_write_bytes(cache, data, size))
         fds_log(FWARN, "Could not save %s to %s", what, cache);
     bool ok = parse_json((SV){.count = size, .data = data}, what, out, task);
-    free(data);
+    fds_free(data);
     return ok;
 }
 
@@ -420,7 +420,7 @@ static bool fetch_text(const char *url, char *out, usize cap)
         memcpy(out, data, size);
         out[size] = '\0';
     }
-    free(data);
+    fds_free(data);
     return ok;
 }
 

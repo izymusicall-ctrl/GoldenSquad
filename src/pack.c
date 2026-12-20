@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef GOLDENSQUAD_DEV
+#define DEVELOPMENT_AUTH_SERVER "http://127.0.0.1:25566"
+#endif
+
 // Read pack.json, check the installed files, download what is missing or
 // changed, delete what the pack no longer ships and finally remember the
 // installed pack.json.
@@ -88,6 +92,13 @@ static bool copy_version(char *out, usize cap, SV version)
 // so "<auth>/api/login" never has two. Missing means no accounts.
 static bool copy_auth_server(char *out, usize cap, SV url)
 {
+#ifdef GOLDENSQUAD_DEV
+    fds_unused(url);
+    if (sizeof(DEVELOPMENT_AUTH_SERVER) > cap)
+        return false;
+    memcpy(out, DEVELOPMENT_AUTH_SERVER, sizeof(DEVELOPMENT_AUTH_SERVER));
+    return true;
+#else
     while (url.count > 0 && url.data[url.count - 1] == '/')
         url.count--;
     out[0] = '\0';
@@ -104,6 +115,7 @@ static bool copy_auth_server(char *out, usize cap, SV url)
     memcpy(out, url.data, url.count);
     out[url.count] = '\0';
     return true;
+#endif
 }
 
 static void pack_free(Pack *pack)
@@ -351,7 +363,7 @@ static bool fetch_pack(const char *url, void **data, usize *size, Task *task)
     fds_http_context_destroy(http);
     if (response.result == FDS_HTTP_OK)
         return true;
-    free(*data);
+    fds_free(*data);
     *data = NULL;
     return task_fail(task, "Could not download the build: %s",
                      response.error[0] ? response.error : fds_http_result_string(response.result));
@@ -438,7 +450,7 @@ bool pack_info(const char *url, PackInfo *info, Task *task)
         return false;
     Pack pack;
     const bool ok = pack_parse((SV){.count = size, .data = data}, &pack, false);
-    free(data);
+    fds_free(data);
     if (!ok)
         return task_fail(task, "The build's pack.json is damaged");
     *info = pack.info;
@@ -465,7 +477,7 @@ bool pack_install(const char *url, const char *game_dir, PackInfo *info, Task *t
     Pack pack, installed;
     if (!pack_parse((SV){.count = size, .data = data}, &pack, false))
     {
-        free(data);
+        fds_free(data);
         return task_fail(task, "The build's pack.json is damaged");
     }
     read_installed(state_file, &installed);
@@ -491,6 +503,6 @@ bool pack_install(const char *url, const char *game_dir, PackInfo *info, Task *t
     downloads_free(&needed);
     pack_free(&installed);
     pack_free(&pack);
-    free(data);
+    fds_free(data);
     return ok;
 }

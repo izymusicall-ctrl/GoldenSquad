@@ -20,6 +20,33 @@ PBKDF2_ITERATIONS = 310_000
 TOKEN_PATTERN = re.compile(r"[0-9a-fA-F]{64}\Z")
 NAME_PATTERN = re.compile(r"[A-Za-z0-9_]{3,16}\Z")
 LOGGER = logging.getLogger("goldensquad.auth")
+REDACTED_FIELDS = {
+    "password",
+    "password_hash",
+    "password_salt",
+    "token",
+    "token_hash",
+    "access_token",
+    "refresh_token",
+    "authorization",
+}
+
+
+def redact_secrets(value):
+    if isinstance(value, dict):
+        return {
+            key: "<redacted>" if key.lower() in REDACTED_FIELDS else redact_secrets(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_secrets(item) for item in value]
+    return value
+
+
+def json_default(value):
+    if isinstance(value, bytes):
+        return value.hex()
+    raise TypeError("Unsupported JSON value: {}".format(type(value).__name__))
 
 
 class AuthDatabase:
@@ -123,6 +150,15 @@ class AuthDatabase:
             return self.refusal(401, "invalid_session", "The session is invalid or has expired")
         return 200, {"ok": True}
 
+    def print_all(self):
+        tables = {}
+        with self.connect() as connection:
+            for table, order in (("accounts", "id"), ("sessions", "token_hash")):
+                cursor = connection.execute("SELECT * FROM {} ORDER BY {}".format(table, order))
+                columns = [description[0] for description in cursor.description]
+                tables[table] = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        print(json.dumps(tables, ensure_ascii=False, indent=2, default=json_default))
+
     @staticmethod
     def validate_login(payload):
         if not isinstance(payload, dict):
@@ -173,6 +209,16 @@ class AuthRequestHandler(BaseHTTPRequestHandler):
     server_version = "GoldenSquadAuth/1.0"
 
     def do_POST(self):
+        payload = self.read_payload()
+        if payload is None:
+            return
+        LOGGER.info(
+            "request from %s POST %s: %s",
+            self.client_address[0],
+            self.path,
+            json.dumps(redact_secrets(payload), ensure_ascii=False),
+        )
+
         endpoints = {
             "/api/login": self.server.database.login,
             "/api/check": self.server.database.check,
@@ -183,9 +229,6 @@ class AuthRequestHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"ok": False, "error": "not_found", "message": "Endpoint not found"})
             return
 
-        payload = self.read_payload()
-        if payload is None:
-            return
         try:
             status, response = operation(payload)
         except ValueError as error:
@@ -221,6 +264,12 @@ class AuthRequestHandler(BaseHTTPRequestHandler):
         return payload
 
     def send_json(self, status, payload):
+        LOGGER.info(
+            "response to %s %s: %s",
+            status,
+            self.path,
+            json.dumps(redact_secrets(payload), ensure_ascii=False),
+        )
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -242,15 +291,19 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.database = database
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="interface to listen on (default: localhost only)")
     parser.add_argument("--port", type=int, default=25566, help="port to listen on (default: 25566)")
     parser.add_argument("--database", default="auth.sqlite3", help="SQLite database file")
-    args = parser.parse_args()
+    parser.add_argument("--print_db", action="store_true", help="print all database rows and exit")
+    args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     database = AuthDatabase(args.database)
+    if args.print_db:
+        database.print_all()
+        return
     with AuthHTTPServer((args.host, args.port), database) as server:
         LOGGER.info("Listening on http://%s:%d", args.host, args.port)
         try:

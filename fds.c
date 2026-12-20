@@ -152,6 +152,7 @@ void add_standard_build_arguments(const Config *config, FdsCmd *cmd)
     sa_pushm(cmd, "-Wall", "-Wextra", "-pedantic", "-Wswitch-enum");
     if (config->mode == DEV_BUILD)
     {
+        sa_push(cmd, "-DGOLDENSQUAD_DEV");
         if(!config->fast_build)
         {
             sa_push(cmd, "-ggdb3");

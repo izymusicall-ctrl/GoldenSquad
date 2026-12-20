@@ -58,6 +58,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "fds.h"
+
 #ifndef FDS_EXT_HTTP_DEF
     #define FDS_EXT_HTTP_DEF extern
 #endif
@@ -234,7 +236,7 @@ FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_file(
     const char *output_path,
     const FdsHttpOptions *options);
 
-/* Завантаження в пам'ять (out_data потрібно звільнити через free()).
+/* Завантаження в пам'ять (out_data потрібно звільнити через fds_free()).
    Буфер завжди NUL-термінований; для порожньої відповіді повертається "" (не NULL).
    При HTTP-статусі >= 400 тіло НЕ повертається (out_data == NULL). */
 FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_mem(
@@ -245,7 +247,7 @@ FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_download_mem(
     const FdsHttpOptions *options);
 
 /* POST-запит: надсилає body (body_size байт) із заголовком Content-Type і
-   читає відповідь у пам'ять (out_data потрібно звільнити через free()).
+   читає відповідь у пам'ять (out_data потрібно звільнити через fds_free()).
    Тіло відповіді повертається і для HTTP-статусу >= 400, коли result ==
    FDS_HTTP_HTTP_ERROR: API зазвичай пояснюють помилку саме в ньому. */
 FDS_EXT_HTTP_DEF FdsHttpResponse fds_http_post_mem(
@@ -298,7 +300,7 @@ FDS_EXT_HTTP_DEF bool fds_http_response_header(
     char *out, size_t out_size);
 
 /* Відсоткове кодування (RFC 3986, незарезервовані символи лишаються як є).
-   Для значень параметрів query/форм. Результат звільнити через free(). */
+   Для значень параметрів query/форм. Результат звільнити через fds_free(). */
 FDS_EXT_HTTP_DEF char *fds_http_url_encode(const char *s);
 
 
@@ -421,11 +423,11 @@ FDS_EXT_HTTP_DEF void fds_http_context_clear_cookies(FdsHttpContext *ctx);
 /* ============================================================================
    Допоміжне (1.2)
    ============================================================================ */
-/* "name=value&name2=value2" з кодуванням; результат звільнити через free() */
+/* "name=value&name2=value2" з кодуванням; результат звільнити через fds_free() */
 FDS_EXT_HTTP_DEF char *fds_http_encode_fields(const FdsHttpField *fields, size_t field_count);
-/* base + ?query (або &query, якщо '?' вже є; фрагмент #... зберігається). free() */
+/* base + ?query (або &query, якщо '?' вже є; фрагмент #... зберігається). fds_free() */
 FDS_EXT_HTTP_DEF char *fds_http_build_url(const char *base, const FdsHttpField *query, size_t query_count);
-/* Готові рядки "Authorization: Basic ..." / "Authorization: Bearer ..." (free()) */
+/* Готові рядки "Authorization: Basic ..." / "Authorization: Bearer ..." (fds_free()) */
 FDS_EXT_HTTP_DEF char *fds_http_basic_auth_header(const char *user, const char *password);
 FDS_EXT_HTTP_DEF char *fds_http_bearer_header(const char *token);
 
@@ -616,7 +618,7 @@ static bool fds_http_ieq_n(const char *a, const char *b, size_t n)
 
 static char *fds_http_strdup_n(const char *s, size_t n)
 {
-    char *p = (char *)malloc(n + 1);
+    char *p = (char *)fds_alloc(n + 1);
     if (!p) return NULL;
     memcpy(p, s, n);
     p[n] = '\0';
@@ -763,9 +765,9 @@ static wchar_t *fds_http_utf8_to_wide(const char *s)
         n = MultiByteToWideChar(cp, flags, s, -1, NULL, 0);
         if (n <= 0) return NULL;
     }
-    w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    w = (wchar_t *)fds_alloc((size_t)n * sizeof(wchar_t));
     if (!w) return NULL;
-    if (MultiByteToWideChar(cp, flags, s, -1, w, n) <= 0) { free(w); return NULL; }
+    if (MultiByteToWideChar(cp, flags, s, -1, w, n) <= 0) { fds_free(w); return NULL; }
     return w;
 }
 
@@ -775,7 +777,7 @@ static FILE *fds_http_fopen_mode(const char *path, const wchar_t *mode)
     FILE *f;
     if (!w) return NULL;
     f = _wfopen(w, mode);
-    free(w);
+    fds_free(w);
     return f;
 }
 static FILE *fds_http_fopen_wb(const char *path) { return fds_http_fopen_mode(path, L"wb"); }
@@ -787,7 +789,7 @@ static void fds_http_remove_file(const char *path)
     wchar_t *w = fds_http_utf8_to_wide(path);
     if (!w) return;
     _wremove(w);
-    free(w);
+    fds_free(w);
 }
 
 static bool fds_http_replace_file(const char *from, const char *to)
@@ -796,8 +798,8 @@ static bool fds_http_replace_file(const char *from, const char *to)
     wchar_t *wt = fds_http_utf8_to_wide(to);
     bool ok = false;
     if (wf && wt) ok = MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-    free(wf);
-    free(wt);
+    fds_free(wf);
+    fds_free(wt);
     return ok;
 }
 
@@ -810,7 +812,7 @@ static bool fds_http_file_size(const char *path, uint64_t *out)
         *out = ((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow;
         ok = true;
     }
-    free(w);
+    fds_free(w);
     return ok;
 }
 #else
@@ -890,8 +892,8 @@ static void fds_http_body_free(FdsHttpBodySrc *s)
 {
     size_t i;
     if (s->file) fclose(s->file);
-    for (i = 0; i < s->count; i++) free(s->segs[i].owned);
-    free(s->segs);
+    for (i = 0; i < s->count; i++) fds_free(s->segs[i].owned);
+    fds_free(s->segs);
     memset(s, 0, sizeof *s);
 }
 
@@ -899,11 +901,11 @@ static bool fds_http_body_push(FdsHttpBodySrc *s, bool is_file, const uint8_t *m
                                uint8_t *owned, const char *path, uint64_t size)
 {
     FdsHttpSeg *seg;
-    if (size > UINT64_MAX - s->total) { free(owned); return false; }
+    if (size > UINT64_MAX - s->total) { fds_free(owned); return false; }
     if (s->count == s->cap) {
         size_t nc = s->cap ? s->cap * 2 : 8;
-        FdsHttpSeg *ns = (FdsHttpSeg *)realloc(s->segs, nc * sizeof *ns);
-        if (!ns) { free(owned); return false; }
+        FdsHttpSeg *ns = (FdsHttpSeg *)fds_realloc(s->segs, nc * sizeof *ns);
+        if (!ns) { fds_free(owned); return false; }
         s->segs = ns;
         s->cap = nc;
     }
@@ -1004,12 +1006,12 @@ struct FdsHttpForm {
 
 FdsHttpForm *fds_http_form_create(void)
 {
-    return (FdsHttpForm *)calloc(1, sizeof(FdsHttpForm));
+    return (FdsHttpForm *)fds_calloc(1, sizeof(FdsHttpForm));
 }
 
 static void fds_http_form_part_free(FdsHttpFormPart *p)
 {
-    free(p->name); free(p->filename); free(p->ctype); free(p->path); free(p->data);
+    fds_free(p->name); fds_free(p->filename); fds_free(p->ctype); fds_free(p->path); fds_free(p->data);
 }
 
 void fds_http_form_free(FdsHttpForm *f)
@@ -1017,8 +1019,8 @@ void fds_http_form_free(FdsHttpForm *f)
     size_t i;
     if (!f) return;
     for (i = 0; i < f->count; i++) fds_http_form_part_free(&f->parts[i]);
-    free(f->parts);
-    free(f);
+    fds_free(f->parts);
+    fds_free(f);
 }
 
 static bool fds_http_form_add(FdsHttpForm *f, const char *name, const char *filename,
@@ -1034,7 +1036,7 @@ static bool fds_http_form_add(FdsHttpForm *f, const char *name, const char *file
     if (ctype)    p.ctype    = fds_http_strdup(ctype);
     if (path)     p.path     = fds_http_strdup(path);
     if (data && size > 0) {
-        p.data = (uint8_t *)malloc(size);
+        p.data = (uint8_t *)fds_alloc(size);
         if (p.data) { memcpy(p.data, data, size); p.size = size; }
     }
     if (!p.name || (filename && !p.filename) || (ctype && !p.ctype) || (path && !p.path) ||
@@ -1044,7 +1046,7 @@ static bool fds_http_form_add(FdsHttpForm *f, const char *name, const char *file
     }
     if (f->count == f->cap) {
         size_t nc = f->cap ? f->cap * 2 : 8;
-        FdsHttpFormPart *np = (FdsHttpFormPart *)realloc(f->parts, nc * sizeof *np);
+        FdsHttpFormPart *np = (FdsHttpFormPart *)fds_realloc(f->parts, nc * sizeof *np);
         if (!np) { fds_http_form_part_free(&p); return false; }
         f->parts = np;
         f->cap = nc;
@@ -1084,7 +1086,7 @@ bool fds_http_form_add_file(FdsHttpForm *f, const char *name, const char *path,
 static char *fds_http_form_escape(const char *s)
 {
     size_t n = strlen(s), o = 0, i;
-    char *out = (char *)malloc(n * 3 + 1);
+    char *out = (char *)fds_alloc(n * 3 + 1);
     if (!out) return NULL;
     for (i = 0; i < n; i++) {
         if (s[i] == '"') { out[o++] = '%'; out[o++] = '2'; out[o++] = '2'; }
@@ -1124,16 +1126,16 @@ static bool fds_http_form_prepare(const FdsHttpForm *f, FdsHttpBodySrc *src, con
         char *ef = p->filename ? fds_http_form_escape(p->filename) : NULL;
         size_t cap, used;
         uint8_t *hdr;
-        if (!en || (p->filename && !ef)) { free(en); free(ef); *err = "out of memory"; return false; }
+        if (!en || (p->filename && !ef)) { fds_free(en); fds_free(ef); *err = "out of memory"; return false; }
         cap = strlen(src->boundary) + strlen(en) + (ef ? strlen(ef) : 0) + (p->ctype ? strlen(p->ctype) : 0) + 128;
-        hdr = (uint8_t *)malloc(cap);
-        if (!hdr) { free(en); free(ef); *err = "out of memory"; return false; }
+        hdr = (uint8_t *)fds_alloc(cap);
+        if (!hdr) { fds_free(en); fds_free(ef); *err = "out of memory"; return false; }
         used = (size_t)snprintf((char *)hdr, cap, "--%s\r\nContent-Disposition: form-data; name=\"%s\"",
                                 src->boundary, en);
         if (ef)       used += (size_t)snprintf((char *)hdr + used, cap - used, "; filename=\"%s\"", ef);
         if (p->ctype) used += (size_t)snprintf((char *)hdr + used, cap - used, "\r\nContent-Type: %s", p->ctype);
         used += (size_t)snprintf((char *)hdr + used, cap - used, "\r\n\r\n");
-        free(en); free(ef);
+        fds_free(en); fds_free(ef);
         if (!fds_http_body_push(src, false, NULL, hdr, NULL, used)) { *err = "out of memory"; return false; }
 
         if (p->path) {
@@ -1145,7 +1147,7 @@ static bool fds_http_form_prepare(const FdsHttpForm *f, FdsHttpBodySrc *src, con
     }
     {
         size_t cap = strlen(src->boundary) + 16;
-        uint8_t *end = (uint8_t *)malloc(cap);
+        uint8_t *end = (uint8_t *)fds_alloc(cap);
         size_t n;
         if (!end) { *err = "out of memory"; return false; }
         n = (size_t)snprintf((char *)end, cap, "--%s--\r\n", src->boundary);
@@ -1266,7 +1268,7 @@ static bool fds_http_process_chunk(FdsHttpWriteContext *w, const void *data, siz
                 if (new_cap > (SIZE_MAX - 1) / 2) { new_cap = need; break; }
                 new_cap *= 2;
             }
-            nb = (uint8_t *)realloc(w->buffer, new_cap + 1);
+            nb = (uint8_t *)fds_realloc(w->buffer, new_cap + 1);
             if (!nb) { w->oom_error = true; return false; }
             w->buffer = nb;
             w->capacity = new_cap;
@@ -1322,7 +1324,7 @@ static void fds_http_hdr_append(FdsHttpWriteContext *w, const char *data, size_t
         size_t cap = w->hdr_cap ? w->hdr_cap : 1024;
         char *nb;
         while (cap < w->hdr_len + n + 1) cap *= 2;
-        nb = (char *)realloc(w->hdr_buf, cap);
+        nb = (char *)fds_realloc(w->hdr_buf, cap);
         if (!nb) return;             /* заголовки — додаткова інформація, не критично */
         w->hdr_buf = nb;
         w->hdr_cap = cap;
@@ -1356,8 +1358,8 @@ typedef struct {
 void fds_http_response_info_free(FdsHttpResponseInfo *info)
 {
     if (!info) return;
-    free(info->headers);
-    free(info->effective_url);
+    fds_free(info->headers);
+    fds_free(info->effective_url);
     memset(info, 0, sizeof *info);
 }
 
@@ -1409,7 +1411,7 @@ char *fds_http_url_encode(const char *s)
     if (!s) return NULL;
     len = strlen(s);
     if (len > (SIZE_MAX - 1) / 3) return NULL;
-    out = (char *)malloc(len * 3 + 1);
+    out = (char *)fds_alloc(len * 3 + 1);
     if (!out) return NULL;
     for (i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -1431,12 +1433,12 @@ char *fds_http_url_encode(const char *s)
    ============================================================================ */
 FdsHttpContext *fds_http_context_create(void)
 {
-    FdsHttpContext *ctx = (FdsHttpContext *)calloc(1, sizeof *ctx);
+    FdsHttpContext *ctx = (FdsHttpContext *)fds_calloc(1, sizeof *ctx);
     if (!ctx) return NULL;
 #ifdef _WIN32
     ctx->hInternet = InternetOpenA(FDS_HTTP_USER_AGENT_DEFAULT,
                                    INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    if (!ctx->hInternet) { free(ctx); return NULL; }
+    if (!ctx->hInternet) { fds_free(ctx); return NULL; }
     {   /* Лише TLS 1.2/1.3. Якщо система не знає TLS 1.3 — лишаємо TLS 1.2. */
         DWORD protos = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
         if (!InternetSetOptionA(ctx->hInternet, INTERNET_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos)) {
@@ -1446,7 +1448,7 @@ FdsHttpContext *fds_http_context_create(void)
     }
 #else
     ctx->curl = curl_easy_init();
-    if (!ctx->curl) { free(ctx); return NULL; }
+    if (!ctx->curl) { fds_free(ctx); return NULL; }
 #endif
     return ctx;
 }
@@ -1454,12 +1456,12 @@ FdsHttpContext *fds_http_context_create(void)
 static void fds_http_ctx_free_config(FdsHttpContext *ctx)
 {
     size_t i;
-    free(ctx->opt_user_agent);
-    free(ctx->opt_proxy);
-    free(ctx->opt_ca);
-    for (i = 0; i < ctx->header_count; i++) free(ctx->headers[i]);
-    free(ctx->headers);
-    free(ctx->cookie_jar);
+    fds_free(ctx->opt_user_agent);
+    fds_free(ctx->opt_proxy);
+    fds_free(ctx->opt_ca);
+    for (i = 0; i < ctx->header_count; i++) fds_free(ctx->headers[i]);
+    fds_free(ctx->headers);
+    fds_free(ctx->cookie_jar);
 }
 
 void fds_http_context_destroy(FdsHttpContext *ctx)
@@ -1471,7 +1473,7 @@ void fds_http_context_destroy(FdsHttpContext *ctx)
     if (ctx->curl) curl_easy_cleanup(ctx->curl);
 #endif
     fds_http_ctx_free_config(ctx);
-    free(ctx);
+    fds_free(ctx);
 }
 
 /* ============================================================================
@@ -1611,7 +1613,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
     }
     if (spec->content_type) {
         size_t l = strlen(spec->content_type);
-        ct_line = (char *)malloc(l + 15);
+        ct_line = (char *)fds_alloc(l + 15);
         if (!ct_line) { w->oom_error = true; goto cleanup; }
         memcpy(ct_line, "Content-Type: ", 14);
         memcpy(ct_line + 14, spec->content_type, l + 1);
@@ -1735,7 +1737,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
 
 cleanup:
     curl_slist_free_all(hl);
-    free(ct_line);
+    fds_free(ct_line);
 }
 
 #else /* ===================== Транспорт: WinINet (Windows) ================== */
@@ -1805,9 +1807,9 @@ static char *fds_http_win_query(HINTERNET h, DWORD level)
     char *buf;
     HttpQueryInfoA(h, level, NULL, &len, NULL);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) return NULL;
-    buf = (char *)malloc((size_t)len + 1);
+    buf = (char *)fds_alloc((size_t)len + 1);
     if (!buf) return NULL;
-    if (!HttpQueryInfoA(h, level, buf, &len, NULL)) { free(buf); return NULL; }
+    if (!HttpQueryInfoA(h, level, buf, &len, NULL)) { fds_free(buf); return NULL; }
     buf[len] = '\0';
     return buf;
 }
@@ -1818,9 +1820,9 @@ static char *fds_http_win_query_url(HINTERNET h)
     char *buf;
     InternetQueryOptionA(h, INTERNET_OPTION_URL, NULL, &len);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) return NULL;
-    buf = (char *)malloc((size_t)len + 1);
+    buf = (char *)fds_alloc((size_t)len + 1);
     if (!buf) return NULL;
-    if (!InternetQueryOptionA(h, INTERNET_OPTION_URL, buf, &len)) { free(buf); return NULL; }
+    if (!InternetQueryOptionA(h, INTERNET_OPTION_URL, buf, &len)) { fds_free(buf); return NULL; }
     buf[len] = '\0';
     return buf;
 }
@@ -1859,7 +1861,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
     char chunk[16384];
 
     /* --- розбір URL у динамічних буферах (без жорстких лімітів 256/2048) --- */
-    urlbuf = (char *)malloc((ulen + 1) * 5);
+    urlbuf = (char *)fds_alloc((ulen + 1) * 5);
     if (!urlbuf) { w->oom_error = true; goto done; }
     host = urlbuf; path = host + (ulen + 1); extra = path + (ulen + 1);
     user = extra + (ulen + 1); pass = user + (ulen + 1);
@@ -1883,7 +1885,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
         goto done;
     }
 
-    full_path = (char *)malloc(strlen(path) + strlen(extra) + 2);
+    full_path = (char *)fds_alloc(strlen(path) + strlen(extra) + 2);
     if (!full_path) { w->oom_error = true; goto done; }
     full_path[0] = '\0';
     if (path[0] == '\0') strcpy(full_path, "/");
@@ -1931,7 +1933,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
     for (h = spec->headers; h && *h; h++) need += strlen(*h) + 2;
     if (spec->content_type) need += 14 + strlen(spec->content_type) + 2;
     if (ua_add) need += 12 + strlen(opt->user_agent) + 2;
-    hdrs = (char *)malloc(need);
+    hdrs = (char *)fds_alloc(need);
     if (!hdrs) { w->oom_error = true; goto done; }
     for (h = spec->headers; h && *h; h++) {
         l = strlen(*h);
@@ -2010,7 +2012,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
 
     cl_str = fds_http_win_query(hReq, HTTP_QUERY_CONTENT_LENGTH);
     if (cl_str && fds_http_parse_u64(cl_str, &content_len)) has_cl = true;
-    free(cl_str);
+    fds_free(cl_str);
 
     /* Сирі заголовки: потрібні для Content-Range (докачування) та для info */
     raw_hdrs = fds_http_win_query(hReq, HTTP_QUERY_RAW_HEADERS_CRLF);
@@ -2042,7 +2044,7 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
         info->headers = raw_hdrs;                /* передаємо власність */
         raw_hdrs = NULL;
         info->effective_url = fds_http_win_query_url(hReq);
-        if (ct) { snprintf(info->content_type, sizeof info->content_type, "%s", ct); free(ct); }
+        if (ct) { snprintf(info->content_type, sizeof info->content_type, "%s", ct); fds_free(ct); }
         info->content_length = content_len;
         info->has_content_length = has_cl;
     }
@@ -2067,10 +2069,10 @@ static void fds_http_transfer(FdsHttpContext *ctx, const FdsHttpSpec *spec,
 done:
     if (hReq) InternetCloseHandle(hReq);
     if (hConnect) InternetCloseHandle(hConnect);
-    free(raw_hdrs);
-    free(hdrs);
-    free(full_path);
-    free(urlbuf);
+    fds_free(raw_hdrs);
+    fds_free(hdrs);
+    fds_free(full_path);
+    fds_free(urlbuf);
 }
 
 #endif /* _WIN32 */
@@ -2081,7 +2083,7 @@ done:
 static char *fds_http_make_suffix_path(const char *base, const char *suffix)
 {
     size_t n = strlen(base), s = strlen(suffix);
-    char *p = (char *)malloc(n + s + 1);
+    char *p = (char *)fds_alloc(n + s + 1);
     if (!p) return NULL;
     memcpy(p, base, n);
     memcpy(p + n, suffix, s + 1);
@@ -2176,7 +2178,7 @@ static FdsHttpResponse fds_http_attempt(FdsHttpContext *ctx, const FdsHttpSpec *
         if (resume_offset > 0) {
             size_t n = 0, i;
             if (spec.headers) while (spec.headers[n]) n++;
-            rh = (const char **)malloc((n + 3) * sizeof *rh);
+            rh = (const char **)fds_alloc((n + 3) * sizeof *rh);
             if (!rh) { resp = fds_http_fail(FDS_HTTP_OUT_OF_MEMORY, "out of memory"); goto out; }
             for (i = 0; i < n; i++) rh[i] = spec.headers[i];
             snprintf(range_hdr, sizeof range_hdr, "Range: bytes=%llu-", (unsigned long long)resume_offset);
@@ -2203,7 +2205,7 @@ static FdsHttpResponse fds_http_attempt(FdsHttpContext *ctx, const FdsHttpSpec *
     }
 
     fds_http_transfer(ctx, &spec, opt, &w, &resp, info, &ts);
-    free(w.hdr_buf);                                  /* якщо не передали в info */
+    fds_free(w.hdr_buf);                                  /* якщо не передали в info */
     w.hdr_buf = NULL;
     if (w.kind == FDS_HTTP_SINK_FILE && !w.began && resp.http_status > 0)
         fds_http_sink_begin(&w, resp.http_status);    /* відповідь без тіла: теж треба вирішити долю файлу */
@@ -2294,7 +2296,7 @@ static FdsHttpResponse fds_http_attempt(FdsHttpContext *ctx, const FdsHttpSpec *
                     (resp.result == FDS_HTTP_HTTP_ERROR && spec.keep_error_body);
         if (keep && !out_data) keep = false;
         if (keep && !w.buffer) {                      /* порожня відповідь -> "" а не NULL */
-            w.buffer = (uint8_t *)malloc(1);
+            w.buffer = (uint8_t *)fds_alloc(1);
             if (!w.buffer) {
                 resp.result = FDS_HTTP_OUT_OF_MEMORY;
                 fds_http_set_error(&resp, "out of memory");
@@ -2307,7 +2309,7 @@ static FdsHttpResponse fds_http_attempt(FdsHttpContext *ctx, const FdsHttpSpec *
             if (out_size) *out_size = (size_t)w.bytes_written;
             w.buffer = NULL;
         }
-        free(w.buffer);
+        fds_free(w.buffer);
     }
 
     /* --- чи має сенс повторювати --- */
@@ -2320,9 +2322,9 @@ static FdsHttpResponse fds_http_attempt(FdsHttpContext *ctx, const FdsHttpSpec *
     if (*restart) *retryable = false;
 
 out:
-    free(part_path);
-    free(meta_path);
-    free(rh);
+    fds_free(part_path);
+    fds_free(meta_path);
+    fds_free(rh);
     fds_http_response_info_free(&tmp_info);
     return resp;
 }
@@ -2468,7 +2470,7 @@ static FdsHttpResponse fds_http_request_ex(FdsHttpContext *ctx, const FdsHttpReq
     method_may_retry = fds_http_method_is_idempotent(spec.method) || opt.retry_non_idempotent;
 
     /* --- ресурси: заголовки сесії + запиту, потокове тіло --- */
-    merged = (const char **)malloc((ctx->header_count + nreq + 1) * sizeof *merged);
+    merged = (const char **)fds_alloc((ctx->header_count + nreq + 1) * sizeof *merged);
     if (!merged) return fds_http_fail(FDS_HTTP_OUT_OF_MEMORY, "out of memory");
     for (i = 0; i < ctx->header_count; i++) {
         const char *h = ctx->headers[i];
@@ -2521,12 +2523,12 @@ static FdsHttpResponse fds_http_request_ex(FdsHttpContext *ctx, const FdsHttpReq
         if (resp.result == FDS_HTTP_OK) break;
         if (restart && !restart_used) {              /* одна "чиста" перезавантажка без ліку спроб */
             restart_used = true;
-            if (out_data && *out_data) { free(*out_data); *out_data = NULL; if (out_size) *out_size = 0; }
+            if (out_data && *out_data) { fds_free(*out_data); *out_data = NULL; if (out_size) *out_size = 0; }
             continue;
         }
         if (!retryable || !method_may_retry || attempt >= opt.retry_count) break;
         if (out_data && *out_data) {                 /* тіло помилкової відповіді попередньої спроби */
-            free(*out_data);
+            fds_free(*out_data);
             *out_data = NULL;
             if (out_size) *out_size = 0;
         }
@@ -2537,7 +2539,7 @@ static FdsHttpResponse fds_http_request_ex(FdsHttpContext *ctx, const FdsHttpReq
 
 cleanup:
     fds_http_body_free(&src);
-    free(merged);
+    fds_free(merged);
     return resp;
 }
 
@@ -2646,16 +2648,16 @@ bool fds_http_context_set_options(FdsHttpContext *ctx, const FdsHttpOptions *o)
     char *ua = NULL, *px = NULL, *ca = NULL;
     if (!ctx) return false;
     if (!o) {
-        free(ctx->opt_user_agent); free(ctx->opt_proxy); free(ctx->opt_ca);
+        fds_free(ctx->opt_user_agent); fds_free(ctx->opt_proxy); fds_free(ctx->opt_ca);
         ctx->opt_user_agent = ctx->opt_proxy = ctx->opt_ca = NULL;
         ctx->has_opts = false;
         return true;
     }
     if (o->user_agent && !fds_http_text_is_clean(o->user_agent)) return false;
     if (o->user_agent) { ua = fds_http_strdup(o->user_agent); if (!ua) return false; }
-    if (o->proxy)      { px = fds_http_strdup(o->proxy);      if (!px) { free(ua); return false; } }
-    if (o->ca_bundle_path) { ca = fds_http_strdup(o->ca_bundle_path); if (!ca) { free(ua); free(px); return false; } }
-    free(ctx->opt_user_agent); free(ctx->opt_proxy); free(ctx->opt_ca);
+    if (o->proxy)      { px = fds_http_strdup(o->proxy);      if (!px) { fds_free(ua); return false; } }
+    if (o->ca_bundle_path) { ca = fds_http_strdup(o->ca_bundle_path); if (!ca) { fds_free(ua); fds_free(px); return false; } }
+    fds_free(ctx->opt_user_agent); fds_free(ctx->opt_proxy); fds_free(ctx->opt_ca);
     ctx->opt_user_agent = ua; ctx->opt_proxy = px; ctx->opt_ca = ca;
     ctx->opts = *o;
     ctx->opts.user_agent = ua;
@@ -2686,12 +2688,12 @@ bool fds_http_context_set_header(FdsHttpContext *ctx, const char *line)
     if (!copy) return false;
     idx = fds_http_ctx_find_header(ctx, line, nl);
     if (idx != (size_t)-1) {
-        free(ctx->headers[idx]);
+        fds_free(ctx->headers[idx]);
         ctx->headers[idx] = copy;
         return true;
     }
-    nh = (char **)realloc(ctx->headers, (ctx->header_count + 1) * sizeof *nh);
-    if (!nh) { free(copy); return false; }
+    nh = (char **)fds_realloc(ctx->headers, (ctx->header_count + 1) * sizeof *nh);
+    if (!nh) { fds_free(copy); return false; }
     ctx->headers = nh;
     ctx->headers[ctx->header_count++] = copy;
     return true;
@@ -2703,7 +2705,7 @@ void fds_http_context_remove_header(FdsHttpContext *ctx, const char *name)
     if (!ctx || !name || !*name) return;
     idx = fds_http_ctx_find_header(ctx, name, strlen(name));
     if (idx == (size_t)-1) return;
-    free(ctx->headers[idx]);
+    fds_free(ctx->headers[idx]);
     for (i = idx + 1; i < ctx->header_count; i++) ctx->headers[i - 1] = ctx->headers[i];
     ctx->header_count--;
 }
@@ -2712,7 +2714,7 @@ void fds_http_context_clear_headers(FdsHttpContext *ctx)
 {
     size_t i;
     if (!ctx) return;
-    for (i = 0; i < ctx->header_count; i++) free(ctx->headers[i]);
+    for (i = 0; i < ctx->header_count; i++) fds_free(ctx->headers[i]);
     ctx->header_count = 0;
 }
 
@@ -2724,7 +2726,7 @@ static char *fds_http_base64(const uint8_t *in, size_t n)
     char *out;
     if (n > (SIZE_MAX - 5) / 4 * 3) return NULL;
     olen = 4 * ((n + 2) / 3);
-    out = (char *)malloc(olen + 1);
+    out = (char *)fds_alloc(olen + 1);
     if (!out) return NULL;
     for (i = 0; i + 2 < n; i += 3) {
         uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
@@ -2753,17 +2755,17 @@ char *fds_http_basic_auth_header(const char *user, const char *password)
     if (!user || strchr(user, ':')) return NULL;
     if (!password) password = "";
     ul = strlen(user); pl = strlen(password);
-    cred = (uint8_t *)malloc(ul + 1 + pl);
+    cred = (uint8_t *)fds_alloc(ul + 1 + pl);
     if (!cred) return NULL;
     memcpy(cred, user, ul);
     cred[ul] = ':';
     memcpy(cred + ul + 1, password, pl);
     b64 = fds_http_base64(cred, ul + 1 + pl);
-    free(cred);
+    fds_free(cred);
     if (!b64) return NULL;
-    out = (char *)malloc(sizeof prefix + strlen(b64));
+    out = (char *)fds_alloc(sizeof prefix + strlen(b64));
     if (out) { memcpy(out, prefix, sizeof prefix - 1); strcpy(out + sizeof prefix - 1, b64); }
-    free(b64);
+    fds_free(b64);
     return out;
 }
 
@@ -2772,7 +2774,7 @@ char *fds_http_bearer_header(const char *token)
     static const char prefix[] = "Authorization: Bearer ";
     char *out;
     if (!token || !*token || !fds_http_text_is_clean(token)) return NULL;
-    out = (char *)malloc(sizeof prefix + strlen(token));
+    out = (char *)fds_alloc(sizeof prefix + strlen(token));
     if (out) { memcpy(out, prefix, sizeof prefix - 1); strcpy(out + sizeof prefix - 1, token); }
     return out;
 }
@@ -2786,7 +2788,7 @@ bool fds_http_context_set_basic_auth(FdsHttpContext *ctx, const char *user, cons
     h = fds_http_basic_auth_header(user, password);
     if (!h) return false;
     ok = fds_http_context_set_header(ctx, h);
-    free(h);
+    fds_free(h);
     return ok;
 }
 
@@ -2799,7 +2801,7 @@ bool fds_http_context_set_bearer_token(FdsHttpContext *ctx, const char *token)
     h = fds_http_bearer_header(token);
     if (!h) return false;
     ok = fds_http_context_set_header(ctx, h);
-    free(h);
+    fds_free(h);
     return ok;
 }
 
@@ -2816,12 +2818,12 @@ bool fds_http_context_set_cookies(FdsHttpContext *ctx, bool enabled, const char 
         /* Рушій cookie в libcurl переживає curl_easy_reset(): єдиний надійний спосіб
            справді його вимкнути — новий хендл (файл-сховище при цьому не чіпаємо). */
         CURL *fresh = curl_easy_init();
-        if (!fresh) { free(jar); return false; }
+        if (!fresh) { fds_free(jar); return false; }
         curl_easy_cleanup(ctx->curl);
         ctx->curl = fresh;
     }
 #endif
-    free(ctx->cookie_jar);
+    fds_free(ctx->cookie_jar);
     ctx->cookie_jar = jar;
     ctx->cookies = enabled;
     ctx->cookie_load_pending = (jar != NULL);
@@ -2854,7 +2856,7 @@ static bool fds_http_sb_append(char **buf, size_t *len, size_t *cap, const char 
             if (nc > SIZE_MAX / 2) return false;
             nc *= 2;
         }
-        nb = (char *)realloc(*buf, nc);
+        nb = (char *)fds_realloc(*buf, nc);
         if (!nb) return false;
         *buf = nb;
         *cap = nc;
@@ -2878,8 +2880,8 @@ char *fds_http_encode_fields(const FdsHttpField *fields, size_t count)
                   fds_http_sb_append(&out, &len, &cap, n, strlen(n)) &&
                   fds_http_sb_append(&out, &len, &cap, "=", 1) &&
                   fds_http_sb_append(&out, &len, &cap, v, strlen(v));
-        free(n); free(v);
-        if (!ok) { free(out); return NULL; }
+        fds_free(n); fds_free(v);
+        if (!ok) { fds_free(out); return NULL; }
     }
     return out;
 }
@@ -2901,7 +2903,7 @@ char *fds_http_build_url(const char *base, const FdsHttpField *query, size_t cou
     } else {
         sep = '?';
     }
-    out = (char *)malloc(base_len + 1 + strlen(q) + (hash ? strlen(hash) : 0) + 1);
+    out = (char *)fds_alloc(base_len + 1 + strlen(q) + (hash ? strlen(hash) : 0) + 1);
     if (out) {
         size_t o = 0;
         memcpy(out, base, base_len); o = base_len;
@@ -2910,7 +2912,7 @@ char *fds_http_build_url(const char *base, const FdsHttpField *query, size_t cou
         if (hash) { memcpy(out + o, hash, strlen(hash)); o += strlen(hash); }
         out[o] = '\0';
     }
-    free(q);
+    fds_free(q);
     return out;
 }
 
@@ -2920,9 +2922,9 @@ char *fds_http_build_url(const char *base, const FdsHttpField *query, size_t cou
 void fds_http_reply_free(FdsHttpReply *r)
 {
     if (!r) return;
-    free(r->body);
-    free(r->headers);
-    free(r->header_storage);
+    fds_free(r->body);
+    fds_free(r->headers);
+    fds_free(r->header_storage);
     fds_http_response_info_free(&r->info);
     memset(r, 0, sizeof *r);
 }
@@ -2949,8 +2951,8 @@ static void fds_http_reply_parse_headers(FdsHttpReply *r)
     st = fds_http_strdup(r->info.headers);
     if (!st) return;
     for (p = st; *p; p++) if (*p == '\n') cap++;
-    arr = (FdsHttpHeader *)malloc(cap * sizeof *arr);
-    if (!arr) { free(st); return; }
+    arr = (FdsHttpHeader *)fds_alloc(cap * sizeof *arr);
+    if (!arr) { fds_free(st); return; }
 
     for (p = st; *p; ) {
         char *line = p, *eol = strchr(p, '\n'), *colon, *v;
@@ -3040,7 +3042,7 @@ FdsHttpResponse fds_http_post_form(FdsHttpContext *ctx, const char *url, const F
     char *body = fds_http_encode_fields(fields, field_count);
     if (!body) return fds_http_fail(FDS_HTTP_OUT_OF_MEMORY, "cannot encode form fields");
     r = fds_http_simple(ctx, "POST", url, "application/x-www-form-urlencoded", body, strlen(body), reply, o);
-    free(body);
+    fds_free(body);
     return r;
 }
 
