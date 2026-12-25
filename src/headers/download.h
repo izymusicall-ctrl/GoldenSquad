@@ -1,23 +1,8 @@
 #ifndef GS_DOWNLOAD_H
 #define GS_DOWNLOAD_H
 #include "task.h"
-#include "sha1.h"
-
 // One file to fetch.
-typedef struct
-{
-    char *url;  // owned
-    char *path; // owned: where the file goes
-    s64 size;   // -1 when unknown
-    char sha1[SHA1_HEX_SIZE]; // empty when unknown
-    bool executable;
-} Download;
 
-typedef struct
-{
-    Download *items; // owned, fds_alloc
-    usize count, capacity;
-} Downloads;
 
 // `size` may be -1 and `sha1` NULL or "" when the source does not say.
 void downloads_add(Downloads *list, const char *url, const char *path, s64 size, const char *sha1, bool executable);

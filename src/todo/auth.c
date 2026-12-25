@@ -10,21 +10,10 @@
 #define AUTH_HANDOFF      ".goldensquad/auth.txt"
 #define UNREACHABLE_TEXT  "The account server is unavailable, try again later"
 
-void auth_wipe(void *data, usize size)
-{
-    FDS_ASSERT(data || size == 0, "Invalid arguments to auth_wipe()");
-    volatile u8 *bytes = data;
-
-    while (size--)
-        *bytes++ = 0;
-}
 
 void account_init(Account *account)
 {
     FDS_ASSERT(account, "Invalid arguments to account_init()");
-    auth_wipe(account->name_data, sizeof(account->name_data));
-    auth_wipe(account->token_data, sizeof(account->token_data));
-    auth_wipe(account->server_data, sizeof(account->server_data));
     account->name = STRBUF_ARRAY(account->name_data);
     account->token = STRBUF_ARRAY(account->token_data);
     account->server = STRBUF_ARRAY(account->server_data);
@@ -33,12 +22,8 @@ void account_init(Account *account)
 void account_clear(Account *account)
 {
     FDS_ASSERT(account, "Invalid arguments to account_clear()");
-    FDS_ASSERT(strbuf_is_valid(&account->name) && strbuf_is_valid(&account->token) &&
-                   strbuf_is_valid(&account->server),
+    FDS_ASSERT(strbuf_is_valid(&account->name) && strbuf_is_valid(&account->token) && strbuf_is_valid(&account->server),
                "Account must be initialized before it is cleared");
-    auth_wipe(account->name_data, sizeof(account->name_data));
-    auth_wipe(account->token_data, sizeof(account->token_data));
-    auth_wipe(account->server_data, sizeof(account->server_data));
     strbuf_clear(&account->name);
     strbuf_clear(&account->token);
     strbuf_clear(&account->server);
@@ -85,7 +70,7 @@ static SB request_body(const char *name, const char *key, const char *secret, bo
         fds_json_object_put(&doc, &doc.root, "register", fds_json_bool(true));
     SB body = fds_json_stringify(&doc.root);
     //TODO: 
-    //Because FdsJson now use GrowingArena usinh auth_wipe may couse some problems
+    //Because FdsJson now use GrowingArena using auth_wipe may couse some problems
     //auth_wipe(doc.arena.data, doc.arena.offset);
     fds_json_free(&doc);
     return body;
@@ -93,7 +78,6 @@ static SB request_body(const char *name, const char *key, const char *secret, bo
 
 static void body_free(SB *body)
 {
-    auth_wipe(body->items, body->capacity);
     sb_free(body);
 }
 
@@ -354,7 +338,6 @@ bool auth_handoff(const char *game_dir, const Account *account)
                            strbuf_cstr(&account->token));
     FDS_ASSERT(n > 0 && (usize)n < sizeof(text), "The session does not fit the handoff file");
     const bool ok = fds_dir_create_parents(path) == 0 && platform_write_private_file(path, text, (usize)n);
-    auth_wipe(text, sizeof(text));
     if (!ok)
         fds_log(FERROR, "Could not write the session to %s", path);
     return ok;

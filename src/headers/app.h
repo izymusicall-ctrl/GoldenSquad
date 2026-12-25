@@ -1,12 +1,11 @@
 #ifndef GS_APP_H
 #define GS_APP_H
-#pragma once
 #include "fds.h"
 #include "raylib.h"
 #include "platforms/platform.h"
 
 #define NICK_LIMIT     16
-#define PASSWORD_LIMIT 128 // bytes of UTF-8
+#define PASSWORD_LIMIT 128 
 #define RAM_DEFAULT    4096
 #define RAM_MIN        2048
 #define RAM_MAX        16384
@@ -107,11 +106,11 @@ typedef enum
 typedef struct
 {
     TaskState state;
-    char stage[64];  // the current step, for the player: "Downloading Minecraft"
-    char item[256];  // file being checked or downloaded
-    s64 done, total; // progress of the current step
+    char *stage;  // the current step, for the player: "Downloading Minecraft"
+    char *item;  // file being checked or downloaded
+    char *error;
     bool bytes;      // done and total count bytes rather than files
-    char error[256];
+    s64 done, total; // progress of the current step
 } TaskStatus;
 
 // A session on a build's account server (auth.h). The token stands in for
@@ -144,6 +143,13 @@ typedef enum
     UNAVAILABLE,   // the selected build has no published pack yet
     LAUNCH_FAILED, // TaskStatus.error says why
 } LauncherState;
+
+typedef struct
+{
+    FdsMutex lock;
+    TaskStatus status; // guarded by lock
+    s32 cancel;        // atomic
+} Task;
 
 
 typedef struct {
@@ -203,6 +209,36 @@ typedef struct
     Rectangle splash_coin, splash_title, splash_tagline, splash_progress, splash_status;
 
 } Layout;
+typedef struct
+{
+    char *url;  // owned
+    char *path; // owned: where the file goes
+    s64 size;   // -1 when unknown
+    char sha1[40]; // empty when unknown
+    bool executable;
+} Download;
+
+typedef struct
+{
+    Download *items; // owned, fds_alloc
+    usize count, capacity;
+} Downloads;
+
+typedef struct
+{
+    Downloads *list;
+    const char *temp_dir;
+    Task *task;
+    s32 next;   // atomic: index of the next entry to fetch
+    s32 failed; // atomic: set once any entry failed, the others stop
+} Batch;
+
+typedef struct
+{
+    Batch *batch;
+    FdsThread thread;
+    s64 reported; // bytes of the current file already added to the task
+} Worker;
 
 typedef enum
 {
@@ -258,7 +294,9 @@ typedef struct
     bool waiting;
     bool splash;
     bool reader;
-    bool modal, picking;
+    bool modal;
+    bool picking;
+    
     s32 ram;
     s32 draft_ram;
     s32 reader_item;
@@ -267,16 +305,10 @@ typedef struct
     f64 restart_at;
     f64 caret_epoch;
     f64 reader_epoch; // when the current item was opened, drives the text reveal
-    usize selected;
     // App-owned backing objects for the subsystem pointers below.
-    Assets assets_storage;
-    NewsFeed feed_storage;
     UpdateStatus update_storage;
     TaskStatus task_storage;
-    Animation anim_storage;
-    Assets *assets;
-    NewsFeed *feed;
-    Account account; // the saved session, empty name when there is none
+    Account *account; // the saved session, empty name when there is none
     
     // Account window: signs in, or creates an account; Play then uses the session.
     SV settings_error;
@@ -287,25 +319,79 @@ typedef struct
     SB account_error;
     SB draft_path_text;
     FdsPath install_dir;
-
+    
     // Settings window: edits a draft that only Save applies.
     FdsPath draft_dir;
     
-    // News reader
-    Scroll reader_text, reader_items;
-    
-    // Splash: covers the launcher while it loads and checks for an update.
-
     // Self update
     UpdateStatus *update;
-
+    
     EditField editing;
     Control held;
     LauncherState state;
     TaskStatus *task;
-    Animation *anim;
-} App;
+} AppState;
 
+typedef struct 
+{
+    Animation *anim;
+    
+    usize selected;
+    Assets *assets;
+    NewsFeed *feed;
+    // News reader
+    Scroll reader_text, reader_items;
+    Animation anim_storage;
+    
+    Assets assets_storage;
+    NewsFeed feed_storage;
+} UIState;
+
+typedef struct
+{
+    const char *root;      // install folder
+    const char *game_dir;  // the build's own folder
+    const char *minecraft; // "1.21.1"
+    const char *neoforge;  // "21.1.268"
+    const char *player;    // nickname
+    s32 ram_mb;
+} GameSetup;
+
+
+typedef enum
+{
+    GAME_ACCOUNT_NONE,
+    GAME_ACCOUNT_SIGNED_IN,     // `account` is the session the game runs with
+    GAME_ACCOUNT_NEED_PASSWORD, // no session the server accepts: sign in first (signin.h)
+} GameAccountEvent;
+
+typedef struct
+{
+    GameAccountEvent event;
+    Account account;
+} GameAccount;
+
+typedef enum
+{
+    AUTH_OK,
+    AUTH_REFUSED,     // the server said no; the message is the server's own
+    AUTH_UNREACHABLE, // no answer, or one that makes no sense
+} AuthResult;
+
+typedef struct
+{
+    Task task;
+    FdsThread thread;
+    bool started; // thread exists and has not been joined
+    char pack_url[1024];
+    char root[PATH_CAP];
+    char game_dir[PATH_CAP];
+    char player[NICK_LIMIT + 1];
+    Account *saved;                     // the launcher's session for `player`, if any
+    s32 ram_mb;
+    FdsMutex account_lock;
+    GameAccount account; // guarded by account_lock, handed out by game_poll()
+} Game;
 
 extern const Theme theme;
 
@@ -313,14 +399,13 @@ extern const Build builds[BUILD_COUNT];
 
 
 
-bool app_init(App *app);
-void app_shutdown(App *app);
-bool app_update(App *app, const Layout *layout, f32 dt);
+
+bool app_update(AppState *app, const Layout *layout, f32 dt);
 // Whether the update window covers the launcher.
-bool update_window_visible(const App *app);
+bool update_window_visible(const AppState *app);
 // Whether the update check has an answer: up to date, updating, failed or off.
-bool update_checked(const App *app);
+bool update_checked(const AppState *app);
 // Whether the saved session belongs to the nickname being entered, so no
 // password is needed.
-bool app_signed_in(const App *app);
+bool app_signed_in(const AppState *app);
 #endif

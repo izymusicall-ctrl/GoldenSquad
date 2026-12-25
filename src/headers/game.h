@@ -4,18 +4,7 @@
 
 // What a start found out about the player's account, for the launcher to
 // remember. Only builds whose server has accounts report anything.
-typedef enum
-{
-    GAME_ACCOUNT_NONE,
-    GAME_ACCOUNT_SIGNED_IN,     // `account` is the session the game runs with
-    GAME_ACCOUNT_NEED_PASSWORD, // no session the server accepts: sign in first (signin.h)
-} GameAccountEvent;
 
-typedef struct
-{
-    GameAccountEvent event;
-    Account account;
-} GameAccount;
 
 // Play, on a background thread: bring the build's pack up to date
 // (pack.h), check the saved session when the build's server has accounts

@@ -10,70 +10,8 @@
 #include "auth.h"
 #include "signin.h"
 #include <math.h>
-#include <string.h>
 
-bool app_init(App *a)
-{
-    assets_locate();
-    a->assets = &a->assets_storage;
-    a->feed = &a->feed_storage;
-    a->update = &a->update_storage;
-    a->task = &a->task_storage;
-    a->anim = &a->anim_storage;
-    account_init(&a->account);
-    a->nickname = STRBUF_ARRAY(a->nickname_storage);
-    FDS_ASSERT(strbuf_set(&a->nickname, "GoldenPlayer"), "Default nickname does not fit its storage");
-    a->draft_ram = RAM_DEFAULT;
-    a->ram = RAM_DEFAULT;
-    a->password = sb_new();
-    a->draft_path_text = sb_new();
-    a->password_repeat = sb_new();
-    sb_reserve(&a->password_repeat, PASSWORD_LIMIT + 1);
-    sb_reserve(&a->password, PASSWORD_LIMIT + 1);
 
-    if (!settings_default_install_dir(&a->install_dir))
-        fds_log(FWARN, "No default install folder, the player has to choose one");
-    settings_load(a);
-
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIDDEN);
-    InitWindow(WINDOW_W, WINDOW_H, "GoldenSquad");
-
-    if (!IsWindowReady())
-        return false;
-
-    fit_initial_window();
-    SetExitKey(KEY_NULL);
-    SetTargetFPS(FPS);
-    assets_load(a->assets);
-    news_load(a->feed, NEWS_DIR);
-
-    updater_start(GetApplicationDirectory());
-    a->splash = true;
-    a->splash_epoch = GetTime();
-    return true;
-}
-
-void app_shutdown(App *a)
-{
-    DisableEventWaiting();
-    settings_save(a);
-    auth_wipe(a->password.items, a->password.capacity);
-    sb_free(&a->password);
-    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
-    sb_free(&a->password_repeat);
-    account_clear(&a->account);
-    sb_free(&a->draft_path_text);
-    fds_path_free(&a->install_dir);
-    fds_path_free(&a->draft_dir);
-    folder_picker_shutdown();
-    game_shutdown();
-    signin_shutdown();
-    auth_shutdown();
-    updater_shutdown();
-    news_unload(a->feed);
-    assets_unload(a->assets);
-    CloseWindow();
-}
 
 // Controls belong to a layer; only the topmost open layer reacts. The splash
 // has no controls: nothing reacts until its curtain has opened.
@@ -99,7 +37,7 @@ static UiLayer layer_of(Control c)
 }
 
 // The update window covers everything once a newer version is on its way.
-bool update_window_visible(const App *a)
+bool update_window_visible(const AppState *a)
 {
     if (a->update_dismissed)
         return false;
@@ -123,20 +61,20 @@ bool update_window_visible(const App *a)
     }
 }
 
-bool update_checked(const App *a)
+bool update_checked(const AppState *a)
 {
     return a->update->stage != UPDATE_IDLE && a->update->stage != UPDATE_CHECKING;
 }
 
 //TODO: refactor 
-bool app_signed_in(const App *a)
+bool app_signed_in(const AppState *a)
 {
     return a->account.name.count > 0 &&
            a->nickname.count > 0 &&
            strbuf_eq(&a->account.name, &a->nickname);
 }
 
-static UiLayer top_layer(const App *a)
+static UiLayer top_layer(const AppState *a)
 {
     if (a->splash || a->anim->open < 1) return LAYER_SPLASH;
     if (a->splash || a->anim->open < 1) return LAYER_SPLASH;
@@ -147,7 +85,7 @@ static UiLayer top_layer(const App *a)
     return LAYER_MAIN;
 }
 
-static Control target_at(const App *a, const Layout *l, Vector2 mouse)
+static Control target_at(const AppState *a, const Layout *l, Vector2 mouse)
 {
    
     switch (top_layer(a))
@@ -237,7 +175,7 @@ static bool nickname_char(s32 ch)
     return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
 }
 
-static void edit_strbuf(App *a, StrBuf *text, usize limit, bool (*accept)(s32))
+static void edit_strbuf(AppState *a, StrBuf *text, usize limit, bool (*accept)(s32))
 {
     for (s32 ch = GetCharPressed(); ch; ch = GetCharPressed())
     {
@@ -277,7 +215,7 @@ static bool password_char(s32 ch)
 // TODO: try to understand meaning of this function
 // Appends typed characters (UTF-8 encoded) and handles backspace, which
 // removes a whole UTF-8 sequence. `limit` counts bytes, without the '\0'.
-static void edit_text(App *a, SB *text, usize limit, bool (*accept)(s32))
+static void edit_text(AppState *a, SB *text, usize limit, bool (*accept)(s32))
 {
     for (s32 ch = GetCharPressed(); ch; ch = GetCharPressed())
     {
@@ -307,23 +245,21 @@ static void edit_text(App *a, SB *text, usize limit, bool (*accept)(s32))
         a->editing = EDIT_NONE;
 }
 
-static void start_editing(App *a, EditField field)
+static void start_editing(AppState *a, EditField field)
 {
     a->editing = field;
     a->caret_epoch = GetTime();
 }
 
-static void clear_password(App *a)
+static void clear_password(AppState *a)
 {
-    auth_wipe(a->password.items, a->password.capacity);
     a->password.count = 0;
-    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
     a->password_repeat.count = 0;
 }
 
 // Opens the account window on the sign-in or the create-account tab, with
 // `error` (the server's answer to the last try) or no message.
-static void open_account(App *a, bool registering, const char *error)
+static void open_account(AppState *a, bool registering, const char *error)
 {
     a->account_window = true;
     a->registering = registering;
@@ -342,7 +278,7 @@ static bool same_account(const Account *x, const Account *y)
 
 // Ends the saved session: the server revokes the token in the background and
 // the next Play asks for the password again.
-static void sign_out(App *a)
+static void sign_out(AppState *a)
 {
     if (a->account.name.count > 0)
         auth_logout_start(&a->account);
@@ -355,7 +291,7 @@ static void sign_out(App *a)
 // Keeps what Play learned about the account. A new session replaces the
 // saved one and the password it took is wiped; a session the server no
 // longer accepts is forgotten and the password field asks for the password.
-static void follow_account(App *a, const GameAccount *account)
+static void follow_account(AppState *a, const GameAccount *account)
 {
     switch (account->event)
     {
@@ -403,7 +339,7 @@ static bool parse_install_path(const char *text, FdsPath *path)
     return true;
 }
 
-static bool set_draft_path(App *a, const FdsPath *path)
+static bool set_draft_path(AppState *a, const FdsPath *path)
 {
     FDS_ASSERT(a != NULL && path != NULL, "Invalid arguments to set_draft_path()");
     FdsPath copy zeroe;
@@ -425,7 +361,7 @@ static bool set_draft_path(App *a, const FdsPath *path)
     return true;
 }
 
-static void open_news(App *a, s32 index)
+static void open_news(AppState *a, s32 index)
 {
     FDS_ASSERT(index >= 0 && index < a->feed->count, "News index out of range");
     a->reader_item = index;
@@ -434,7 +370,7 @@ static void open_news(App *a, s32 index)
     a->reader_text = (Scroll){0};
 }
 
-static void save_settings(App *a)
+static void save_settings(AppState *a)
 {
     FdsPath install_dir zeroe;
     if (!parse_install_path(sb_to_temp_cstr(&a->draft_path_text), &install_dir))
@@ -487,7 +423,7 @@ static void save_settings(App *a)
 // Follows Play: the progress while preparing, then the game. The window hides
 // while the game runs (main() stops drawing then) and comes back when it
 // closes, or when it could not start.
-static void follow_game(App *a)
+static void follow_game(AppState *a)
 {
     GameAccount account;
     game_poll(a->task, &account);
@@ -517,7 +453,7 @@ static void follow_game(App *a)
 
 // Starts preparing and then starting the selected build; app_update()
 // follows the progress.
-static void play(App *a)
+static void play(AppState *a)
 {
     const Build *build = &builds[a->selected];
     if (!build->pack)
@@ -541,7 +477,7 @@ static void play(App *a)
 
 // The pack.json that names the account server: the selected build's, or the
 // first build that has one.
-static const char *account_pack(const App *a)
+static const char *account_pack(const AppState *a)
 {
     if (builds[a->selected].pack)
         return builds[a->selected].pack;
@@ -553,7 +489,7 @@ static const char *account_pack(const App *a)
 
 // Checks what can be checked here, then asks the server in the background;
 // follow_sign_in() keeps the session. Nothing starts the game.
-static void submit_account(App *a)
+static void submit_account(AppState *a)
 {
     if (a->signing_in)
         return;
@@ -578,7 +514,6 @@ static void submit_account(App *a)
     else if (a->registering && strcmp(sb_to_temp_cstr(&a->password), sb_to_temp_cstr(&a->password_repeat)) != 0)
     {
         error = "The passwords do not match, type the second one again";
-        auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
         a->password_repeat.count = 0;
         fix = EDIT_REPEAT;
     }
@@ -593,7 +528,6 @@ static void submit_account(App *a)
         return;
     }
     signin_start(pack, strbuf_cstr(&a->nickname), sb_to_temp_cstr(&a->password), a->registering);
-    auth_wipe(a->password_repeat.items, a->password_repeat.capacity);
     a->password_repeat.count = 0;
     a->account_error.count = 0;
     a->editing = EDIT_NONE;
@@ -602,7 +536,7 @@ static void submit_account(App *a)
 
 // Keeps the session the account window got. A refusal comes back into the
 // window, with the password to type again.
-static void follow_sign_in(App *a)
+static void follow_sign_in(AppState *a)
 {
     SignIn result;
     signin_poll(&result);
@@ -629,7 +563,7 @@ static void follow_sign_in(App *a)
     settings_save(a);
 }
 
-static void activate(App *a, Control c)
+static void activate(AppState *a, Control c)
 {
     if (c >= BUILD_FIRST && c <= BUILD_LAST && a->state != PREPARING)
     {
@@ -749,7 +683,7 @@ static void activate(App *a, Control c)
     }
 }
 
-static void poll_folder_picker(App *a)
+static void poll_folder_picker(AppState *a)
 {
     if (!a->picking)
         return;
@@ -807,7 +741,7 @@ static bool step_toward(f32 *value, f32 target, f32 dt, f32 duration)
 // found before the player starts clicking around, but never shorter than
 // splash_min and never longer than splash_max: a slow network only keeps
 // checking in the background, the top bar shows how it went.
-static bool update_splash(App *a, f32 dt)
+static bool update_splash(AppState *a, f32 dt)
 {
     if (a->splash)
     {
@@ -825,7 +759,7 @@ static void scroll_by(Scroll *s, f32 wheel, f32 content, f32 view)
     s->target = fminf(fmaxf(0, s->target - wheel * line), fmaxf(0, content - view));
 }
 
-static void update_reader_scroll(App *a, const Layout *l, Vector2 mouse)
+static void update_reader_scroll(AppState *a, const Layout *l, Vector2 mouse)
 {
     if (!a->reader)
         return;
@@ -842,7 +776,7 @@ static void update_reader_scroll(App *a, const Layout *l, Vector2 mouse)
 }
 
 // Applies input and advances launcher state; rendering is handled by src/ui.
-bool app_update(App *a, const Layout *l, f32 dt)
+bool app_update(AppState *a, const Layout *l, f32 dt)
 {
     Vector2 mouse = GetMousePosition();
     bool focused = IsWindowFocused();

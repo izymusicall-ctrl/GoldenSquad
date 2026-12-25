@@ -15,12 +15,7 @@
 // A refusal comes as HTTP 4xx with {"ok": false, "error", "message"}, where
 // "message" is written for the player.
 
-typedef enum
-{
-    AUTH_OK,
-    AUTH_REFUSED,     // the server said no; the message is the server's own
-    AUTH_UNREACHABLE, // no answer, or one that makes no sense
-} AuthResult;
+
 
 // Account owns fixed-size storage for its bounded StrBuf fields. Initialize
 // each instance before use; copying must go through account_copy().
@@ -51,6 +46,4 @@ void auth_shutdown(void);
 // game never picks up an old one.
 bool auth_handoff(const char *game_dir, const Account *account);
 
-// Overwrites secrets, in a way the compiler does not skip as a dead store.
-void auth_wipe(void *data, usize size);
 #endif

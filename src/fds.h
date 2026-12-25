@@ -7,7 +7,7 @@
 //      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.3.10
+//	Version: 0.3.11
 //	Development rules: see FDS_MANIFEST.md.
 //
 //
@@ -1934,6 +1934,22 @@ extern "C"
         u8 bytes[16];
     } FdsMd5Digest;
 
+    // SHA-1 is provided for legacy interoperability and stable identifiers.
+    // It is not collision-resistant enough for security-sensitive use.
+    typedef struct
+    {
+        u32 state[5];
+        u64 byte_count;
+        u8 buffer[64];
+        usize buffer_len;
+        bool initialized;
+    } FdsSha1;
+
+    typedef struct
+    {
+        u8 bytes[20];
+    } FdsSha1Digest;
+
     bool fds_md5_init(FdsMd5 *ctx);
     bool fds_md5_update(FdsMd5 *ctx, const void *data, usize size);
     bool fds_md5_finish(const FdsMd5 *ctx, u8 out_digest[16]);
@@ -1944,6 +1960,17 @@ extern "C"
     FdsMd5Digest fds_hash_md5_sv(SV sv);
     FdsMd5Digest fds_hash_md5_cstr(const char *str);
     bool fds_md5_digest_eq(FdsMd5Digest a, FdsMd5Digest b);
+
+    bool fds_sha1_init(FdsSha1 *ctx);
+    bool fds_sha1_update(FdsSha1 *ctx, const void *data, usize size);
+    bool fds_sha1_finish(const FdsSha1 *ctx, u8 out_digest[20]);
+    bool fds_sha1_compute(const void *data, usize size, u8 out_digest[20]);
+    bool fds_sha1_to_hex(const u8 digest[20], char out_hex[41]);
+
+    FdsSha1Digest fds_hash_sha1_data(const void *data, usize size);
+    FdsSha1Digest fds_hash_sha1_sv(SV sv);
+    FdsSha1Digest fds_hash_sha1_cstr(const char *str);
+    bool fds_sha1_digest_eq(FdsSha1Digest a, FdsSha1Digest b);
 
     // Initialize hasher with selected algorithm and seed.
     // FNV-1a: seed 0 selects the standard FNV offset basis.
@@ -16317,6 +16344,238 @@ typedef struct
 
 
     //=======================================================
+    //                 SHA-1 IMPLEMENTATION
+    //=======================================================
+
+    static u32 fds_sha1_rotl32(u32 value, u32 shift)
+    {
+        return (value << shift) | (value >> (32u - shift));
+    }
+
+    static u32 fds_sha1_read32be(const u8 *src)
+    {
+        return ((u32)src[0] << 24) |
+               ((u32)src[1] << 16) |
+               ((u32)src[2] << 8) |
+               (u32)src[3];
+    }
+
+    static void fds_sha1_write32be(u8 *dst, u32 value)
+    {
+        dst[0] = (u8)(value >> 24);
+        dst[1] = (u8)(value >> 16);
+        dst[2] = (u8)(value >> 8);
+        dst[3] = (u8)value;
+    }
+
+    static void fds_sha1_write64be(u8 *dst, u64 value)
+    {
+        for (u32 i = 0; i < 8u; ++i)
+            dst[i] = (u8)(value >> (56u - i * 8u));
+    }
+
+    static void fds_sha1_transform(u32 state[5], const u8 block[64])
+    {
+        u32 words[80];
+        for (u32 i = 0; i < 16u; ++i)
+            words[i] = fds_sha1_read32be(block + i * 4u);
+        for (u32 i = 16u; i < 80u; ++i)
+            words[i] = fds_sha1_rotl32(words[i - 3u] ^ words[i - 8u] ^
+                                       words[i - 14u] ^ words[i - 16u], 1u);
+
+        u32 a = state[0];
+        u32 b = state[1];
+        u32 c = state[2];
+        u32 d = state[3];
+        u32 e = state[4];
+
+        for (u32 i = 0; i < 80u; ++i)
+        {
+            u32 f;
+            u32 k;
+            if (i < 20u)
+            {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999u;
+            }
+            else if (i < 40u)
+            {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            }
+            else if (i < 60u)
+            {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            }
+            else
+            {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+
+            u32 temp = fds_sha1_rotl32(a, 5u) + f + e + k + words[i];
+            e = d;
+            d = c;
+            c = fds_sha1_rotl32(b, 30u);
+            b = a;
+            a = temp;
+        }
+
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+        state[4] += e;
+    }
+
+    bool fds_sha1_init(FdsSha1 *ctx)
+    {
+        if (!ctx)
+            return false;
+
+        ctx->state[0] = 0x67452301u;
+        ctx->state[1] = 0xEFCDAB89u;
+        ctx->state[2] = 0x98BADCFEu;
+        ctx->state[3] = 0x10325476u;
+        ctx->state[4] = 0xC3D2E1F0u;
+        ctx->byte_count = 0;
+        memset(ctx->buffer, 0, sizeof(ctx->buffer));
+        ctx->buffer_len = 0;
+        ctx->initialized = true;
+        return true;
+    }
+
+    bool fds_sha1_update(FdsSha1 *ctx, const void *data, usize size)
+    {
+        if (!ctx || !ctx->initialized || ctx->buffer_len >= 64u ||
+            ctx->byte_count > (UINT64_MAX >> 3) || (size != 0u && !data))
+            return false;
+        if (size == 0u)
+            return true;
+
+        // SHA-1 encodes the message length in a 64-bit bit count. Reject input
+        // that would exceed the standard's representable message length.
+        u64 add_bytes = (u64)size;
+        if ((usize)add_bytes != size ||
+            add_bytes > (UINT64_MAX >> 3) - ctx->byte_count)
+            return false;
+
+        const u8 *bytes = (const u8 *)data;
+        ctx->byte_count += add_bytes;
+
+        if (ctx->buffer_len > 0u)
+        {
+            usize space = 64u - ctx->buffer_len;
+            if (size < space)
+            {
+                memcpy(ctx->buffer + ctx->buffer_len, bytes, size);
+                ctx->buffer_len += size;
+                return true;
+            }
+            memcpy(ctx->buffer + ctx->buffer_len, bytes, space);
+            fds_sha1_transform(ctx->state, ctx->buffer);
+            bytes += space;
+            size -= space;
+            ctx->buffer_len = 0u;
+        }
+
+        while (size >= 64u)
+        {
+            fds_sha1_transform(ctx->state, bytes);
+            bytes += 64u;
+            size -= 64u;
+        }
+
+        if (size > 0u)
+        {
+            memcpy(ctx->buffer, bytes, size);
+            ctx->buffer_len = size;
+        }
+        return true;
+    }
+
+    bool fds_sha1_finish(const FdsSha1 *ctx, u8 out_digest[20])
+    {
+        if (!ctx || !ctx->initialized || !out_digest || ctx->buffer_len >= 64u ||
+            ctx->byte_count > (UINT64_MAX >> 3))
+            return false;
+
+        // Finalize a local state copy; finish() is repeatable and does not
+        // invalidate the streaming context.
+        u32 state[5];
+        memcpy(state, ctx->state, sizeof(state));
+
+        u8 final_blocks[128];
+        usize final_size = (ctx->buffer_len < 56u) ? 64u : 128u;
+        memset(final_blocks, 0, final_size);
+        if (ctx->buffer_len > 0u)
+            memcpy(final_blocks, ctx->buffer, ctx->buffer_len);
+        final_blocks[ctx->buffer_len] = 0x80u;
+        fds_sha1_write64be(final_blocks + final_size - 8u,
+                           ctx->byte_count * 8u);
+
+        for (usize offset = 0; offset < final_size; offset += 64u)
+            fds_sha1_transform(state, final_blocks + offset);
+
+        for (u32 i = 0; i < 5u; ++i)
+            fds_sha1_write32be(out_digest + i * 4u, state[i]);
+        return true;
+    }
+
+    bool fds_sha1_compute(const void *data, usize size, u8 out_digest[20])
+    {
+        if (!out_digest || (size != 0u && !data))
+            return false;
+
+        FdsSha1 ctx;
+        return fds_sha1_init(&ctx) &&
+               fds_sha1_update(&ctx, data, size) &&
+               fds_sha1_finish(&ctx, out_digest);
+    }
+
+    bool fds_sha1_to_hex(const u8 digest[20], char out_hex[41])
+    {
+        if (!digest || !out_hex)
+            return false;
+
+        static const char hex[] = "0123456789abcdef";
+        for (usize i = 0; i < 20u; ++i)
+        {
+            out_hex[i * 2u] = hex[(digest[i] >> 4) & 0x0Fu];
+            out_hex[i * 2u + 1u] = hex[digest[i] & 0x0Fu];
+        }
+        out_hex[40] = '\0';
+        return true;
+    }
+
+    FdsSha1Digest fds_hash_sha1_data(const void *data, usize size)
+    {
+        FdsSha1Digest digest = zero;
+        if (size != 0u && !data)
+            return digest;
+        (void)fds_sha1_compute(data, size, digest.bytes);
+        return digest;
+    }
+
+    FdsSha1Digest fds_hash_sha1_sv(SV sv)
+    {
+        return fds_hash_sha1_data(sv.data, sv.count);
+    }
+
+    FdsSha1Digest fds_hash_sha1_cstr(const char *str)
+    {
+        return str ? fds_hash_sha1_data(str, strlen(str)) : (FdsSha1Digest)zero;
+    }
+
+    bool fds_sha1_digest_eq(FdsSha1Digest a, FdsSha1Digest b)
+    {
+        return memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0;
+    }
+
+
+
+    //=======================================================
     //                 CHECKSUM IMPLEMENTATION
     //=======================================================
 
@@ -18609,8 +18868,6 @@ typedef struct
         case FDS_FMT_LEN_J: return (s64)va_arg(*ap, intmax_t);
         case FDS_FMT_LEN_Z: return (s64)va_arg(*ap, isize);
         case FDS_FMT_LEN_T: return (s64)va_arg(*ap, ptrdiff_t);
-        case FDS_FMT_LEN_NONE:
-        case FDS_FMT_LEN_CAP_L:
         default: return (s64)va_arg(*ap, int);
         }
     }
@@ -18636,8 +18893,6 @@ typedef struct
         case FDS_FMT_LEN_J: return (u64)va_arg(*ap, uintmax_t);
         case FDS_FMT_LEN_Z: return (u64)va_arg(*ap, usize);
         case FDS_FMT_LEN_T: return (u64)(usize)va_arg(*ap, ptrdiff_t);
-        case FDS_FMT_LEN_NONE:
-        case FDS_FMT_LEN_CAP_L:
         default: return (u64)va_arg(*ap, unsigned int);
         }
     }
@@ -19175,8 +19430,6 @@ typedef struct
                 case FDS_FMT_LEN_J: *va_arg(args, intmax_t *) = (intmax_t)written; break;
                 case FDS_FMT_LEN_Z: *va_arg(args, isize *) = (isize)written; break;
                 case FDS_FMT_LEN_T: *va_arg(args, ptrdiff_t *) = (ptrdiff_t)written; break;
-                case FDS_FMT_LEN_NONE:
-                case FDS_FMT_LEN_CAP_L:
                 default: *va_arg(args, int *) = (int)written; break;
                 }
                 break;
@@ -20187,8 +20440,6 @@ typedef struct
                               usize hash_off, usize state_off,
                               usize new_capacity, fds_allocator *alloc)
     {
-        //TODO: investigate about key_map
-        fds_unused(key_off);
         if (!items_ptr || !capacity_ptr || !tombstones_ptr || stride == 0 ||
             new_capacity == 0 || (new_capacity & (new_capacity - 1)) != 0 ||
             new_capacity > SIZE_MAX / stride)

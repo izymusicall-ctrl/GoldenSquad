@@ -7,20 +7,7 @@
 #include "fds_ext_http.h"
 #include <string.h>
 
-typedef struct
-{
-    Task task;
-    FdsThread thread;
-    bool started; // thread exists and has not been joined
-    char pack_url[1024];
-    char root[PATH_CAP];
-    char game_dir[PATH_CAP];
-    char player[NICK_LIMIT + 1];
-    Account saved;                     // the launcher's session for `player`, if any
-    s32 ram_mb;
-    FdsMutex account_lock;
-    GameAccount account; // guarded by account_lock, handed out by game_poll()
-} Game;
+
 
 static Game game = {.task = TASK_INIT, .account_lock = FDS_MUTEX_INIT};
 static bool reported_account_initialized;

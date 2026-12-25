@@ -12,9 +12,6 @@
 // unpack it into <app>/.update/files and move every file over the installed
 // launcher. The UI only ever reads a copy of `status`, taken under `lock`.
 
-//TODO: vscode intelisense break for some reason in this file 
-// and i dont know why fix this later 
-
 
 static void copy_sv(char *dst, usize cap, SV sv)
 {

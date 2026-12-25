@@ -8,21 +8,7 @@
 #define DOWNLOAD_WORKERS  8
 #define DOWNLOAD_RETRIES  3
 
-typedef struct
-{
-    Downloads *list;
-    const char *temp_dir;
-    Task *task;
-    s32 next;   // atomic: index of the next entry to fetch
-    s32 failed; // atomic: set once any entry failed, the others stop
-} Batch;
 
-typedef struct
-{
-    Batch *batch;
-    FdsThread thread;
-    s64 reported; // bytes of the current file already added to the task
-} Worker;
 
 void downloads_add(Downloads *list, const char *url, const char *path, s64 size, const char *sha1, bool executable)
 {
@@ -35,7 +21,7 @@ void downloads_add(Downloads *list, const char *url, const char *path, s64 size,
     Download *d = &list->items[list->count++];
     *d = (Download){.url = fds_strdup(url), .path = fds_strdup(path), .size = size, .executable = executable};
     if (sha1)
-        snprintf(d->sha1, sizeof(d->sha1), "%s", sha1);
+        fds_snprintf(d->sha1, sizeof(d->sha1), "%s", sha1);
 }
 
 void downloads_free(Downloads *list)

@@ -5,12 +5,7 @@
 // Progress of work done on a background thread. The worker reports through
 // the functions below; the UI reads a copy with task_poll(). Any thread may
 // call any of them.
-typedef struct
-{
-    FdsMutex lock;
-    TaskStatus status; // guarded by lock
-    s32 cancel;        // atomic
-} Task;
+
 
 #define TASK_INIT {.lock = FDS_MUTEX_INIT}
 

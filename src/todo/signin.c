@@ -39,7 +39,7 @@ static s32 signin_thread(void *arg)
                             sizeof(message)) != AUTH_OK)
             task_fail(task, "%s", message);
     }
-    auth_wipe(job.password, sizeof(job.password));
+
 
     fds_mutex_lock(&task->lock);
     FDS_ASSERT(account_copy(&job.account, &account), "Could not store sign-in account");
@@ -75,7 +75,6 @@ void signin_start(const char *pack_url, const char *name, const char *password, 
     job.started = fds_thread_create(&job.thread, signin_thread, NULL);
     if (!job.started)
     {
-        auth_wipe(job.password, sizeof(job.password));
         task_fail(&job.task, "Could not start signing in");
     }
 }

@@ -38,12 +38,12 @@ static f32 ease_out_back(f32 t)
 
 // How far a part of the launcher has slid into place as the splash curtain
 // opens: 0 still hidden .. 1 in place. Later `delay`s arrive later.
-static f32 entrance(const App *a, f32 delay)
+static f32 entrance(const AppState *a, f32 delay)
 {
     return ease_out((a->anim->open - delay) / (1 - delay));
 }
 
-static f32 hero_shift(const App *a)
+static f32 hero_shift(const AppState *a)
 {
     return -60 * (1 - entrance(a, 0.2f));
 }
@@ -78,7 +78,7 @@ void fit_initial_window(void)
     ClearWindowState(FLAG_WINDOW_HIDDEN);
 }
 
-static void draw_background(const App *a, const Layout *l)
+static void draw_background(const AppState *a, const Layout *l)
 {
 
     const Rectangle r = l->window;
@@ -100,7 +100,7 @@ static void draw_background(const App *a, const Layout *l)
                            Fade(theme.bg, 0.92f));
 }
 
-static void draw_topbar(const App *a, const Layout *l, f64 now)
+static void draw_topbar(const AppState *a, const Layout *l, f64 now)
 {
 
     const Rectangle b = l->brand;
@@ -142,7 +142,7 @@ static void draw_topbar(const App *a, const Layout *l, f64 now)
                            Fade(theme.edge, 0.9f), Fade(theme.edge, 0));
 }
 
-static void draw_hero(const App *a, const Layout *l)
+static void draw_hero(const AppState *a, const Layout *l)
 {
 
     pill(l->badge, Fade(theme.bg, 0.6f), Fade(theme.edge, 0.9f));
@@ -176,7 +176,7 @@ static void draw_hero(const App *a, const Layout *l)
         news_card(a->assets, l->news[i], &a->feed->items[i], a->anim->hover[NEWS_FIRST + i]);
 }
 
-static void draw_dock(const App *a, const Layout *l, f64 now)
+static void draw_dock(const AppState *a, const Layout *l, f64 now)
 {
     const Rectangle d = l->dock;
     blade(d, theme.cut * 1.5f, Fade(theme.panel, 0.88f), Fade(theme.bg, 0.94f));
@@ -223,7 +223,7 @@ static void draw_dock(const App *a, const Layout *l, f64 now)
     play_button(a->assets, l->play, title, subtitle, a->progress, a->anim->hover[PLAY], a->anim->press, busy, now);
 }
 
-static void draw_settings_modal(const App *a, const Layout *l, f64 now)
+static void draw_settings_modal(const AppState *a, const Layout *l, f64 now)
 {
 
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.62f));
@@ -276,7 +276,7 @@ static void draw_settings_modal(const App *a, const Layout *l, f64 now)
     action_button(a->assets, l->save, "Save", a->anim->hover[SAVE]);
 }
 
-static void draw_account_window(const App *a, const Layout *l, f64 now)
+static void draw_account_window(const AppState *a, const Layout *l, f64 now)
 {
     DrawRectangleRec(l->window, Fade(theme.shadow, 0.62f));
     const Rectangle m = l->account_window;
@@ -483,7 +483,7 @@ f32 news_article_height(const Assets *assets, const NewsItem *item, f32 width)
     return article_layout(&ar, item);
 }
 
-static void draw_news_reader(const App *a, const Layout *l, f64 now)
+static void draw_news_reader(const AppState *a, const Layout *l, f64 now)
 {
     const f32 k = a->anim->reader;
     if (k <= 0 || a->feed->count == 0)
@@ -565,7 +565,7 @@ static const char *megabytes(s64 bytes)
     return TextFormat("%.1f MB", (f64)bytes / (1024.0 * 1024.0));
 }
 
-static void draw_update_steps(const App *a, Rectangle row, f64 now)
+static void draw_update_steps(const AppState *a, Rectangle row, f64 now)
 {
     static const char *names[] = {"Download", "Unpack", "Install", "Restart"};
     const UpdateStatus *u = a->update;
@@ -598,7 +598,7 @@ static void draw_update_steps(const App *a, Rectangle row, f64 now)
     }
 }
 
-static void draw_update_window(const App *a, const Layout *l, f64 now)
+static void draw_update_window(const AppState *a, const Layout *l, f64 now)
 {
     if (!update_window_visible(a))
         return;
@@ -702,7 +702,7 @@ static void draw_update_window(const App *a, const Layout *l, f64 now)
 // Splash
 // ================================================================================================================
 
-static const char *splash_status(const App *a, f32 t, f64 now)
+static const char *splash_status(const AppState *a, f32 t, f64 now)
 {
     if (t < 0.45f)
         return "Loading assets";
@@ -731,7 +731,7 @@ static const char *splash_status(const App *a, f32 t, f64 now)
 }
 
 // "GOLDENSQUAD" letter by letter, each one rising into place.
-static void draw_splash_title(const App *a, Rectangle r, f32 t)
+static void draw_splash_title(const AppState *a, Rectangle r, f32 t)
 {
     const char *text = "GOLDENSQUAD";
     const usize golden = 6, count = strlen(text);
@@ -755,7 +755,7 @@ static void draw_splash_title(const App *a, Rectangle r, f32 t)
 // coin pops up, the title spells itself out and the bar follows the loading
 // and the update check. Then the curtain parts along a golden seam, the coin
 // flies to its place and the launcher slides in behind it.
-static void draw_splash(const App *a, const Layout *l, f64 now)
+static void draw_splash(const AppState *a, const Layout *l, f64 now)
 {
     const f32 open = a->anim->open;
     if (!a->splash && open >= 1)
@@ -815,7 +815,7 @@ static void draw_splash(const App *a, const Layout *l, f64 now)
         DrawRectangleRec(w, Fade(BLACK, dark));
 }
 
-void ui_render_frame(const App *a, const Layout *l, f64 now)
+void ui_render_frame(const AppState *a, const Layout *l, f64 now)
 {
     BeginDrawing();
     draw_background(a, l);

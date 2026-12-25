@@ -12,12 +12,14 @@
 
 
 #ifdef _WIN32
-#define EXTERNALS_DIR "src/externals/win32"
+#define EXTERNALS_DIR "externals/win32"
 #define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_win64_mingw-w64"
 #else
-#define EXTERNALS_DIR "src/externals/linux"
+#define EXTERNALS_DIR "externals/linux"
 #define RAYLIB_DIR EXTERNALS_DIR "/raylib-6.2_linux_amd64"
 #endif
+
+#define EXTERNALS_CROSSPLATFORM "externals"
 
 
 #define EXE_NAME "goldensquad"
@@ -181,7 +183,7 @@ void add_additional_arguments(FdsCmd *cmd, const Config *config)
         sa_pushm(cmd, "-Wnull-dereference", "-Wdouble-promotion",
                  "-Werror=implicit-function-declaration");
 
-        // sa_push(cmd, "-DDEBUG_MEM");
+        sa_push(cmd, "-DDEBUG_MEM");
     }
 }
 
@@ -212,6 +214,7 @@ void make_compile_command(FdsCmd *cmd, const Config *config, SV source,
     sa_pushm(cmd, "-I", "src/headers");
     sa_pushm(cmd, "-I", "src");
     sa_pushm(cmd, "-I", EXTERNALS_DIR);
+    sa_pushm(cmd, "-I", EXTERNALS_CROSSPLATFORM);
     sa_pushm(cmd, "-I", "build");
     sa_push_sv(cmd, source);
     sa_push(cmd, "-o");
@@ -238,6 +241,7 @@ void precompile_header(Config *config, FdsCmd *cmd, FdsProcsPool *pool)
             sa_push(cmd, "-O2");
         }
         sa_push(cmd, "-std=c23");
+        sa_push(cmd, "-DDEBUG_MEM");
         sa_pushm(cmd, "-x", "c-header");
         sa_push(cmd, "src/pch.h");
         sa_pushm(cmd, "-o", "build/pch.pch");
@@ -539,32 +543,29 @@ int main(int argc, char **argv)
 
 
     da_push(&sources, ((Source){SV("src/main.c"), SV("build/main.o")}));
-    da_push(&sources, ((Source){SV("src/fds_translation.c"),
-                                SV("build/fds_translation.o")}));
+    da_push(&sources, ((Source){SV("src/fds_translation.c"), SV("build/fds_translation.o")}));
     da_push(&sources, ((Source){SV("src/globals.c"), SV("build/globals.o")}));
     da_push(&sources, ((Source){SV("src/app.c"), SV("build/app.o")}));
     da_push(&sources, ((Source){SV("src/assets.c"), SV("build/assets.o")}));
     da_push(&sources, ((Source){SV("src/theme.c"), SV("build/theme.o")}));
     da_push(&sources, ((Source){SV("src/ui/views.c"), SV("build/views.o")}));
     da_push(&sources, ((Source){SV("src/ui/widgets.c"), SV("build/widgets.o")}));
-    da_push(&sources, ((Source){SV("src/news.c"), SV("build/news.o")}));
+    // da_push(&sources, ((Source){SV("src/news.c"), SV("build/news.o")}));
     da_push(&sources, ((Source){SV("src/settings.c"), SV("build/settings.o")}));
-    da_push(&sources,
-            ((Source){SV("src/folder_picker.c"), SV("build/folder_picker.o")}));
-    da_push(&sources, ((Source){SV("src/updater.c"), SV("build/updater.o")}));
+    da_push(&sources, ((Source){SV("src/folder_picker.c"), SV("build/folder_picker.o")}));
+    // da_push(&sources, ((Source){SV("src/updater.c"), SV("build/updater.o")}));
     da_push(&sources, ((Source){SV("src/net.c"), SV("build/net.o")}));
     da_push(&sources, ((Source){SV("src/files.c"), SV("build/files.o")}));
-    da_push(&sources, ((Source){SV("src/sha1.c"), SV("build/sha1.o")}));
     da_push(&sources, ((Source){SV("src/pack.c"), SV("build/pack.o")}));
     da_push(&sources, ((Source){SV("src/task.c"), SV("build/task.o")}));
     da_push(&sources, ((Source){SV("src/download.c"), SV("build/download.o")}));
     da_push(&sources, ((Source){SV("src/minecraft.c"), SV("build/minecraft.o")}));
     da_push(&sources, ((Source){SV("src/game.c"), SV("build/game.o")}));
-    da_push(&sources, ((Source){SV("src/signin.c"), SV("build/signin.o")}));
-    da_push(&sources, ((Source){SV("src/auth.c"), SV("build/auth.o")}));
+    // da_push(&sources, ((Source){SV("src/signin.c"), SV("build/signin.o")}));
+    // da_push(&sources, ((Source){SV("src/auth.c"), SV("build/auth.o")}));
 
     da_push(&sources,
-            ((Source){SV(EXTERNALS_DIR "/FdsJson/fds_json.c"), SV("build/fds_json.o")}));
+            ((Source){SV(EXTERNALS_CROSSPLATFORM "/FdsJson/fds_json.c"), SV("build/fds_json.o")}));
 #ifdef _WIN32
     da_push(&sources,
             ((Source){SV("src/platforms/win32/win.c"), SV("build/win.o")}));
@@ -579,19 +580,18 @@ int main(int argc, char **argv)
     da_push(&headers, SV("src/headers/theme.h"));
     da_push(&headers, SV("src/headers/views.h"));
     da_push(&headers, SV("src/headers/widgets.h"));
-    da_push(&headers, SV("src/headers/news.h"));
+    // da_push(&headers, SV("src/headers/news.h"));
     da_push(&headers, SV("src/headers/settings.h"));
     da_push(&headers, SV("src/headers/folder_picker.h"));
-    da_push(&headers, SV("src/headers/updater.h"));
+    // da_push(&headers, SV("src/headers/updater.h"));
     da_push(&headers, SV("src/headers/files.h"));
-    da_push(&headers, SV("src/headers/sha1.h"));
     da_push(&headers, SV("src/headers/pack.h"));
     da_push(&headers, SV("src/headers/task.h"));
     da_push(&headers, SV("src/headers/download.h"));
     da_push(&headers, SV("src/headers/minecraft.h"));
     da_push(&headers, SV("src/headers/game.h"));
-    da_push(&headers, SV("src/headers/signin.h"));
-    da_push(&headers, SV("src/headers/auth.h"));
+    // da_push(&headers, SV("src/headers/signin.h"));
+    // da_push(&headers, SV("src/headers/auth.h"));
     da_push(&headers, SV("build/version.h"));
     da_push(&headers, SV("src/platforms/platform.h"));
     da_push(&headers, SV("src/pch.h"));
