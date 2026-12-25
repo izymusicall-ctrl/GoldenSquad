@@ -1,5 +1,5 @@
 /*
-    fds_ext_http.h — Кросплатформна HTTP/HTTPS обгортка для FDS.
+    fds_ext_http.h — Кросплатформна HTTP/HTTPS обгортка для FDS.   (v1.2.0)
 
     На Windows використовує нативний WinINet API.
     На Linux/macOS використовує libcurl.
@@ -57,8 +57,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
-
-#include "fds.h"
 
 #ifndef FDS_EXT_HTTP_DEF
     #define FDS_EXT_HTTP_DEF extern
