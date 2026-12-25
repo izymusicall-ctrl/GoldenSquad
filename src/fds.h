@@ -7,7 +7,7 @@
 //      This is my library with different useful features made only for my
 project.
 //
-//	Version: 0.3.7
+//	Version: 0.3.10
 //	Development rules: see FDS_MANIFEST.md.
 //
 //
@@ -152,9 +152,9 @@ extern "C"
         fprintf(stderr, "\n");                                                \
     } while (0)
 
-#define FDS_UNIMPLEMENTED() fds_log(FFATAL, "unimplemented: %s", __func__)
+#define FDS_UNIMPLEMENTED() fds_panic("unimplemented: %s", __func__)
 #define FDS_UNREACHABLE() \
-    fds_log(FFATAL, "unreachable reached: %s:%d", __FILE__, __LINE__)
+    fds_panic("unreachable reached: %s:%d", __FILE__, __LINE__)
 
 #define fds_unused(e) (void)(e)
 
@@ -244,8 +244,19 @@ extern "C"
 #define sa_init(sa, ...) sa_init_from_strings((sa), __VA_ARGS__, NULL)
 #define sa_pushm(sa, ...) sa_push_many_impl((sa), __VA_ARGS__, NULL)
 
-#define SA_FOREACH(sa, it) \
-    for (char **it = (sa)->data; it != (sa)->data + (sa)->size; ++it)
+/* Safe for zero-initialized and capacity-zero StringArray values. The array
+ * expression is evaluated once, and no pointer arithmetic is performed when
+ * data is NULL. __COUNTER__ gives nested/adjacent loops independent locals. */
+#define FDS_SA_FOREACH_IMPL(sa, it, n)                                             \
+    for (__typeof__(sa) FDS_CAT(_fds_sa_foreach_, n) = (sa);                       \
+         FDS_CAT(_fds_sa_foreach_, n) != NULL;                                     \
+         FDS_CAT(_fds_sa_foreach_, n) = NULL)                                      \
+        for (char **it = FDS_CAT(_fds_sa_foreach_, n)->data;                       \
+             it != NULL &&                                                         \
+             it < FDS_CAT(_fds_sa_foreach_, n)->data +                             \
+                      FDS_CAT(_fds_sa_foreach_, n)->size;                          \
+             ++it)
+#define SA_FOREACH(sa, it) FDS_SA_FOREACH_IMPL(sa, it, __COUNTER__)
 
 // Macro for logging
 #define fds_log(level, ...) \
@@ -754,6 +765,38 @@ extern "C"
         bool is_valid;
     } FdsFile;
 
+    //=======================================================
+    //                      Lock File
+    //=======================================================
+    typedef enum
+    {
+        FDS_LOCK_OK = 0,
+        FDS_LOCK_BUSY = 1,
+        FDS_LOCK_ERROR = -1
+    } FdsLockResult;
+
+    // Initialize with zero: FdsLockFile lock = zero. Do not copy an open lock.
+    typedef struct
+    {
+#ifdef _WIN32
+        void *handle;
+        /* LockFileEx and UnlockFileEx must use the same OVERLAPPED state. */
+        u64 overlapped_storage[4];
+#else
+        s32 fd;
+#endif
+        bool is_open;
+        bool locked;
+    } FdsLockFile;
+
+#define FDS_LOCK_FILE_INIT {0}
+
+    // The lock file is persistent and is never unlinked by unlock.
+    FdsLockResult fds_lock_file_try_lock(FdsLockFile *lock, const char *path);
+    bool fds_lock_file_lock(FdsLockFile *lock, const char *path);
+    bool fds_lock_file_unlock(FdsLockFile *lock);
+    bool fds_lock_file_is_locked(const FdsLockFile *lock);
+
     //=================================================================================================================================
     //                                          Functions declaration
     //=================================================================================================================================
@@ -893,6 +936,21 @@ extern "C"
                       const char *func, const char *fmt, ...);
     void fds_log_set_level(fds_log_level level);
     bool fds_log_set_file(const char *path);
+
+    // Panic handling. The handler receives a transient formatted message.
+    // Returning from the handler does not resume execution: fds_panic aborts.
+    // Tests may escape deliberately (e.g. longjmp); production handlers should
+    // save diagnostics/show UI and return so the process terminates.
+    typedef void (*FdsPanicHandler)(const char *message, void *user_data);
+    void fds_panic_set_handler(FdsPanicHandler handler, void *user_data);
+    void fds_panic_reset_handler(void);
+    void fds_panic(const char *fmt, ...) FDS_PRINTF_FMT(1, 2)
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((noreturn));
+#else
+        ;
+#endif
+
     // Logging functions End
     // ================================================================================================================
 
@@ -1434,6 +1492,8 @@ extern "C"
     SV sv_chop_right(SV *sv, usize n);
     SV sv_chop_left(SV *sv, usize n);
 
+    /* Copies at most buf_size - 1 bytes and NUL-terminates the destination.
+     * A NULL destination or zero-sized buffer is a no-op. */
     void fds_copy_sv(SV sv, char *buf, usize buf_size);
 
     bool is_integer(SV sv);
@@ -1517,6 +1577,17 @@ extern "C"
     s32 fds_file_append_sv(const char *filepath, SV content);
     s32 fds_file_append_sb(const char *filepath, const SB *sb);
     s32 fds_file_write_sb(const char *filepath, const SB *sb);
+    /*
+     * Extract the final extension from a path-like SV.
+     * Returns 0 on success, 1 for invalid arguments or embedded NUL bytes.
+     * `out_ext` is a non-owning view into `filepath` and includes the leading
+     * dot (for example, ".txt"). A file with no extension succeeds with an
+     * empty SV. A leading dot alone (".profile") is not an extension; in
+     * "archive.tar.gz", the extension is ".gz". The special basename
+     * components "." and ".." have no extension. Both slash styles delimit
+     * path components on every platform.
+     * On failure, `out_ext` is left unchanged.
+     */
     s32 fds_path_extension(SV filepath, SV *out_ext);
     s32 fds_rename(const char *oldpath, const char *newpath);
     s32 fds_file_delete(const char *filepath);
@@ -1652,7 +1723,7 @@ extern "C"
     bool fds_append_pipe_data(char **buffer, usize *len, usize *cap,
                               const char *chunk, usize chunk_size);
 
-    // Returns a shell-escaped command string owned by FDS; release with fds_free().
+    // Returns a platform-specific command line for FDS process APIs; release with fds_free().
     char *fds_cmd_render(const FdsCmd *cmd);
 
     fds_cmd_result fds_cmd_run_sa(const FdsCmd *cmd);
@@ -2557,6 +2628,220 @@ typedef struct
     // automatically at the end of every thread started by fds_thread_create.
     void fds_allocator_thread_cleanup(void);
 
+    //=======================================================
+    //                 FdsChan (bounded channel)
+    //=======================================================
+    // Thread-safe FIFO ring buffer for fixed-size values. Uses malloc/free so
+    // any thread may send/receive; destroy only after all users have stopped.
+    typedef struct
+    {
+        u8 *buf;
+        usize elem_size;
+        usize capacity;
+        usize head;
+        usize tail;
+        usize count;
+        bool closed;
+        FdsMutex mtx;
+        FdsCond not_empty;
+        FdsCond not_full;
+    } FdsChan;
+
+#define FDS_CHAN_INIT {0}
+
+    // Initialize a zero-initialized channel once; destroy it before reusing it.
+    bool fds_chan_init(FdsChan *ch, usize elem_size, usize capacity);
+    void fds_chan_destroy(FdsChan *ch);
+    void fds_chan_close(FdsChan *ch);
+    bool fds_chan_is_closed(FdsChan *ch);
+    usize fds_chan_len(FdsChan *ch);
+    // A closed channel rejects sends; receives drain queued elements first.
+    bool fds_chan_send(FdsChan *ch, const void *elem);
+    bool fds_chan_recv(FdsChan *ch, void *out_elem);
+    bool fds_chan_try_send(FdsChan *ch, const void *elem);
+    bool fds_chan_try_recv(FdsChan *ch, void *out_elem);
+    // Timed calls use a monotonic deadline. A zero timeout is a nonblocking attempt.
+    bool fds_chan_timed_send(FdsChan *ch, const void *elem, u32 timeout_ms);
+    bool fds_chan_timed_recv(FdsChan *ch, void *out_elem, u32 timeout_ms);
+
+    //=======================================================
+    //                    FdsThreadPool
+    //=======================================================
+    typedef void (*FdsJobFn)(void *arg);
+    typedef struct FdsJobNode
+    {
+        FdsJobFn fn;
+        void *arg;
+        struct FdsJobNode *next;
+    } FdsJobNode;
+
+    typedef struct
+    {
+        FdsThread *workers;
+        usize worker_count;
+        FdsJobNode *head;
+        FdsJobNode *tail;
+        usize pending; // queued jobs; excludes jobs currently running
+        usize active;
+        bool stopping;
+        FdsMutex mtx;
+        FdsCond has_job;
+        FdsCond all_idle;
+    } FdsThreadPool;
+
+#define FDS_TPOOL_INIT {0}
+    // Initialize a zero-initialized pool once; destroy it before reusing it.
+    // worker_count == 0 selects fds_cpu_count(). Queue is unbounded.
+    bool fds_tpool_init(FdsThreadPool *pool, usize worker_count);
+    bool fds_tpool_submit(FdsThreadPool *pool, FdsJobFn fn, void *arg);
+    void fds_tpool_wait(FdsThreadPool *pool);
+    usize fds_tpool_pending(FdsThreadPool *pool);
+    // Drains queued jobs and joins workers. No concurrent API calls may remain
+    // when destroy starts; do not call wait/destroy from a worker callback.
+    void fds_tpool_destroy(FdsThreadPool *pool);
+
+    //=======================================================
+    //          String-to-Any Hash Map (SM_FIELDS / sm_*)
+    //=======================================================
+    // Open-addressing map with owned, byte-length keys and typed values.
+    // Map objects must be zero-initialized before sm_init()/sm_init_a().
+    enum { FDS_SM_EMPTY = 0, FDS_SM_USED = 1, FDS_SM_TOMB = 2 };
+
+#define SM_FIELDS(ValType)       \
+    struct {                     \
+        char *key;               \
+        usize key_len;           \
+        u64 hash;                \
+        u8 state;                \
+        ValType value;           \
+    } *items;                    \
+    usize count;                 \
+    usize tombstones;            \
+    usize capacity;              \
+    fds_allocator *allocator;    \
+    u64 seed
+
+    bool _fds_sm_init(void **items, usize *count, usize *tombstones,
+                      usize *capacity, fds_allocator **allocator, u64 *seed,
+                      usize stride, usize key_off, usize key_len_off,
+                      usize hash_off, usize state_off, usize initial_capacity,
+                      fds_allocator *alloc);
+    void _fds_sm_free(void **items, usize *count, usize *tombstones,
+                      usize *capacity, fds_allocator *allocator,
+                      usize stride, usize key_off, usize state_off);
+    void _fds_sm_clear(void *items, usize *count, usize *tombstones,
+                       usize capacity, fds_allocator *allocator,
+                       usize stride, usize key_off, usize state_off);
+    bool _fds_sm_put(void **items, usize *count, usize *tombstones,
+                     usize *capacity, fds_allocator **allocator, u64 *seed,
+                     usize stride, usize key_off, usize key_len_off,
+                     usize hash_off, usize state_off, usize value_off,
+                     SV key, const void *value, usize value_size);
+    void *_fds_sm_get(void *items, usize capacity, u64 seed,
+                      usize stride, usize key_off, usize key_len_off,
+                      usize hash_off, usize state_off, usize value_off,
+                      SV key);
+    bool _fds_sm_del(void *items, usize *count, usize *tombstones,
+                     usize capacity, u64 seed, fds_allocator *allocator,
+                     usize stride, usize key_off, usize key_len_off,
+                     usize hash_off, usize state_off, SV key);
+
+#define _FDS_SM_OFF(m, field) offsetof(__typeof__(*(m)->items), field)
+#define sm_init_a(m, initial_cap, alloc_arg)                                      \
+    ({                                                                            \
+        __typeof__(m) _sm = (m);                                                  \
+        bool _ok = false;                                                         \
+        if (_sm)                                                                  \
+            _ok = _fds_sm_init((void **)&_sm->items, &_sm->count,                 \
+                               &_sm->tombstones, &_sm->capacity,                 \
+                               &_sm->allocator, &_sm->seed,                      \
+                               sizeof(*_sm->items), _FDS_SM_OFF(_sm, key),        \
+                               _FDS_SM_OFF(_sm, key_len),                        \
+                               _FDS_SM_OFF(_sm, hash), _FDS_SM_OFF(_sm, state),  \
+                               (usize)(initial_cap), (alloc_arg));                \
+        _ok;                                                                      \
+    })
+#define sm_init(m, initial_cap) sm_init_a((m), (initial_cap), fds_allocator_current())
+#define sm_free(m)                                                                 \
+    do {                                                                          \
+        __typeof__(m) _sm = (m);                                                  \
+        if (_sm) {                                                               \
+            _fds_sm_free((void **)&_sm->items, &_sm->count,                      \
+                         &_sm->tombstones, &_sm->capacity, _sm->allocator,       \
+                         sizeof(*_sm->items), _FDS_SM_OFF(_sm, key),             \
+                         _FDS_SM_OFF(_sm, state));                               \
+            _sm->allocator = NULL;                                               \
+            _sm->seed = 0;                                                       \
+        }                                                                         \
+    } while (0)
+#define sm_clear(m)                                                                \
+    do {                                                                          \
+        __typeof__(m) _sm = (m);                                                  \
+        if (_sm) _fds_sm_clear(_sm->items, &_sm->count, &_sm->tombstones,         \
+                               _sm->capacity, _sm->allocator,                     \
+                               sizeof(*_sm->items), _FDS_SM_OFF(_sm, key),       \
+                               _FDS_SM_OFF(_sm, state));                         \
+    } while (0)
+#define sm_put_sv(m, key_sv, val)                                                  \
+    ({                                                                            \
+        __typeof__(m) _sm = (m);                                                  \
+        bool _ok = false;                                                         \
+        SV _key = (key_sv);                                                      \
+        if (_sm) {                                                               \
+            __typeof__(_sm->items->value) _value = (val);                        \
+            _ok = _fds_sm_put((void **)&_sm->items, &_sm->count,                 \
+                              &_sm->tombstones, &_sm->capacity,                  \
+                              &_sm->allocator, &_sm->seed,                       \
+                              sizeof(*_sm->items), _FDS_SM_OFF(_sm, key),        \
+                              _FDS_SM_OFF(_sm, key_len),                         \
+                              _FDS_SM_OFF(_sm, hash), _FDS_SM_OFF(_sm, state),  \
+                              _FDS_SM_OFF(_sm, value), _key,                     \
+                              &_value, sizeof(_value));                         \
+        }                                                                        \
+        _ok;                                                                      \
+    })
+#define sm_put(m, key_cstr, val) sm_put_sv((m), sv_from_cstr(key_cstr), (val))
+#define sm_get_sv(m, key_sv)                                                       \
+    ({                                                                            \
+        __typeof__(m) _sm = (m);                                                  \
+        __typeof__(&_sm->items->value) _result = NULL;                           \
+        SV _key = (key_sv);                                                      \
+        if (_sm && _sm->items)                                                   \
+            _result = (__typeof__(_result))_fds_sm_get(                          \
+                _sm->items, _sm->capacity, _sm->seed, sizeof(*_sm->items),        \
+                _FDS_SM_OFF(_sm, key), _FDS_SM_OFF(_sm, key_len),                \
+                _FDS_SM_OFF(_sm, hash), _FDS_SM_OFF(_sm, state),                 \
+                _FDS_SM_OFF(_sm, value), _key);                                  \
+        _result;                                                                 \
+    })
+#define sm_get(m, key_cstr) sm_get_sv((m), sv_from_cstr(key_cstr))
+#define sm_has_sv(m, key_sv) (sm_get_sv((m), (key_sv)) != NULL)
+#define sm_has(m, key_cstr) (sm_get((m), (key_cstr)) != NULL)
+#define sm_del_sv(m, key_sv)                                                       \
+    ({                                                                            \
+        __typeof__(m) _sm = (m);                                                  \
+        bool _deleted = false;                                                   \
+        SV _key = (key_sv);                                                      \
+        if (_sm) _deleted = _fds_sm_del(                                          \
+            _sm->items, &_sm->count, &_sm->tombstones, _sm->capacity,            \
+            _sm->seed, _sm->allocator, sizeof(*_sm->items),                     \
+            _FDS_SM_OFF(_sm, key), _FDS_SM_OFF(_sm, key_len),                    \
+            _FDS_SM_OFF(_sm, hash), _FDS_SM_OFF(_sm, state), _key);              \
+        _deleted;                                                                \
+    })
+#define sm_del(m, key_cstr) sm_del_sv((m), sv_from_cstr(key_cstr))
+#define _FDS_SM_FOREACH(m, it, line)                                               \
+    for (__typeof__(m) FDS_CAT(_fds_sm_map_, line) = (m);                        \
+         FDS_CAT(_fds_sm_map_, line) != NULL;                                    \
+         FDS_CAT(_fds_sm_map_, line) = NULL)                                     \
+        for (__typeof__(FDS_CAT(_fds_sm_map_, line)->items) it =                 \
+                 FDS_CAT(_fds_sm_map_, line)->items;                             \
+             it != NULL && it < FDS_CAT(_fds_sm_map_, line)->items +             \
+                                FDS_CAT(_fds_sm_map_, line)->capacity;           \
+             ++it)                                                               \
+            if (it->state == FDS_SM_USED)
+#define sm_foreach(m, it) _FDS_SM_FOREACH((m), it, __LINE__)
+
     s32 fds_user_main(StringArray args);
 
 // Start of implementation!!!
@@ -2603,6 +2888,7 @@ typedef struct
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/file.h>
 #endif
 
 
@@ -5962,8 +6248,17 @@ typedef struct
 
     void fds_copy_sv(SV sv, char *buf, usize buf_size)
     {
+        if (!buf || buf_size == 0)
+            return;
 
-        usize n = sv.count < buf_size - 1 ? sv.count : buf_size - 1;
+        if (sv.count > 0 && !sv.data)
+        {
+            buf[0] = '\0';
+            return;
+        }
+
+        usize max_copy = buf_size - 1;
+        usize n = sv.count < max_copy ? sv.count : max_copy;
         if (n > 0)
         {
             memcpy(buf, sv.data, n);
@@ -6002,8 +6297,11 @@ typedef struct
 
     SV sv_trim_left_ext(SV sv)
     {
+        if (sv.count == 0 || !sv.data)
+            return sv_new();
+
         usize i = 0;
-        while (i < sv.count && isspace(sv.data[i]))
+        while (i < sv.count && isspace((unsigned char)sv.data[i]))
         {
             i += 1;
         }
@@ -6013,8 +6311,12 @@ typedef struct
 
     SV sv_trim_right_ext(SV sv)
     {
+        if (sv.count == 0 || !sv.data)
+            return sv_new();
+
         usize i = 0;
-        while (i < sv.count && isspace(sv.data[sv.count - 1 - i]))
+        while (i < sv.count &&
+               isspace((unsigned char)sv.data[sv.count - 1 - i]))
         {
             i += 1;
         }
@@ -9409,7 +9711,7 @@ typedef struct
                     return FLAG_PARSE_HELP;
                 }
 
-                SV name_sv, value_sv = sv_new();
+                SV name_sv, value_sv;
                 usize eq_pos = sv_find_char(rest, '=');
                 if (eq_pos != SV_NPOS)
                 {
@@ -11670,7 +11972,7 @@ typedef struct
         for (usize i = 0; i < config->count; ++i)
         {
             SV name = config->items[i].name;
-            SV child = sv_new();
+            SV child;
             if (!pref.count)
             {
                 usize dot = sv_find_char(name, '.');
@@ -12233,6 +12535,43 @@ typedef struct
         if (!filepath || !sb)
             return 1;
         return fds_file_append_sv(filepath, sb_to_sv(sb));
+    }
+
+    s32 fds_path_extension(SV filepath, SV *out_ext)
+    {
+        if (!out_ext || !filepath.data || filepath.count == 0 ||
+            memchr(filepath.data, '\0', filepath.count) != NULL)
+            return 1;
+
+        usize basename_start = 0;
+        for (usize i = 0; i < filepath.count; ++i)
+        {
+            if (filepath.data[i] == '/' || filepath.data[i] == '\\')
+                basename_start = i + 1;
+        }
+
+        usize basename_len = filepath.count - basename_start;
+        bool is_dot_component =
+            (basename_len == 1 && filepath.data[basename_start] == '.') ||
+            (basename_len == 2 && filepath.data[basename_start] == '.' &&
+             filepath.data[basename_start + 1] == '.');
+
+        usize dot = SV_NPOS;
+        if (!is_dot_component)
+        {
+            for (usize i = basename_start; i < filepath.count; ++i)
+            {
+                if (filepath.data[i] == '.')
+                    dot = i;
+            }
+        }
+
+        SV result = sv_new();
+        if (dot != SV_NPOS && dot > basename_start)
+            result = sv_from_parts(filepath.data + dot, filepath.count - dot);
+
+        *out_ext = result;
+        return 0;
     }
     // Reads file metadata without losing sub-second timestamp precision.
     s32 fds_file_stat(const char *path, FdsFileInfo *out_info)
@@ -16969,6 +17308,11 @@ typedef struct
 
     static bool fds_path_from_owned(FdsPath *out, char *str)
     {
+        if (!out)
+        {
+            FDS_FREE(str);
+            return false;
+        }
         memset(out, 0, sizeof(*out));
         if (!str)
             return false;
@@ -16979,18 +17323,26 @@ typedef struct
 
     bool fds_path_user_home(FdsPath *out)
     {
+        if (!out)
+            return false;
         return fds_path_from_owned(out, fds_get_user_home());
     }
     bool fds_path_user_config_dir(FdsPath *out)
     {
+        if (!out)
+            return false;
         return fds_path_from_owned(out, fds_get_user_config_dir());
     }
     bool fds_path_user_cache_dir(FdsPath *out)
     {
+        if (!out)
+            return false;
         return fds_path_from_owned(out, fds_get_user_cache_dir());
     }
     bool fds_path_temp_dir(FdsPath *out)
     {
+        if (!out)
+            return false;
         return fds_path_from_owned(out, fds_get_temp_dir());
     }
 
@@ -18257,6 +18609,8 @@ typedef struct
         case FDS_FMT_LEN_J: return (s64)va_arg(*ap, intmax_t);
         case FDS_FMT_LEN_Z: return (s64)va_arg(*ap, isize);
         case FDS_FMT_LEN_T: return (s64)va_arg(*ap, ptrdiff_t);
+        case FDS_FMT_LEN_NONE:
+        case FDS_FMT_LEN_CAP_L:
         default: return (s64)va_arg(*ap, int);
         }
     }
@@ -18282,6 +18636,8 @@ typedef struct
         case FDS_FMT_LEN_J: return (u64)va_arg(*ap, uintmax_t);
         case FDS_FMT_LEN_Z: return (u64)va_arg(*ap, usize);
         case FDS_FMT_LEN_T: return (u64)(usize)va_arg(*ap, ptrdiff_t);
+        case FDS_FMT_LEN_NONE:
+        case FDS_FMT_LEN_CAP_L:
         default: return (u64)va_arg(*ap, unsigned int);
         }
     }
@@ -18819,6 +19175,8 @@ typedef struct
                 case FDS_FMT_LEN_J: *va_arg(args, intmax_t *) = (intmax_t)written; break;
                 case FDS_FMT_LEN_Z: *va_arg(args, isize *) = (isize)written; break;
                 case FDS_FMT_LEN_T: *va_arg(args, ptrdiff_t *) = (ptrdiff_t)written; break;
+                case FDS_FMT_LEN_NONE:
+                case FDS_FMT_LEN_CAP_L:
                 default: *va_arg(args, int *) = (int)written; break;
                 }
                 break;
@@ -19256,6 +19614,803 @@ typedef struct
         }
         sb_free(&sb);
         return total > (usize)INT32_MAX ? INT32_MAX : (s32)total;
+    }
+
+
+
+    //=======================================================
+    //                    FdsPanic implementation
+    //=======================================================
+    static volatile s32 fds_g_panic_config_lock = 0;
+    static FdsPanicHandler fds_g_panic_handler = NULL;
+    static void *fds_g_panic_user_data = NULL;
+
+    static void fds_panic_config_lock(void)
+    {
+        while (__atomic_exchange_n(&fds_g_panic_config_lock, 1, __ATOMIC_ACQUIRE))
+        {
+            /* Configuration updates are tiny; avoid taking FDS locks here. */
+        }
+    }
+
+    static void fds_panic_config_unlock(void)
+    {
+        __atomic_store_n(&fds_g_panic_config_lock, 0, __ATOMIC_RELEASE);
+    }
+
+    void fds_panic_set_handler(FdsPanicHandler handler, void *user_data)
+    {
+        fds_panic_config_lock();
+        fds_g_panic_handler = handler;
+        fds_g_panic_user_data = handler ? user_data : NULL;
+        fds_panic_config_unlock();
+    }
+
+    void fds_panic_reset_handler(void)
+    {
+        fds_panic_set_handler(NULL, NULL);
+    }
+
+    void fds_panic(const char *fmt, ...)
+    {
+        char message[2048];
+        message[0] = '\0';
+        if (fmt)
+        {
+            va_list args;
+            va_start(args, fmt);
+            int n = vsnprintf(message, sizeof(message), fmt, args);
+            va_end(args);
+            if (n < 0)
+                snprintf(message, sizeof(message), "%s", "formatting panic message failed");
+            message[sizeof(message) - 1] = '\0';
+        }
+        else
+        {
+            snprintf(message, sizeof(message), "%s", "(null panic format)");
+        }
+
+        fprintf(stderr, "[FDS PANIC] %s\n", message);
+        fflush(stderr);
+
+        FdsPanicHandler handler;
+        void *user_data;
+        fds_panic_config_lock();
+        handler = fds_g_panic_handler;
+        user_data = fds_g_panic_user_data;
+        fds_panic_config_unlock();
+
+        if (handler)
+            handler(message, user_data);
+        abort();
+    }
+
+    //=======================================================
+    //                    Lock File implementation
+    //=======================================================
+    static bool fds_lock_file_acquire_impl(FdsLockFile *lock, const char *path,
+                                           bool blocking, FdsLockResult *out_res)
+    {
+        if (out_res)
+            *out_res = FDS_LOCK_ERROR;
+        if (!lock || !path || path[0] == '\0')
+        {
+            fds_log(FERROR, "fds_lock_file: invalid arguments");
+            return false;
+        }
+        if (lock->is_open || lock->locked)
+        {
+            fds_log(FERROR, "fds_lock_file: lock object is already in use");
+            return false;
+        }
+
+#ifdef _WIN32
+        GrowingArena *arena = fds_internal_arena_get();
+        if (!arena)
+            return false;
+        GrowingArenaMark mark = growing_arena_mark(arena);
+        wchar_t *wpath = fds_internal_utf8_to_utf16(path);
+        if (!wpath)
+        {
+            growing_arena_restore(arena, mark);
+            fds_log(FERROR, "fds_lock_file: failed to convert path to UTF-16");
+            return false;
+        }
+        HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        growing_arena_restore(arena, mark);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            fds_log(FERROR, "fds_lock_file: CreateFileW failed for '%s' (err=%lu)",
+                    path, (unsigned long)GetLastError());
+            return false;
+        }
+        OVERLAPPED *ov = (OVERLAPPED *)lock->overlapped_storage;
+        memset(ov, 0, sizeof(*ov));
+        DWORD flags = LOCKFILE_EXCLUSIVE_LOCK |
+                      (blocking ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+        if (!LockFileEx(h, flags, 0, 1, 0, ov))
+        {
+            DWORD err = GetLastError();
+            CloseHandle(h);
+            if (!blocking && err == ERROR_LOCK_VIOLATION)
+            {
+                if (out_res) *out_res = FDS_LOCK_BUSY;
+                return false;
+            }
+            fds_log(FERROR, "fds_lock_file: LockFileEx failed for '%s' (err=%lu)",
+                    path, (unsigned long)err);
+            return false;
+        }
+        lock->handle = (void *)h;
+#else
+        int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+        if (fd < 0)
+        {
+            fds_log(FERROR, "fds_lock_file: open '%s' failed: %s", path, strerror(errno));
+            return false;
+        }
+        int op = LOCK_EX | (blocking ? 0 : LOCK_NB);
+        int rc;
+        do { rc = flock(fd, op); } while (rc != 0 && errno == EINTR);
+        if (rc != 0)
+        {
+            int err = errno;
+            close(fd);
+            if (!blocking && (err == EWOULDBLOCK || err == EAGAIN))
+            {
+                if (out_res) *out_res = FDS_LOCK_BUSY;
+                return false;
+            }
+            fds_log(FERROR, "fds_lock_file: flock '%s' failed: %s", path, strerror(err));
+            return false;
+        }
+        lock->fd = (s32)fd;
+#endif
+        lock->is_open = true;
+        lock->locked = true;
+        if (out_res)
+            *out_res = FDS_LOCK_OK;
+        return true;
+    }
+
+    FdsLockResult fds_lock_file_try_lock(FdsLockFile *lock, const char *path)
+    {
+        FdsLockResult result = FDS_LOCK_ERROR;
+        (void)fds_lock_file_acquire_impl(lock, path, false, &result);
+        return result;
+    }
+
+    bool fds_lock_file_lock(FdsLockFile *lock, const char *path)
+    {
+        return fds_lock_file_acquire_impl(lock, path, true, NULL);
+    }
+
+    bool fds_lock_file_unlock(FdsLockFile *lock)
+    {
+        if (!lock)
+            return false;
+        if (!lock->is_open)
+        {
+            lock->locked = false;
+#ifdef _WIN32
+            lock->handle = NULL;
+#else
+            lock->fd = -1;
+#endif
+            return true;
+        }
+        bool ok = true;
+#ifdef _WIN32
+        HANDLE h = (HANDLE)lock->handle;
+        if (lock->locked)
+        {
+            OVERLAPPED *ov = (OVERLAPPED *)lock->overlapped_storage;
+            if (!UnlockFileEx(h, 0, 1, 0, ov))
+            {
+                fds_log(FERROR, "fds_lock_file: UnlockFileEx failed (err=%lu)",
+                        (unsigned long)GetLastError());
+                ok = false;
+            }
+        }
+        if (!CloseHandle(h))
+        {
+            fds_log(FERROR, "fds_lock_file: CloseHandle failed (err=%lu)",
+                    (unsigned long)GetLastError());
+            ok = false;
+        }
+        lock->handle = NULL;
+        memset(lock->overlapped_storage, 0, sizeof(lock->overlapped_storage));
+#else
+        if (lock->locked)
+        {
+            int rc;
+            do { rc = flock(lock->fd, LOCK_UN); } while (rc != 0 && errno == EINTR);
+            if (rc != 0)
+            {
+                fds_log(FERROR, "fds_lock_file: unlock failed: %s", strerror(errno));
+                ok = false;
+            }
+        }
+        if (close(lock->fd) != 0)
+        {
+            fds_log(FERROR, "fds_lock_file: close failed: %s", strerror(errno));
+            ok = false;
+        }
+        lock->fd = -1;
+#endif
+        lock->is_open = false;
+        lock->locked = false;
+        return ok;
+    }
+
+    bool fds_lock_file_is_locked(const FdsLockFile *lock)
+    {
+        return lock && lock->is_open && lock->locked;
+    }
+
+    //=======================================================
+    //                    FdsChan implementation
+    //=======================================================
+    bool fds_chan_init(FdsChan *ch, usize elem_size, usize capacity)
+    {
+        if (!ch || ch->buf || elem_size == 0 || capacity == 0 ||
+            capacity > SIZE_MAX / elem_size)
+            return false;
+        *ch = (FdsChan)zero;
+        ch->buf = (u8 *)malloc(elem_size * capacity);
+        if (!ch->buf)
+            return false;
+        ch->elem_size = elem_size;
+        ch->capacity = capacity;
+        fds_mutex_init(&ch->mtx);
+        fds_cond_init(&ch->not_empty);
+        fds_cond_init(&ch->not_full);
+        return true;
+    }
+
+    void fds_chan_destroy(FdsChan *ch)
+    {
+        if (!ch)
+            return;
+        if (ch->buf)
+        {
+            // Caller must have joined all threads that could be in channel APIs.
+            fds_chan_close(ch);
+            fds_cond_destroy(&ch->not_empty);
+            fds_cond_destroy(&ch->not_full);
+            fds_mutex_destroy(&ch->mtx);
+            free(ch->buf);
+        }
+        *ch = (FdsChan)zero;
+    }
+
+    void fds_chan_close(FdsChan *ch)
+    {
+        if (!ch || !ch->buf) return;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        ch->closed = true;
+        fds_cond_broadcast(&ch->not_empty);
+        fds_cond_broadcast(&ch->not_full);
+    }
+
+    bool fds_chan_is_closed(FdsChan *ch)
+    {
+        if (!ch || !ch->buf) return true;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        return ch->closed;
+    }
+
+    usize fds_chan_len(FdsChan *ch)
+    {
+        if (!ch || !ch->buf) return 0;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        return ch->count;
+    }
+
+    bool fds_chan_send(FdsChan *ch, const void *elem)
+    {
+        if (!ch || !ch->buf || !elem) return false;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        while (!ch->closed && ch->count == ch->capacity)
+            fds_cond_wait(&ch->not_full, &ch->mtx);
+        if (ch->closed) return false;
+        memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
+        ch->tail = (ch->tail + 1) % ch->capacity;
+        ch->count++;
+        fds_cond_signal(&ch->not_empty);
+        return true;
+    }
+
+    bool fds_chan_recv(FdsChan *ch, void *out_elem)
+    {
+        if (!ch || !ch->buf || !out_elem) return false;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        while (!ch->closed && ch->count == 0)
+            fds_cond_wait(&ch->not_empty, &ch->mtx);
+        if (ch->count == 0) return false;
+        memcpy(out_elem, ch->buf + ch->head * ch->elem_size, ch->elem_size);
+        ch->head = (ch->head + 1) % ch->capacity;
+        ch->count--;
+        fds_cond_signal(&ch->not_full);
+        return true;
+    }
+
+    bool fds_chan_try_send(FdsChan *ch, const void *elem)
+    {
+        if (!ch || !ch->buf || !elem) return false;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        if (ch->closed || ch->count == ch->capacity) return false;
+        memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
+        ch->tail = (ch->tail + 1) % ch->capacity;
+        ch->count++;
+        fds_cond_signal(&ch->not_empty);
+        return true;
+    }
+
+    bool fds_chan_try_recv(FdsChan *ch, void *out_elem)
+    {
+        if (!ch || !ch->buf || !out_elem) return false;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        if (ch->count == 0) return false;
+        memcpy(out_elem, ch->buf + ch->head * ch->elem_size, ch->elem_size);
+        ch->head = (ch->head + 1) % ch->capacity;
+        ch->count--;
+        fds_cond_signal(&ch->not_full);
+        return true;
+    }
+
+    bool fds_chan_timed_send(FdsChan *ch, const void *elem, u32 timeout_ms)
+    {
+        if (!ch || !ch->buf || !elem) return false;
+        f64 deadline = fds_time_now() + (f64)timeout_ms / 1000.0;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        while (!ch->closed && ch->count == ch->capacity)
+        {
+            f64 left = deadline - fds_time_now();
+            if (left <= 0.0) return false;
+            u32 wait_ms = (u32)(left * 1000.0);
+            if (wait_ms == 0) wait_ms = 1;
+            (void)fds_cond_timedwait(&ch->not_full, &ch->mtx, wait_ms);
+        }
+        if (ch->closed) return false;
+        memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
+        ch->tail = (ch->tail + 1) % ch->capacity;
+        ch->count++;
+        fds_cond_signal(&ch->not_empty);
+        return true;
+    }
+
+    bool fds_chan_timed_recv(FdsChan *ch, void *out_elem, u32 timeout_ms)
+    {
+        if (!ch || !ch->buf || !out_elem) return false;
+        f64 deadline = fds_time_now() + (f64)timeout_ms / 1000.0;
+        FDS_LOCK_SCOPE(&ch->mtx);
+        while (!ch->closed && ch->count == 0)
+        {
+            f64 left = deadline - fds_time_now();
+            if (left <= 0.0) return false;
+            u32 wait_ms = (u32)(left * 1000.0);
+            if (wait_ms == 0) wait_ms = 1;
+            (void)fds_cond_timedwait(&ch->not_empty, &ch->mtx, wait_ms);
+        }
+        if (ch->count == 0) return false;
+        memcpy(out_elem, ch->buf + ch->head * ch->elem_size, ch->elem_size);
+        ch->head = (ch->head + 1) % ch->capacity;
+        ch->count--;
+        fds_cond_signal(&ch->not_full);
+        return true;
+    }
+
+    //=======================================================
+    //                  FdsThreadPool implementation
+    //=======================================================
+    static s32 fds_tpool_worker(void *arg)
+    {
+        FdsThreadPool *pool = (FdsThreadPool *)arg;
+        for (;;)
+        {
+            fds_mutex_lock(&pool->mtx);
+            while (!pool->head && !pool->stopping)
+                fds_cond_wait(&pool->has_job, &pool->mtx);
+            if (!pool->head && pool->stopping)
+            {
+                fds_mutex_unlock(&pool->mtx);
+                return 0;
+            }
+            FdsJobNode *job = pool->head;
+            pool->head = job->next;
+            if (!pool->head) pool->tail = NULL;
+            pool->pending--;
+            pool->active++;
+            fds_mutex_unlock(&pool->mtx);
+
+            job->fn(job->arg);
+            free(job);
+
+            fds_mutex_lock(&pool->mtx);
+            pool->active--;
+            if (pool->pending == 0 && pool->active == 0)
+                fds_cond_broadcast(&pool->all_idle);
+            fds_mutex_unlock(&pool->mtx);
+        }
+    }
+
+    bool fds_tpool_init(FdsThreadPool *pool, usize worker_count)
+    {
+        if (!pool || pool->workers || pool->head || pool->tail ||
+            pool->worker_count || pool->pending || pool->active)
+            return false;
+        *pool = (FdsThreadPool)zero;
+        if (worker_count == 0)
+        {
+            s32 cpus = fds_cpu_count();
+            worker_count = cpus > 0 ? (usize)cpus : 1;
+        }
+        if (worker_count > SIZE_MAX / sizeof(FdsThread))
+            return false;
+        pool->workers = (FdsThread *)calloc(worker_count, sizeof(FdsThread));
+        if (!pool->workers) return false;
+        fds_mutex_init(&pool->mtx);
+        fds_cond_init(&pool->has_job);
+        fds_cond_init(&pool->all_idle);
+        for (usize i = 0; i < worker_count; ++i)
+        {
+            if (!fds_thread_create(&pool->workers[i], fds_tpool_worker, pool))
+            {
+                fds_mutex_lock(&pool->mtx);
+                pool->stopping = true;
+                fds_cond_broadcast(&pool->has_job);
+                fds_mutex_unlock(&pool->mtx);
+                for (usize j = 0; j < i; ++j)
+                    (void)fds_thread_join(&pool->workers[j], NULL);
+                fds_cond_destroy(&pool->has_job);
+                fds_cond_destroy(&pool->all_idle);
+                fds_mutex_destroy(&pool->mtx);
+                free(pool->workers);
+                *pool = (FdsThreadPool)zero;
+                return false;
+            }
+            pool->worker_count++;
+        }
+        return true;
+    }
+
+    bool fds_tpool_submit(FdsThreadPool *pool, FdsJobFn fn, void *arg)
+    {
+        if (!pool || !pool->workers || !fn) return false;
+        FdsJobNode *node = (FdsJobNode *)malloc(sizeof(*node));
+        if (!node) return false;
+        node->fn = fn;
+        node->arg = arg;
+        node->next = NULL;
+        FDS_LOCK_SCOPE(&pool->mtx);
+        if (pool->stopping)
+        {
+            free(node);
+            return false;
+        }
+        if (pool->tail) pool->tail->next = node;
+        else pool->head = node;
+        pool->tail = node;
+        pool->pending++;
+        fds_cond_signal(&pool->has_job);
+        return true;
+    }
+
+    void fds_tpool_wait(FdsThreadPool *pool)
+    {
+        if (!pool || !pool->workers) return;
+        FDS_LOCK_SCOPE(&pool->mtx);
+        while (pool->pending > 0 || pool->active > 0)
+            fds_cond_wait(&pool->all_idle, &pool->mtx);
+    }
+
+    usize fds_tpool_pending(FdsThreadPool *pool)
+    {
+        if (!pool || !pool->workers) return 0;
+        FDS_LOCK_SCOPE(&pool->mtx);
+        return pool->pending;
+    }
+
+    void fds_tpool_destroy(FdsThreadPool *pool)
+    {
+        if (!pool || !pool->workers) return;
+        fds_mutex_lock(&pool->mtx);
+        pool->stopping = true;
+        fds_cond_broadcast(&pool->has_job);
+        fds_mutex_unlock(&pool->mtx);
+        for (usize i = 0; i < pool->worker_count; ++i)
+            (void)fds_thread_join(&pool->workers[i], NULL);
+        fds_cond_destroy(&pool->has_job);
+        fds_cond_destroy(&pool->all_idle);
+        fds_mutex_destroy(&pool->mtx);
+        free(pool->workers);
+        *pool = (FdsThreadPool)zero;
+    }
+
+    //=======================================================
+    //             String-to-Any Hash Map helpers
+    //=======================================================
+    static bool fds_sm_valid_key(SV key)
+    {
+        /* sv_new()/sv_from_cstr("") use a non-NULL shared empty string. */
+        return key.data != NULL;
+    }
+
+    static u64 fds_sm_hash_key(SV key, u64 seed)
+    {
+        FdsHash hash;
+        if (!fds_hash_init(&hash, FDS_HASH_XXH3_64, seed))
+            return 0;
+        return fds_hash_sv(&hash, key);
+    }
+
+    static isize fds_sm_find_slot(const void *items, usize stride,
+                                  usize key_off, usize key_len_off,
+                                  usize hash_off, usize state_off,
+                                  usize capacity, SV key, u64 hash,
+                                  bool for_insert)
+    {
+        if (!items || capacity == 0 || (capacity & (capacity - 1)) != 0)
+            return -1;
+        usize idx = (usize)hash & (capacity - 1);
+        isize first_tomb = -1;
+        for (usize probe = 0; probe < capacity; ++probe)
+        {
+            const u8 *slot = (const u8 *)items + idx * stride;
+            u8 state = *(const u8 *)(slot + state_off);
+            if (state == FDS_SM_EMPTY)
+                return for_insert ? (first_tomb >= 0 ? first_tomb : (isize)idx) : -1;
+            if (state == FDS_SM_TOMB)
+            {
+                if (for_insert && first_tomb < 0) first_tomb = (isize)idx;
+            }
+            else if (state == FDS_SM_USED &&
+                     *(const u64 *)(slot + hash_off) == hash)
+            {
+                const char *stored = *(char *const *)(slot + key_off);
+                usize stored_len = *(const usize *)(slot + key_len_off);
+                if (stored && stored_len == key.count &&
+                    (key.count == 0 || memcmp(stored, key.data, key.count) == 0))
+                    return (isize)idx;
+            }
+            idx = (idx + 1) & (capacity - 1);
+        }
+        return for_insert ? first_tomb : -1;
+    }
+
+    static bool fds_sm_rehash(void **items_ptr, usize *capacity_ptr,
+                              usize *tombstones_ptr, usize stride,
+                              usize key_off, usize key_len_off,
+                              usize hash_off, usize state_off,
+                              usize new_capacity, fds_allocator *alloc)
+    {
+        //TODO: investigate about key_map
+        fds_unused(key_off);
+        if (!items_ptr || !capacity_ptr || !tombstones_ptr || stride == 0 ||
+            new_capacity == 0 || (new_capacity & (new_capacity - 1)) != 0 ||
+            new_capacity > SIZE_MAX / stride)
+            return false;
+        (void)key_len_off;
+        if (!alloc) alloc = fds_allocator_current();
+        if (!alloc) return false;
+        void *new_items = fds_calloc_a(alloc, new_capacity, stride);
+        if (!new_items) return false;
+        void *old_items = *items_ptr;
+        usize old_capacity = *capacity_ptr;
+        if (old_items)
+        {
+            for (usize i = 0; i < old_capacity; ++i)
+            {
+                u8 *src = (u8 *)old_items + i * stride;
+                if (*(u8 *)(src + state_off) != FDS_SM_USED) continue;
+                u64 hash = *(u64 *)(src + hash_off);
+                usize idx = (usize)hash & (new_capacity - 1);
+                bool placed = false;
+                for (usize probe = 0; probe < new_capacity; ++probe)
+                {
+                    u8 *dst = (u8 *)new_items + idx * stride;
+                    if (*(u8 *)(dst + state_off) == FDS_SM_EMPTY)
+                    {
+                        memcpy(dst, src, stride);
+                        placed = true;
+                        break;
+                    }
+                    idx = (idx + 1) & (new_capacity - 1);
+                }
+                if (!placed)
+                {
+                    fds_free_a(alloc, new_items);
+                    return false;
+                }
+            }
+            fds_free_a(alloc, old_items);
+        }
+        *items_ptr = new_items;
+        *capacity_ptr = new_capacity;
+        *tombstones_ptr = 0;
+        return true;
+    }
+
+    bool _fds_sm_init(void **items, usize *count, usize *tombstones,
+                      usize *capacity, fds_allocator **allocator, u64 *seed,
+                      usize stride, usize key_off, usize key_len_off,
+                      usize hash_off, usize state_off, usize initial_capacity,
+                      fds_allocator *alloc)
+    {
+        if (!items || !count || !tombstones || !capacity || !allocator ||
+            !seed || stride == 0)
+            return false;
+        /* Reinitializing a live map would leak its table and owned keys. */
+        if (*items != NULL || *count != 0 || *tombstones != 0 || *capacity != 0)
+            return false;
+        *items = NULL;
+        *count = *tombstones = *capacity = 0;
+        *allocator = alloc ? alloc : fds_allocator_current();
+        if (!*allocator) return false;
+        if (*seed == 0) *seed = 0x9E3779B97F4A7C15ULL;
+        if (initial_capacity == 0) return true;
+        usize cap = 16;
+        while (cap < initial_capacity)
+        {
+            if (cap > SIZE_MAX / 2) return false;
+            cap *= 2;
+        }
+        return fds_sm_rehash(items, capacity, tombstones, stride,
+                             key_off, key_len_off, hash_off, state_off,
+                             cap, *allocator);
+    }
+
+    void _fds_sm_clear(void *items, usize *count, usize *tombstones,
+                       usize capacity, fds_allocator *allocator,
+                       usize stride, usize key_off, usize state_off)
+    {
+        if (!count || !tombstones) return;
+        if (items)
+        {
+            if (!allocator) allocator = fds_allocator_current();
+            for (usize i = 0; i < capacity; ++i)
+            {
+                u8 *slot = (u8 *)items + i * stride;
+                if (*(u8 *)(slot + state_off) == FDS_SM_USED)
+                {
+                    char *key = *(char **)(slot + key_off);
+                    if (key) fds_free_a(allocator, key);
+                }
+            }
+            memset(items, 0, capacity * stride);
+        }
+        *count = 0;
+        *tombstones = 0;
+    }
+
+    void _fds_sm_free(void **items, usize *count, usize *tombstones,
+                      usize *capacity, fds_allocator *allocator,
+                      usize stride, usize key_off, usize state_off)
+    {
+        if (!items || !count || !tombstones || !capacity) return;
+        if (*items)
+        {
+            _fds_sm_clear(*items, count, tombstones, *capacity, allocator,
+                          stride, key_off, state_off);
+            if (!allocator) allocator = fds_allocator_current();
+            fds_free_a(allocator, *items);
+        }
+        *items = NULL;
+        *count = *tombstones = *capacity = 0;
+    }
+
+    bool _fds_sm_put(void **items, usize *count, usize *tombstones,
+                     usize *capacity, fds_allocator **allocator, u64 *seed,
+                     usize stride, usize key_off, usize key_len_off,
+                     usize hash_off, usize state_off, usize value_off,
+                     SV key, const void *value, usize value_size)
+    {
+        if (!items || !count || !tombstones || !capacity || !allocator ||
+            !seed || !value || !fds_sm_valid_key(key) || stride == 0 ||
+            value_off > stride || value_size > stride - value_off)
+            return false;
+        if (!*allocator) *allocator = fds_allocator_current();
+        if (!*allocator) return false;
+        if (*seed == 0) *seed = 0x9E3779B97F4A7C15ULL;
+        u64 hash = fds_sm_hash_key(key, *seed);
+
+        if (*items && *capacity)
+        {
+            isize found = fds_sm_find_slot(*items, stride, key_off, key_len_off,
+                                           hash_off, state_off, *capacity,
+                                           key, hash, false);
+            if (found >= 0)
+            {
+                memcpy((u8 *)*items + (usize)found * stride + value_off,
+                       value, value_size);
+                return true;
+            }
+        }
+
+        if (*capacity == 0)
+        {
+            if (!fds_sm_rehash(items, capacity, tombstones, stride, key_off,
+                               key_len_off, hash_off, state_off, 16, *allocator))
+                return false;
+        }
+        usize occupied;
+        if (*count > SIZE_MAX - *tombstones ||
+            !safe_add(*count + *tombstones, 1, &occupied))
+            return false;
+        usize threshold = *capacity - (*capacity / 4);
+        if (occupied >= threshold)
+        {
+            usize new_capacity = *capacity;
+            if (*count >= threshold)
+            {
+                if (*capacity > SIZE_MAX / 2) return false;
+                new_capacity = *capacity * 2;
+            }
+            if (!fds_sm_rehash(items, capacity, tombstones, stride, key_off,
+                               key_len_off, hash_off, state_off,
+                               new_capacity, *allocator))
+                return false;
+        }
+
+        isize slot = fds_sm_find_slot(*items, stride, key_off, key_len_off,
+                                      hash_off, state_off, *capacity,
+                                      key, hash, true);
+        if (slot < 0) return false;
+        usize idx = (usize)slot;
+        u8 *dst = (u8 *)*items + idx * stride;
+        if (*(u8 *)(dst + state_off) == FDS_SM_TOMB)
+            (*tombstones)--;
+        usize need;
+        if (!safe_add(key.count, 1, &need)) return false;
+        char *key_copy = (char *)fds_alloc_a(*allocator, need);
+        if (!key_copy) return false;
+        if (key.count) memcpy(key_copy, key.data, key.count);
+        key_copy[key.count] = '\0';
+        *(char **)(dst + key_off) = key_copy;
+        *(usize *)(dst + key_len_off) = key.count;
+        *(u64 *)(dst + hash_off) = hash;
+        *(u8 *)(dst + state_off) = FDS_SM_USED;
+        memcpy(dst + value_off, value, value_size);
+        (*count)++;
+        return true;
+    }
+
+    void *_fds_sm_get(void *items, usize capacity, u64 seed,
+                      usize stride, usize key_off, usize key_len_off,
+                      usize hash_off, usize state_off, usize value_off,
+                      SV key)
+    {
+        if (!items || capacity == 0 || !fds_sm_valid_key(key)) return NULL;
+        u64 hash = fds_sm_hash_key(key, seed ? seed : 0x9E3779B97F4A7C15ULL);
+        isize idx = fds_sm_find_slot(items, stride, key_off, key_len_off,
+                                     hash_off, state_off, capacity, key, hash, false);
+        if (idx < 0) return NULL;
+        return (u8 *)items + (usize)idx * stride + value_off;
+    }
+
+    bool _fds_sm_del(void *items, usize *count, usize *tombstones,
+                     usize capacity, u64 seed, fds_allocator *allocator,
+                     usize stride, usize key_off, usize key_len_off,
+                     usize hash_off, usize state_off, SV key)
+    {
+        if (!items || !count || !tombstones || capacity == 0 ||
+            !fds_sm_valid_key(key)) return false;
+        u64 hash = fds_sm_hash_key(key, seed ? seed : 0x9E3779B97F4A7C15ULL);
+        isize idx = fds_sm_find_slot(items, stride, key_off, key_len_off,
+                                     hash_off, state_off, capacity, key, hash, false);
+        if (idx < 0) return false;
+        u8 *slot = (u8 *)items + (usize)idx * stride;
+        char *stored_key = *(char **)(slot + key_off);
+        if (stored_key) fds_free_a(allocator, stored_key);
+        *(char **)(slot + key_off) = NULL;
+        *(usize *)(slot + key_len_off) = 0;
+        *(u8 *)(slot + state_off) = FDS_SM_TOMB;
+        (*count)--;
+        (*tombstones)++;
+        return true;
     }
 
 #endif // FDS_IMPL
